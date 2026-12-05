@@ -487,13 +487,13 @@ fn apply_ops(
     for (index, op) in ops.iter().enumerate() {
         match apply_draw_op(canvas, op, parsed[index].as_ref()) {
             Ok(count) => {
-                if count == 0 {
-                    if let Some(name) = geometry_op_name(op) {
-                        warnings.push(format!(
-                            "第 {} 步（{name}）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。",
-                            index + 1
-                        ));
-                    }
+                if count == 0
+                    && let Some(name) = geometry_op_name(op)
+                {
+                    warnings.push(format!(
+                        "第 {} 步（{name}）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。",
+                        index + 1
+                    ));
                 }
                 total += count;
             }

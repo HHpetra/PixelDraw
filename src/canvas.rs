@@ -425,7 +425,7 @@ fn white_cell(mode: PaletteMode) -> Cell {
 /// outside it the whole call is rejected before a single point is rasterized,
 /// so an out-of-range call can never touch the canvas.
 fn require_geometry_coord(x: i32, y: i32) -> Result<(), CanvasError> {
-    if x < COORD_MIN || x > COORD_MAX || y < COORD_MIN || y > COORD_MAX {
+    if !(COORD_MIN..=COORD_MAX).contains(&x) || !(COORD_MIN..=COORD_MAX).contains(&y) {
         return Err(CanvasError::CoordinateOutOfRange { x, y });
     }
     Ok(())
