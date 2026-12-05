@@ -2034,6 +2034,362 @@ fn failure_text(response: &Value) -> String {
     text
 }
 
+/// Spawns a server writing to `output` and completes the MCP handshake.
+fn handshake(output: &Path) -> Process {
+    let mut process = Process::spawn(
+        output,
+        &[std::ffi::OsStr::new("--output-dir"), output.as_os_str()],
+    );
+    process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "schema-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    process
+}
+
+/// Follows `$ref` chains inside one `inputSchema` document.
+fn resolve<'a>(doc: &'a Value, mut schema: &'a Value) -> &'a Value {
+    while let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        schema = doc
+            .pointer(reference.trim_start_matches('#'))
+            .unwrap_or_else(|| panic!("unresolvable $ref {reference} in {doc}"));
+    }
+    schema
+}
+
+/// The `tools/list` entry of one tool.
+fn tool<'a>(listed: &'a Value, name: &str) -> &'a Value {
+    listed["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"] == name)
+        .unwrap_or_else(|| panic!("{name} tool"))
+}
+
+/// The 13 `draw_batch` op payload schemas, resolved inside the `inputSchema`.
+fn batch_ops(input: &Value) -> Vec<&Value> {
+    let ops = resolve(input, &input["properties"]["ops"]);
+    let items = resolve(input, &ops["items"]);
+    let variants = items["oneOf"].as_array().expect("draw_batch op variants");
+    variants.iter().map(|op| resolve(input, op)).collect()
+}
+
+/// The `draw_batch` op payload schema with the given `type` discriminator.
+fn op_variant<'a>(ops: &[&'a Value], tag: &str) -> &'a Value {
+    ops.iter()
+        .copied()
+        .find(|op| op["properties"]["type"]["const"] == tag)
+        .unwrap_or_else(|| panic!("{tag} op missing"))
+}
+
+/// True when `text` carries at least one CJK ideograph.
+fn has_chinese(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+/// #41, locking #39's result over the wire: every field of every `draw_batch`
+/// op still carries a Chinese `description`, and it is still the very text the
+/// matching single-tool parameter publishes.
+#[test]
+fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+    let input = &tool(&listed, "draw_batch")["inputSchema"];
+    let variants = batch_ops(input);
+    assert_eq!(variants.len(), 13, "{input}");
+
+    // The wire names of the op discriminators stay frozen.
+    let single_tools = [
+        ("line", "draw_line"),
+        ("rect", "draw_rect"),
+        ("triangle", "draw_triangle"),
+        ("circle", "draw_circle"),
+        ("ellipse", "draw_ellipse"),
+        ("diamond", "draw_diamond"),
+        ("curve", "draw_curve"),
+        ("flood_fill", "flood_fill"),
+        ("fill_background", "fill_background"),
+        ("move_region", "move_region"),
+        ("copy_region", "copy_region"),
+        ("pixels", "draw_pixels"),
+        ("motif", "draw_motif"),
+    ];
+    let mut seen = Vec::new();
+    for op in &variants {
+        let tag = op["properties"]["type"]["const"]
+            .as_str()
+            .expect("type const");
+        seen.push(tag);
+        let tool_name = single_tools
+            .iter()
+            .find(|(name, _)| *name == tag)
+            .unwrap_or_else(|| panic!("unexpected op {tag}"))
+            .1;
+        let description = op["description"].as_str().unwrap_or_default();
+        assert!(
+            has_chinese(description),
+            "{tag} op description lost: {description}"
+        );
+        let single = &tool(&listed, tool_name)["inputSchema"];
+        let mut fields = 0;
+        for (name, property) in op["properties"].as_object().expect("op properties") {
+            if name == "type" {
+                continue;
+            }
+            fields += 1;
+            let description = property["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{tag}.{name} lost its description");
+            assert!(
+                has_chinese(description),
+                "{tag}.{name} description is not Chinese: {description}"
+            );
+            assert!(
+                single["properties"].get(name).is_some(),
+                "{tag}.{name} has no {tool_name} counterpart: {}",
+                single["properties"]
+            );
+            let expected = &resolve(single, &single["properties"][name])["description"];
+            assert_eq!(
+                &property["description"], expected,
+                "{tag}.{name} drifted from {tool_name}"
+            );
+        }
+        assert!(fields > 0, "{tag} declared no payload fields");
+    }
+    seen.sort_unstable();
+    let mut expected: Vec<&str> = single_tools.iter().map(|(name, _)| *name).collect();
+    expected.sort_unstable();
+    assert_eq!(seen, expected);
+}
+
+/// #41: the JSON Schemas on the wire carry machine-readable bounds — the
+/// `palette` enum, the 1..=128 canvas sides, the >= 1 diameter and ellipse
+/// sides (without the wrong 128 bound), the `brush` enum, `points` / `ops`
+/// length bounds and `steps >= 1` — on the single tools and inside the
+/// `draw_batch` op payloads alike, `additionalProperties: false` survives, and
+/// the constraints stay declarations only: the runtime still accepts exactly
+/// the inputs `PaletteMode::parse` has always accepted.
+#[test]
+fn stdio_tools_list_declares_machine_readable_schema_constraints() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+
+    for name in ["create_canvas", "list_colors"] {
+        let input = &tool(&listed, name)["inputSchema"];
+        let palette = resolve(input, &input["properties"]["palette"]);
+        assert_eq!(
+            palette["enum"],
+            json!(["24", "144", "221"]),
+            "{name}: {palette}"
+        );
+    }
+
+    let create = &tool(&listed, "create_canvas")["inputSchema"];
+    for name in ["width", "height"] {
+        let side = &create["properties"][name];
+        assert_eq!(side["minimum"], 1, "{name}: {side}");
+        assert_eq!(side["maximum"], 128, "{name}: {side}");
+    }
+
+    let circle = &tool(&listed, "draw_circle")["inputSchema"];
+    let diameter = &circle["properties"]["diameter"];
+    assert_eq!(diameter["minimum"], 1, "{diameter}");
+    // Values above 512 clamp at runtime instead of being rejected, so neither
+    // the diameter nor the ellipse sides declare a maximum (never 128).
+    assert!(diameter.get("maximum").is_none(), "{diameter}");
+    let ellipse = &tool(&listed, "draw_ellipse")["inputSchema"];
+    for name in ["width", "height"] {
+        let side = &ellipse["properties"][name];
+        assert_eq!(side["minimum"], 1, "{name}: {side}");
+        assert!(side.get("maximum").is_none(), "{name}: {side}");
+    }
+
+    for name in [
+        "draw_pixels",
+        "draw_line",
+        "draw_rect",
+        "draw_triangle",
+        "draw_circle",
+        "draw_ellipse",
+        "draw_diamond",
+        "draw_curve",
+    ] {
+        let input = &tool(&listed, name)["inputSchema"];
+        let brush = resolve(input, &input["properties"]["brush"]);
+        assert_eq!(brush["enum"], json!([1, 2, 4, 8]), "{name}: {brush}");
+    }
+
+    let points = &tool(&listed, "draw_curve")["inputSchema"]["properties"]["points"];
+    assert_eq!(points["minItems"], 2, "{points}");
+    assert_eq!(points["maxItems"], 1024, "{points}");
+
+    let batch = &tool(&listed, "draw_batch")["inputSchema"];
+    let ops = &batch["properties"]["ops"];
+    assert_eq!(ops["minItems"], 1, "{ops}");
+    assert_eq!(ops["maxItems"], 256, "{ops}");
+
+    let steps = &tool(&listed, "undo")["inputSchema"]["properties"]["steps"];
+    assert_eq!(steps["minimum"], 1, "{steps}");
+
+    // `DrawOp` reuses the single-tool request structs, so the batch payloads
+    // publish the same bounds and `draw_motif` keeps its untouched ranges.
+    let variants = batch_ops(batch);
+    assert_eq!(variants.len(), 13, "{batch}");
+    let circle_op = op_variant(&variants, "circle");
+    assert_eq!(circle_op["properties"]["diameter"]["minimum"], 1);
+    for name in ["width", "height"] {
+        assert_eq!(
+            op_variant(&variants, "ellipse")["properties"][name]["minimum"],
+            1
+        );
+    }
+    for tag in [
+        "pixels", "line", "rect", "triangle", "circle", "ellipse", "diamond", "curve",
+    ] {
+        let brush = &op_variant(&variants, tag)["properties"]["brush"];
+        assert_eq!(brush["enum"], json!([1, 2, 4, 8]), "{tag}: {brush}");
+    }
+    let curve_op = &op_variant(&variants, "curve")["properties"]["points"];
+    assert_eq!(curve_op["minItems"], 2, "{curve_op}");
+    assert_eq!(curve_op["maxItems"], 1024, "{curve_op}");
+    let motif_op = op_variant(&variants, "motif");
+    for (name, max) in [("scale", 8), ("face", 6)] {
+        let field = &motif_op["properties"][name];
+        assert_eq!(field["minimum"], 1, "{name}: {field}");
+        assert_eq!(field["maximum"], max, "{name}: {field}");
+    }
+
+    // `deny_unknown_fields` stays `additionalProperties: false` everywhere.
+    assert_eq!(create["additionalProperties"], false, "{create}");
+    assert_eq!(circle["additionalProperties"], false, "{circle}");
+    assert_eq!(circle_op["additionalProperties"], false, "{circle_op}");
+
+    // The bounds express the contract, they are not a new runtime gate: the
+    // trimmed and blank `palette` values `PaletteMode::parse` has always taken
+    // still work, and an unknown mode still fails with the same message.
+    let padded = process.request(
+        3,
+        "tools/call",
+        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "  24  "}}),
+    );
+    assert_ne!(padded["isError"], true, "{padded}");
+    assert!(
+        padded["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("已锁定 24 色模式")
+    );
+    let blank = process.request(
+        4,
+        "tools/call",
+        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "  "}}),
+    );
+    assert_ne!(blank["isError"], true, "{blank}");
+    assert!(
+        blank["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("已锁定 221 色模式")
+    );
+    let unknown = process.exchange(
+        5,
+        "tools/call",
+        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "25"}}),
+    );
+    assert!(tool_failed(&unknown), "{unknown}");
+    let text = failure_text(&unknown);
+    assert!(text.contains("色表参数无效"), "{text}");
+}
+
+/// #41: all 17 tools (18 on the wire — `move_region` and `copy_region` share
+/// one request struct but are separate tools) carry standard MCP Tool
+/// Annotations: `list_colors` is the single read-only tool, `create_canvas` /
+/// `fill_background` / `undo` are destructive, every drawing and transplant
+/// tool is non-idempotent, and only `save_image` reaches outside the canvas.
+#[test]
+fn stdio_every_tool_declares_standard_mcp_annotations() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+
+    // name, title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint
+    let expected: [(&str, &str, bool, bool, bool, bool); 18] = [
+        ("create_canvas", "新建像素图纸", false, true, false, false),
+        ("list_colors", "查询色表", true, false, true, false),
+        ("draw_pixels", "像素落点绘制", false, false, false, false),
+        ("draw_line", "绘制直线", false, false, false, false),
+        ("draw_rect", "绘制矩形", false, false, false, false),
+        ("draw_triangle", "绘制三角形", false, false, false, false),
+        ("draw_circle", "绘制圆形", false, false, false, false),
+        ("draw_ellipse", "绘制椭圆", false, false, false, false),
+        ("draw_diamond", "绘制像素菱形", false, false, false, false),
+        ("draw_motif", "盖印预置小图形", false, false, false, false),
+        ("draw_curve", "绘制曲线", false, false, false, false),
+        ("flood_fill", "油漆桶填充", false, false, false, false),
+        ("fill_background", "覆盖背景色", false, true, false, false),
+        ("move_region", "移动矩形区域", false, false, false, false),
+        ("copy_region", "复制矩形区域", false, false, false, false),
+        ("draw_batch", "批量有序绘制", false, false, false, false),
+        ("undo", "撤回绘制步骤", false, true, false, false),
+        ("save_image", "导出 PNG 图像", false, false, false, true),
+    ];
+    let tools = listed["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), expected.len(), "{listed}");
+    for (name, title, read_only, destructive, idempotent, open_world) in expected {
+        let annotations = &tool(&listed, name)["annotations"];
+        assert!(annotations.is_object(), "{name} has no annotations");
+        assert_eq!(annotations["title"], title, "{name}");
+        assert_ne!(
+            annotations["title"], name,
+            "{name} annotations must not repeat the tool name"
+        );
+        assert_eq!(annotations["readOnlyHint"], read_only, "{name}");
+        assert_eq!(annotations["destructiveHint"], destructive, "{name}");
+        assert_eq!(annotations["idempotentHint"], idempotent, "{name}");
+        assert_eq!(annotations["openWorldHint"], open_world, "{name}");
+    }
+
+    let read_only: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
+        .collect();
+    assert_eq!(read_only.len(), 1, "{read_only:?}");
+    assert_eq!(read_only[0]["name"], "list_colors");
+    let open_world: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool["annotations"]["openWorldHint"] == true)
+        .collect();
+    assert_eq!(open_world.len(), 1, "{open_world:?}");
+    assert_eq!(open_world[0]["name"], "save_image");
+    let mut destructive: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool["annotations"]["destructiveHint"] == true)
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect();
+    destructive.sort_unstable();
+    assert_eq!(
+        destructive,
+        ["create_canvas", "fill_background", "undo"],
+        "{destructive:?}"
+    );
+    let mut idempotent: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool["annotations"]["idempotentHint"] == true)
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect();
+    idempotent.sort_unstable();
+    assert_eq!(idempotent, ["list_colors"], "{idempotent:?}");
+}
+
 /// A typo'd or retired parameter must fail the whole single-tool call with an
 /// explicit unknown-field error — never be silently ignored — and the canvas
 /// and the undo history must stay exactly as they were.

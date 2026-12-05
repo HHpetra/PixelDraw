@@ -1,13 +1,16 @@
 use rmcp::schemars;
 use serde::Deserialize;
 
-use crate::canvas::PixelUpdate;
+use crate::canvas::{MAX_SIZE, PixelUpdate};
 
 pub(crate) const MAX_PIXEL_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_STAMPS: usize = 65_536;
 /// Upper bound on `draw_curve` path points, shared by the single tool and the
 /// `draw_batch` `curve` op.
 pub(crate) const MAX_CURVE_POINTS: usize = 1024;
+/// Upper bound on `draw_batch` steps, shared by the runtime check in
+/// `server.rs` and the `ops` schema `maxItems`.
+pub(crate) const MAX_BATCH_OPS: usize = 256;
 /// Whole-batch `pixels` budget: the raw `pixels` strings inside one `draw_batch`
 /// may sum to at most 2 MiB, a second layer over the per-call
 /// [`MAX_PIXEL_BYTES`] limit.
@@ -34,11 +37,14 @@ pub(crate) enum ExportOutput {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateCanvasRequest {
     /// 图纸宽度（像素），范围 1..=128
+    #[schemars(range(min = 1, max = MAX_SIZE))]
     pub(crate) width: u32,
     /// 图纸高度（像素），范围 1..=128
+    #[schemars(range(min = 1, max = MAX_SIZE))]
     pub(crate) height: u32,
     /// 色表模式：`24`、`144` 或 `221`。省略则默认 `221`。创建后锁定，绘制中途不可更改。
     #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["24", "144", "221"]))]
     pub(crate) palette: Option<String>,
     /// 背景：white（默认，H2 白豆）或 empty（空格，不放豆）。
     #[serde(default)]
@@ -53,6 +59,7 @@ pub(crate) struct CreateCanvasRequest {
 pub(crate) struct ListColorsRequest {
     /// 未创建图纸时指定要列出的色表：`24`、`144` 或 `221`，默认 `221`。已有图纸时忽略此参数，列出当前锁定色表。
     #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["24", "144", "221"]))]
     pub(crate) palette: Option<String>,
 }
 
@@ -63,6 +70,7 @@ pub(crate) struct DrawPixelsRequest {
     pub(crate) pixels: String,
     /// 笔刷大小：`1`、`2`、`4` 或 `8`，默认 `1`。落点必须对齐到笔刷网格，并一次涂满 size×size 方块。
     #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
 }
 
@@ -81,6 +89,7 @@ pub(crate) struct DrawLineRequest {
     pub(crate) color: String,
     /// 线宽笔刷：1、2、4 或 8，默认 1。按画笔大小加粗，不要求网格对齐。
     #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
 }
 
@@ -101,6 +110,7 @@ pub(crate) struct DrawRectRequest {
     pub(crate) fill: bool,
     /// 描边时的线宽笔刷 1/2/4/8，默认 1；填充时忽略
     #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
 }
 
@@ -125,6 +135,7 @@ pub(crate) struct DrawTriangleRequest {
     pub(crate) fill: bool,
     /// 描边线宽笔刷 1/2/4/8，默认 1；填充时忽略
     #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
 }
 
@@ -136,6 +147,7 @@ pub(crate) struct DrawCircleRequest {
     /// 占据方形的左上角 Y，必须在图纸内；下方超出部分裁剪
     pub(crate) y: u32,
     /// 直径（格子数），必须 ≥ 1；超过 512 按 512。圆占据 diameter×diameter 格
+    #[schemars(range(min = 1))]
     pub(crate) diameter: u32,
     /// 颜色
     pub(crate) color: String,
@@ -143,6 +155,7 @@ pub(crate) struct DrawCircleRequest {
     pub(crate) fill: bool,
     /// 描边线宽笔刷 1/2/4/8，默认 1；填充时忽略
     #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
 }
 
@@ -154,8 +167,10 @@ pub(crate) struct DrawEllipseRequest {
     /// 占据矩形的左上角 Y，必须在图纸内；下方超出部分裁剪
     pub(crate) y: u32,
     /// 宽度（格子数），必须 ≥ 1；超过 512 按 512
+    #[schemars(range(min = 1))]
     pub(crate) width: u32,
     /// 高度（格子数），必须 ≥ 1；超过 512 按 512。宽高相等时与同直径的圆逐格相同
+    #[schemars(range(min = 1))]
     pub(crate) height: u32,
     /// 颜色
     pub(crate) color: String,
@@ -163,6 +178,7 @@ pub(crate) struct DrawEllipseRequest {
     pub(crate) fill: bool,
     /// 描边线宽笔刷 1/2/4/8，默认 1；填充时忽略
     #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
 }
 
@@ -183,6 +199,7 @@ pub(crate) struct DrawDiamondRequest {
     pub(crate) fill: bool,
     /// 描边线宽笔刷 1/2/4/8，默认 1；填充时忽略
     #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
 }
 
@@ -212,11 +229,16 @@ pub(crate) struct DrawMotifRequest {
 pub(crate) struct DrawCurveRequest {
     /// 路径点列表，每项为 [x, y]，至少 2 个点、最多 1024 个点，且都必须在图纸内。
     /// 2 点画直线；3 点为二次贝塞尔（中点为控制点）；4 点为三次贝塞尔（中间两点为控制点）；5 点及以上为过点平滑样条（Catmull-Rom，曲线经过每个点）。
+    // `minItems` 2 mirrors `Canvas::paint_curve`'s "at least 2 path points"
+    // rejection and `maxItems` reads `MAX_CURVE_POINTS` directly, so neither
+    // bound can drift from the runtime limit (locked in `mod tests`).
+    #[schemars(extend("minItems" = 2, "maxItems" = MAX_CURVE_POINTS))]
     pub(crate) points: Vec<[u32; 2]>,
     /// 颜色
     pub(crate) color: String,
     /// 线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 draw_pixels 一致），坐标不必对齐网格。
     #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
 }
 
@@ -225,6 +247,7 @@ pub(crate) struct DrawCurveRequest {
 pub(crate) struct UndoRequest {
     /// 撤回步数，必须是大于等于 1 的整数，默认 1。每次成功的绘制工具调用记为一步；draw_batch 整批记为一步。
     #[serde(default)]
+    #[schemars(with = "u32", range(min = 1))]
     pub(crate) steps: Option<u32>,
 }
 
@@ -315,6 +338,9 @@ pub(crate) enum DrawOp {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawBatchRequest {
     /// 有序绘制操作；按数组顺序执行。任一步失败则整批拒绝、画布不变。最多 256 步。所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝。
+    // `maxItems` reads `MAX_BATCH_OPS` directly so the schema cannot drift from
+    // the runtime cap in `server.rs` (locked in `mod tests`).
+    #[schemars(extend("minItems" = 1, "maxItems" = MAX_BATCH_OPS))]
     pub(crate) ops: Vec<DrawOp>,
 }
 
@@ -543,6 +569,9 @@ pub(crate) fn parse_batch_pixels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::canvas::{BrushSize, Canvas};
+    use crate::palette::PaletteMode;
 
     #[test]
     fn defaults_and_invalid_output_are_typed() {
@@ -1304,6 +1333,124 @@ mod tests {
                 "rect",
                 "triangle",
             ]
+        );
+    }
+
+    fn assert_palette_enum(schema: &serde_json::Value, owner: &str) {
+        let palette = &schema["properties"]["palette"];
+        assert_eq!(palette["type"], "string", "{owner}: {palette}");
+        assert_eq!(
+            palette["enum"],
+            serde_json::json!(["24", "144", "221"]),
+            "{owner}: {palette}"
+        );
+    }
+
+    fn assert_brush_enum(schema: &serde_json::Value, owner: &str) {
+        let brush = &schema["properties"]["brush"];
+        assert_eq!(brush["type"], "integer", "{owner}: {brush}");
+        assert_eq!(
+            brush["enum"],
+            serde_json::json!([1, 2, 4, 8]),
+            "{owner}: {brush}"
+        );
+    }
+
+    /// The machine-readable bounds in the generated JSON Schemas track the
+    /// runtime limits one-for-one: the `points` / `ops` caps read the shared
+    /// constants (so they cannot drift from `curve_path` and `draw_batch`),
+    /// `points`' `minItems` mirrors `Canvas::paint_curve`'s "at least 2 path
+    /// points" rejection, and the canvas sides follow `canvas::MAX_SIZE`. The
+    /// bounds are declarations only: `deny_unknown_fields` and every runtime
+    /// accept/reject boundary stay exactly as they were.
+    #[test]
+    fn schema_constraints_match_runtime_limits() {
+        let create = serde_json::to_value(schemars::schema_for!(CreateCanvasRequest)).unwrap();
+        for name in ["width", "height"] {
+            let field = &create["properties"][name];
+            assert_eq!(field["minimum"], 1, "{name}: {field}");
+            assert_eq!(
+                field["maximum"],
+                serde_json::json!(MAX_SIZE),
+                "{name}: {field}"
+            );
+        }
+        assert_palette_enum(&create, "create_canvas");
+        assert_eq!(create["additionalProperties"], false, "{create}");
+        let list_colors = serde_json::to_value(schemars::schema_for!(ListColorsRequest)).unwrap();
+        assert_palette_enum(&list_colors, "list_colors");
+
+        let circle = serde_json::to_value(schemars::schema_for!(DrawCircleRequest)).unwrap();
+        let diameter = &circle["properties"]["diameter"];
+        assert_eq!(diameter["minimum"], 1, "{diameter}");
+        // Values above 512 clamp at runtime instead of being rejected, so the
+        // schema declares no maximum (and never the 128 canvas bound).
+        assert!(diameter.get("maximum").is_none(), "{diameter}");
+        assert_brush_enum(&circle, "draw_circle");
+        let ellipse = serde_json::to_value(schemars::schema_for!(DrawEllipseRequest)).unwrap();
+        for name in ["width", "height"] {
+            let field = &ellipse["properties"][name];
+            assert_eq!(field["minimum"], 1, "{name}: {field}");
+            assert!(field.get("maximum").is_none(), "{name}: {field}");
+        }
+        assert_brush_enum(&ellipse, "draw_ellipse");
+
+        let curve = serde_json::to_value(schemars::schema_for!(DrawCurveRequest)).unwrap();
+        let points = &curve["properties"]["points"];
+        assert_eq!(points["minItems"], 2, "{points}");
+        assert_eq!(
+            points["maxItems"],
+            serde_json::json!(MAX_CURVE_POINTS),
+            "{points}"
+        );
+        assert_brush_enum(&curve, "draw_curve");
+        for request in [
+            serde_json::to_value(schemars::schema_for!(DrawPixelsRequest)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(DrawLineRequest)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(DrawRectRequest)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(DrawTriangleRequest)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(DrawDiamondRequest)).unwrap(),
+        ] {
+            assert_brush_enum(&request, "brush request");
+        }
+
+        let batch = serde_json::to_value(schemars::schema_for!(DrawBatchRequest)).unwrap();
+        let ops = &batch["properties"]["ops"];
+        assert_eq!(ops["minItems"], 1, "{ops}");
+        assert_eq!(ops["maxItems"], serde_json::json!(MAX_BATCH_OPS), "{ops}");
+        // `DrawOp` reuses the request structs, so the batch payload inherits
+        // the very same bounds as the single tools.
+        let op = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
+        let op_points =
+            &find_properties_with(&op, "points").expect("curve op")["properties"]["points"];
+        assert_eq!(op_points["minItems"], 2, "{op_points}");
+        assert_eq!(
+            op_points["maxItems"],
+            serde_json::json!(MAX_CURVE_POINTS),
+            "{op_points}"
+        );
+        let op_diameter =
+            &find_properties_with(&op, "diameter").expect("circle op")["properties"]["diameter"];
+        assert_eq!(op_diameter["minimum"], 1, "{op_diameter}");
+
+        let undo = serde_json::to_value(schemars::schema_for!(UndoRequest)).unwrap();
+        let steps = &undo["properties"]["steps"];
+        assert_eq!(steps["type"], "integer", "{steps}");
+        assert_eq!(steps["minimum"], 1, "{steps}");
+        assert!(steps.get("maximum").is_none(), "{steps}");
+
+        // `points`' `minItems` mirrors the runtime boundary of
+        // `Canvas::paint_curve`: one path point is rejected, two draw.
+        let mut canvas = Canvas::new(2, 2, PaletteMode::Colors221).unwrap();
+        assert!(
+            canvas
+                .paint_curve(&[(0, 0)], "纯黑", BrushSize::One)
+                .is_err()
+        );
+        assert!(
+            canvas
+                .paint_curve(&[(0, 0), (1, 1)], "纯黑", BrushSize::One)
+                .is_ok()
         );
     }
 }
