@@ -89,13 +89,41 @@ pub fn encode_bfp(
     }
     let compact = pack_ids.len() == 1;
 
-    let mut out = Vec::new();
-    out.extend_from_slice(MAGIC);
-    out.push(VERSION);
+    // payload 先算好：codec 只在 PackBits RLE 严格小于 raw 时升级为 1，
+    // 相等也回退 raw；K = 0（全空格）时 payload 固定 0 字节。
     let mut flags = 0u8;
+    let payload = if k == 0 {
+        Vec::new()
+    } else {
+        let symbols: Vec<u16> = cells
+            .iter()
+            .map(|cell| {
+                if *cell == BeadId::EMPTY {
+                    0
+                } else {
+                    palette
+                        .binary_search(cell)
+                        .expect("cell beads are always in the palette") as u16
+                        + 1
+                }
+            })
+            .collect();
+        let raw = serialize_symbols(&symbols, false);
+        let rle = pack_bits(&symbols, false);
+        if rle.len() < raw.len() {
+            flags |= 0x01;
+            rle
+        } else {
+            raw
+        }
+    };
     if compact {
         flags |= FLAG_COMPACT_SINGLE_PACK;
     }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.push(VERSION);
     out.push(flags);
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
@@ -116,20 +144,7 @@ pub fn encode_bfp(
             out.push(bead.color_idx);
         }
     }
-    if k != 0 {
-        for cell in cells {
-            let index = if *cell == BeadId::EMPTY {
-                0u8
-            } else {
-                let position = palette
-                    .binary_search(cell)
-                    .expect("cell beads are always in the palette") as u8
-                    + 1;
-                position
-            };
-            out.push(index);
-        }
-    }
+    out.extend_from_slice(&payload);
     Ok(out)
 }
 
@@ -153,8 +168,7 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
     let flags = reader.take_u8("flags")?;
     let codec = flags & FLAG_CODEC;
     match codec {
-        0 => {}
-        1 => return Err("BFP1 PackBits RLE 解码尚未实现。".to_string()),
+        0 | 1 => {}
         _ => {
             return Err(format!(
                 "BFP1 codec 保留值 {codec}：只支持 0（raw）与 1（PackBits RLE）。"
@@ -210,23 +224,44 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
             background: None,
         });
     }
-    let raw = reader.rest();
-    let expected = total;
-    if raw.len() != expected {
+    let symbols: Vec<u16> = if codec == 0 {
+        // raw：整个尾部就是 payload，长度必须恰好是 width*height 个符号。
+        let raw = reader.take(reader.rest().len(), "payload")?;
+        let expected = total;
+        if raw.len() != expected {
+            return Err(format!(
+                "BFP1 payload 长度与 K / codec 不自洽：raw 应为 {expected} 字节，实际 {} 字节。",
+                raw.len()
+            ));
+        }
+        raw.iter().map(|byte| u16::from(*byte)).collect()
+    } else {
+        unpack_bits(&mut reader, false, total)?
+    };
+    if symbols.len() != total {
         return Err(format!(
-            "BFP1 payload 长度与 K / codec 不自洽：raw 应为 {expected} 字节，实际 {} 字节。",
-            raw.len()
+            "BFP1 解码格数不等于 width * height：解码 {} 格，应为 width*height={total} 格。",
+            symbols.len()
         ));
     }
+    let trailing = reader.rest().len();
+    if trailing != 0 {
+        return Err(format!("BFP1 尾部存在多余字节：{trailing} 字节。"));
+    }
     let mut cells = Vec::with_capacity(total);
-    for index in raw {
-        cells.push(if *index == 0 {
+    for (position, symbol) in symbols.iter().enumerate() {
+        cells.push(if *symbol == 0 {
             BeadId::EMPTY
         } else {
-            let position = usize::from(*index);
-            palette.get(position - 1).copied().ok_or_else(|| {
-                format!("BFP1 格子索引越界：{index} > used_color_count {k}。")
-            })?
+            palette
+                .get(usize::from(*symbol) - 1)
+                .copied()
+                .ok_or_else(|| {
+                    format!(
+                        "BFP1 格子索引越界：{symbol} > used_color_count {k}（第 {} 格）。",
+                        position + 1
+                    )
+                })?
         });
     }
     Ok(DecodedBfp {
@@ -273,6 +308,130 @@ impl<'a> Reader<'a> {
 
     fn rest(&self) -> &'a [u8] {
         &self.bytes[self.at..]
+    }
+}
+
+/// Serialize local indices in the payload symbol width (`wide = 0`: one byte
+/// per symbol, `wide = 1`: two bytes little-endian).
+fn serialize_symbols(symbols: &[u16], wide: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(symbols.len() * symbol_size(wide));
+    for symbol in symbols {
+        push_symbol(&mut out, *symbol, wide);
+    }
+    out
+}
+
+fn symbol_size(wide: bool) -> usize {
+    if wide {
+        2
+    } else {
+        1
+    }
+}
+
+fn push_symbol(out: &mut Vec<u8>, symbol: u16, wide: bool) {
+    if wide {
+        out.extend_from_slice(&symbol.to_le_bytes());
+    } else {
+        out.push(symbol as u8);
+    }
+}
+
+/// PackBits RLE over local indices: a literal chunk (control `0..=127`, then
+/// `n + 1` symbols verbatim) or a repeat chunk (control `128..=255`, then one
+/// symbol repeated `257 - n` times).
+///
+/// The segmentation is deterministic: scan left to right, take a repeat chunk
+/// whenever the run is long enough to be strictly smaller than the same run as
+/// literals (`1 + symbol < run * symbol`, i.e. a run of 3 for 1-byte symbols
+/// and a run of 2 for 2-byte symbols), capped at 129 repeats / 128 literals.
+/// The encoder only keeps the stream when it is strictly smaller than raw, so
+/// this choice can never bloat a file.
+fn pack_bits(symbols: &[u16], wide: bool) -> Vec<u8> {
+    let symbol_bytes = symbol_size(wide);
+    let mut out = Vec::new();
+    let mut literal: Vec<u16> = Vec::new();
+    let mut at = 0;
+    while at < symbols.len() {
+        let symbol = symbols[at];
+        let mut run = 1;
+        while at + run < symbols.len() && symbols[at + run] == symbol && run < 129 {
+            run += 1;
+        }
+        let repeat_wins = run >= 2 && 1 + symbol_bytes < run * symbol_bytes;
+        if repeat_wins {
+            if !literal.is_empty() {
+                flush_literals(&mut out, &mut literal, wide);
+            }
+            out.push((257 - run) as u8);
+            push_symbol(&mut out, symbol, wide);
+            at += run;
+        } else {
+            literal.push(symbol);
+            at += 1;
+            if literal.len() == 128 {
+                flush_literals(&mut out, &mut literal, wide);
+            }
+        }
+    }
+    flush_literals(&mut out, &mut literal, wide);
+    out
+}
+
+fn flush_literals(out: &mut Vec<u8>, literal: &mut Vec<u16>, wide: bool) {
+    if literal.is_empty() {
+        return;
+    }
+    out.push((literal.len() - 1) as u8);
+    for symbol in literal.drain(..) {
+        push_symbol(out, symbol, wide);
+    }
+}
+
+/// Expand one PackBits RLE payload into at most `total` local indices.
+///
+/// The stream is read chunk by chunk and stops as soon as `total` symbols are
+/// out (anything beyond that is a cell-count violation the caller reports). A
+/// control chunk that promises more bytes than the stream holds is its own
+/// error: the control symbol ran the stream dry. A stream that simply ends at
+/// a chunk boundary before `total` symbols is left to the caller's count
+/// check.
+fn unpack_bits(reader: &mut Reader<'_>, wide: bool, total: usize) -> Result<Vec<u16>, String> {
+    let mut symbols: Vec<u16> = Vec::with_capacity(total);
+    while symbols.len() < total {
+        if reader.rest().is_empty() {
+            break;
+        }
+        let control = reader.take_u8("RLE 控制字节")?;
+        if control <= 127 {
+            let count = usize::from(control) + 1;
+            for _ in 0..count {
+                symbols.push(read_symbol(reader, wide, control)?);
+            }
+        } else {
+            let count = 257 - usize::from(control);
+            let symbol = read_symbol(reader, wide, control)?;
+            symbols.extend(std::iter::repeat_n(symbol, count));
+        }
+        if symbols.len() > total {
+            break;
+        }
+    }
+    Ok(symbols)
+}
+
+fn read_symbol(reader: &mut Reader<'_>, wide: bool, control: u8) -> Result<u16, String> {
+    let need = symbol_size(wide);
+    let rest = reader.rest().len();
+    if need > rest {
+        return Err(format!(
+            "BFP1 RLE 控制符把流读穿：控制字节 0x{control:02X} 还需要 {need} 字节符号，只剩 {rest} 字节。"
+        ));
+    }
+    if wide {
+        reader.take_u16("RLE 符号")
+    } else {
+        Ok(u16::from(reader.take_u8("RLE 符号")?))
     }
 }
 
@@ -426,5 +585,36 @@ mod tests {
         assert_eq!(encode_bfp(3, 2, &empty_six, None).unwrap(), six);
         let decoded = decode_bfp(&six).unwrap();
         assert_eq!(decoded.cells, empty_six);
+    }
+
+    /// #79 (T2)：连续色块走 PackBits RLE，控制字节按格式契约手工推导逐字
+    /// 钉死（`0..=127` 后跟 n+1 个字面符号；`128..=255` 后跟 1 个符号重复
+    /// `257-n` 次），并能原样解码回来。
+    #[test]
+    fn a_solid_run_of_one_bead_encodes_with_packbits_rle() {
+        // 手工推导（LE）：4 格同色 → 符号 [1,1,1,1] → 重复段控制字节
+        // n = 257-4 = 253（0xFD）+ 符号 0x01，共 2 字节 < raw 的 4 字节，
+        // 所以 codec=1（PackBits RLE），flags=0x05。
+        let expected: [u8; 17] = [
+            0x42, 0x46, 0x50, 0x31, // magic "BFP1"
+            0x01, // version
+            0x05, // flags: codec=1 (PackBits RLE), compact_single_pack=1
+            0x04, 0x00, // width = 4
+            0x01, 0x00, // height = 1
+            0x01, // pack_count = 1
+            0x01, 0x00, // pack_ids[0] = 1
+            0x01, // used_color_count K = 1
+            0x07, // local_palette: (1,7) → 07
+            0xFD, 0x01, // payload: 重复段，符号 1 共 4 次
+        ];
+        let bead = BeadId {
+            pack_id: 1,
+            color_idx: 7,
+        };
+        assert_eq!(encode_bfp(4, 1, &[bead; 4], None).unwrap(), expected);
+
+        let decoded = decode_bfp(&expected).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 1));
+        assert_eq!(decoded.cells, vec![bead; 4]);
     }
 }
