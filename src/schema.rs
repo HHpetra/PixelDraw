@@ -31,6 +31,10 @@ pub(crate) const MAX_BATCH_GRID_UNITS: usize = 65_536;
 /// Upper bound on the request-scoped `sprites` template map of one
 /// `create_canvas` / `draw_batch` call (published as `maxProperties`).
 pub(crate) const MAX_SPRITES: usize = 64;
+/// Upper bound on `symmetry` nesting: a top-level `symmetry` scope is depth 1
+/// and a `symmetry` inside one is depth 2; a third level rejects the batch in
+/// the pre-execution pass.
+pub(crate) const MAX_SYMMETRY_DEPTH: usize = 2;
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -707,6 +711,26 @@ pub(crate) struct OutlineRequest {
     pub(crate) y1: Option<u32>,
 }
 
+/// The `symmetry` payload of the `draw_batch` `symmetry` op: the symmetric
+/// drawing scope whose sub-operations mirror every cell they write — a picture
+/// only ever paints half (or one quadrant) of itself.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SymmetryRequest {
+    /// 对称轴：x 沿垂直中轴左右对称（写入格 (gx,gy) 同步到 (cx2-gx, gy)）、y 沿水平中轴上下对称（同步到 (gx, cy2-gy)）、both 同时两个方向四向对称；忽略首尾空白、大小写不敏感
+    #[schemars(with = "String", extend("enum" = ["x", "y", "both"]))]
+    pub(crate) axis: String,
+    /// 对称中轴 X，必须是有限数值且为 0.5 的整数倍（如 15.0 或 15.5），范围 0.0..=(width-1)；省略默认几何中心 (width-1)/2.0，奇偶宽高都对齐。设 cx2=round(center_x*2)，写入格 (gx,gy) 同步到 (cx2-gx, gy)，越出画布裁剪、落在中轴上的格子只写一次
+    #[serde(default)]
+    pub(crate) center_x: Option<f64>,
+    /// 对称中轴 Y，同 center_x 的 0.5 整数倍规则，范围 0.0..=(height-1)；省略默认 (height-1)/2.0。设 cy2=round(center_y*2)，写入格 (gx,gy) 同步到 (gx, cy2-gy)
+    #[serde(default)]
+    pub(crate) center_y: Option<f64>,
+    /// 子操作列表（至少 1 个，元素与 draw_batch 的 ops 同构，可再嵌 symmetry 但嵌套不超过 2 层）：作用域内子操作写入的每一格（含 - 清为空格（不是 H2 白豆））都同步写到对称位置，任何子操作都自动获得对称语义；子操作按顺序执行、每步完成后立即同步，展开后的每个子操作计入整批 1024 步上限，整批只记一步 undo
+    #[schemars(extend("minItems" = 1, "maxItems" = MAX_BATCH_OPS))]
+    pub(crate) ops: Vec<DrawOp>,
+}
+
 /// One drawing step inside `draw_batch`. Discriminated by `type`.
 // Each variant wraps the matching single-tool request struct, so a drawing
 // operation's parameter set is declared exactly once and the two layers can
@@ -751,6 +775,8 @@ pub(crate) enum DrawOp {
     Mirror(MirrorRequest),
     /// 自动外轮廓描边：对扫描范围（可选区域 x0/y0/x1/y1 必须 4 个全给或全省略，省略时整图）内每个格子读操作前快照，等于 background（默认 - 空格）且 4/8 邻域（connectivity，默认 4）内至少 1 格不等于 background 的格子改写为 color；邻域判定读操作前整图快照、只避开画布越界（区域外的主体也算邻居），两阶段写入只包 1 格宽、绝不连锁蔓延；color 为 - 时把描边格清为空格（不是 H2 白豆）
     Outline(OutlineRequest),
+    /// 对称绘制作用域：子 ops 正常顺序执行，每个被写入的格子（含清为空格）都同步写到对称位置——axis 为 x 时 (cx2-gx, gy)、y 时 (gx, cy2-gy)、both 时四个象限；center_x/center_y 为 0.5 整数倍中轴（省略默认几何中心，奇偶宽高都对齐），越出画布裁剪、中轴格只写一次；ops 非空、可嵌套 symmetry 但不超过 2 层，展开后的子操作计入整批 1024 步上限，任何子操作（grid/sprite/polygon/curve/mirror/outline/pixels/…）都自动获得对称语义
+    Symmetry(SymmetryRequest),
     /// 散点/方块笔刷落点，与 `x y 颜色` 三元组文本同义；坐标为 -128..=256 的有界有符号整数，粗笔刷向右下铺 N×N 并裁剪
     Pixels(DrawPixelsRequest),
 }
@@ -839,6 +865,19 @@ fn parse_pixel_coord(raw: &str, axis: char) -> Result<i32, String> {
 /// at its own op position with the original wording.
 pub(crate) type ParsedPixels = Result<Vec<PixelUpdate>, String>;
 
+/// One op's pre-execution parse result: the `pixels` payload parse of a
+/// `pixels` step, plus the same for each `symmetry` child — one entry per op
+/// in tree order, so execution replays the matching parse instead of
+/// tokenizing twice.
+#[derive(Debug, Default)]
+pub(crate) struct PreparedOp {
+    /// The parse outcome of this step's `pixels` payload, `None` for every
+    /// other op.
+    pub(crate) pixels: Option<ParsedPixels>,
+    /// The same result for each `symmetry` sub-operation, in order.
+    pub(crate) children: Vec<PreparedOp>,
+}
+
 /// Aggregate `pixels` budget of one `draw_batch`, checked before the first op
 /// runs. The per-call [`MAX_PIXEL_BYTES`] / [`MAX_STAMPS`] limits stay a
 /// separate layer with their own messages.
@@ -871,8 +910,9 @@ impl BatchPixelsBudget {
 pub(crate) enum BatchGridBudget {
     /// One `grid` covers more than [`MAX_GRID_CELLS`] cells before expansion.
     SingleGrid {
-        /// 1-based step of the oversized `grid`.
-        step: usize,
+        /// Step label of the oversized `grid`: `第 n 步` at the batch top level
+        /// and the nested `（symmetry）的子操作第 k 步` chain below it.
+        step: String,
         /// Row count of that `grid`.
         rows: usize,
         /// Widest stripped row of that `grid`, standing in for its column count.
@@ -899,7 +939,7 @@ impl BatchGridBudget {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::SingleGrid { step, rows, cols } => format!(
-                "grid 预算超限：单个 grid 展开前（行数×列数）不能超过 {MAX_GRID_CELLS} 格，第 {step} 步当前 {rows} 行 × {cols} 列 = {} 格。执行前整批拒绝，画布与 undo 历史不变。",
+                "grid 预算超限：单个 grid 展开前（行数×列数）不能超过 {MAX_GRID_CELLS} 格，{step}当前 {rows} 行 × {cols} 列 = {} 格。执行前整批拒绝，画布与 undo 历史不变。",
                 rows * cols
             ),
             Self::SingleTemplate { name, rows, cols } => format!(
@@ -923,30 +963,15 @@ impl BatchGridBudget {
 /// the batch total, and one `sprite` placement counts its template's non-skip
 /// marks before `scale` expansion. A ragged matrix is counted at its widest
 /// row, so the budget can never undercount a matrix the parser rejects anyway.
+/// A `symmetry` scope's sub-operations count exactly like top-level ones and an
+/// offender is named by its nested step label.
 pub(crate) fn check_grid_budget(
     ops: &[DrawOp],
     sprites: &BTreeMap<String, SpriteDef>,
 ) -> Result<(), BatchGridBudget> {
     // Pass 1: each `grid` alone must fit the expansion cap, reported in step
-    // order.
-    for (index, op) in ops.iter().enumerate() {
-        let DrawOp::Grid(GridRequest { rows, .. }) = op else {
-            continue;
-        };
-        let cols = rows
-            .iter()
-            .map(|row| grid_columns(row).len())
-            .max()
-            .unwrap_or(0);
-        let cells = rows.len().saturating_mul(cols);
-        if cells > MAX_GRID_CELLS {
-            return Err(BatchGridBudget::SingleGrid {
-                step: index + 1,
-                rows: rows.len(),
-                cols,
-            });
-        }
-    }
+    // order — `symmetry` children included, under their nested step label.
+    check_single_grid_budget(ops, None)?;
     // Pass 1b: every template — referenced or not — must fit the same
     // expansion cap under its own name.
     for (name, template) in sprites {
@@ -970,24 +995,80 @@ pub(crate) fn check_grid_budget(
     // crosses it. A placement of an undefined template contributes nothing here
     // — its step is rejected by the aggregated pre-validation anyway.
     let mut units = 0usize;
+    accumulate_grid_units(ops, sprites, &mut units)?;
+    Ok(())
+}
+
+/// The `第 n 步` label of one batch op, extended with the
+/// `（symmetry）的子操作第 k 步` chain of every enclosing scope — the same
+/// nested wording the aggregated batch errors and warnings use. Only a
+/// `symmetry` scope holds sub-operations, so `symmetry` is always the parent
+/// name in the chain.
+fn child_step_label(parent: &str, step: usize) -> String {
+    format!("{parent}（symmetry）的子操作第 {step} 步")
+}
+
+fn check_single_grid_budget(
+    ops: &[DrawOp],
+    parent_label: Option<&str>,
+) -> Result<(), BatchGridBudget> {
+    for (index, op) in ops.iter().enumerate() {
+        let label = match parent_label {
+            None => format!("第 {} 步", index + 1),
+            Some(parent) => child_step_label(parent, index + 1),
+        };
+        match op {
+            DrawOp::Grid(GridRequest { rows, .. }) => {
+                let cols = rows
+                    .iter()
+                    .map(|row| grid_columns(row).len())
+                    .max()
+                    .unwrap_or(0);
+                let cells = rows.len().saturating_mul(cols);
+                if cells > MAX_GRID_CELLS {
+                    return Err(BatchGridBudget::SingleGrid {
+                        step: label,
+                        rows: rows.len(),
+                        cols,
+                    });
+                }
+            }
+            DrawOp::Symmetry(SymmetryRequest { ops, .. }) => {
+                check_single_grid_budget(ops, Some(&label))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn accumulate_grid_units(
+    ops: &[DrawOp],
+    sprites: &BTreeMap<String, SpriteDef>,
+    units: &mut usize,
+) -> Result<(), BatchGridBudget> {
     for op in ops {
         match op {
             DrawOp::Grid(GridRequest { rows, .. }) => {
                 for row in rows {
-                    units += grid_columns(row).iter().filter(|ch| **ch != '.').count();
+                    *units += grid_columns(row).iter().filter(|ch| **ch != '.').count();
                 }
             }
             DrawOp::Sprite(SpriteRequest { name, .. }) => {
                 if let Some(template) = sprites.get(name) {
                     for row in &template.rows {
-                        units += grid_columns(row).iter().filter(|ch| **ch != '.').count();
+                        *units += grid_columns(row).iter().filter(|ch| **ch != '.').count();
                     }
                 }
             }
+            DrawOp::Symmetry(SymmetryRequest { ops, .. }) => {
+                accumulate_grid_units(ops, sprites, units)?;
+                continue;
+            }
             _ => continue,
         }
-        if units > MAX_BATCH_GRID_UNITS {
-            return Err(BatchGridBudget::Units(units));
+        if *units > MAX_BATCH_GRID_UNITS {
+            return Err(BatchGridBudget::Units(*units));
         }
     }
     Ok(())
@@ -1058,24 +1139,19 @@ pub(crate) fn check_sprites(
 /// string and [`MAX_STAMPS`] stamps summed over every parsed triplet — before
 /// the first op runs. The byte budget is checked first and needs no parsing, so
 /// an over-budget batch never allocates a parse result; the stamp budget is
-/// checked while parsing, short-circuiting on the op that crosses it. The result
-/// aligns with `ops`: `None` marks a non-`pixels` op and each `Some` carries that
-/// payload's parse outcome, so execution reuses this parse instead of tokenizing
-/// twice and still reports a malformed payload in op order with the original
-/// message (a payload that fails to parse contributes no triplets, and the batch
-/// is rejected at that op anyway).
-pub(crate) fn parse_batch_pixels(
-    ops: &[DrawOp],
-) -> Result<Vec<Option<ParsedPixels>>, BatchPixelsBudget> {
+/// checked while parsing, short-circuiting on the op that crosses it. A
+/// `symmetry` scope's sub-operations count into both budgets exactly like
+/// top-level payloads. The result aligns with the op tree — one [`PreparedOp`]
+/// per op with the matching children — so execution reuses this parse instead
+/// of tokenizing twice and still reports a malformed payload in op order with
+/// the original message (a payload that fails to parse contributes no triplets,
+/// and the batch is rejected at that op anyway).
+pub(crate) fn parse_batch_pixels(ops: &[DrawOp]) -> Result<Vec<PreparedOp>, BatchPixelsBudget> {
     // Pass 1 sums the raw byte lengths only. Measuring needs no tokenizing, so
     // an over-budget batch is rejected before a single `parse_pixels` allocation
     // happens — the old order allocated every payload first and checked after.
     let mut bytes = 0usize;
-    for op in ops {
-        if let DrawOp::Pixels(DrawPixelsRequest { pixels, .. }) = op {
-            bytes += pixels.len();
-        }
-    }
+    sum_pixels_bytes(ops, &mut bytes);
     if bytes > MAX_BATCH_PIXEL_BYTES {
         return Err(BatchPixelsBudget::Bytes(bytes));
     }
@@ -1085,23 +1161,89 @@ pub(crate) fn parse_batch_pixels(
     // first. The reported total is therefore the running sum at the crossing
     // op, which is always above the cap by at least one.
     let mut stamps = 0usize;
+    parse_prepared_ops(ops, &mut stamps)
+}
+
+fn sum_pixels_bytes(ops: &[DrawOp], bytes: &mut usize) {
+    for op in ops {
+        match op {
+            DrawOp::Pixels(DrawPixelsRequest { pixels, .. }) => *bytes += pixels.len(),
+            DrawOp::Symmetry(SymmetryRequest { ops, .. }) => sum_pixels_bytes(ops, bytes),
+            _ => {}
+        }
+    }
+}
+
+fn parse_prepared_ops(
+    ops: &[DrawOp],
+    stamps: &mut usize,
+) -> Result<Vec<PreparedOp>, BatchPixelsBudget> {
     let mut parsed = Vec::with_capacity(ops.len());
     for op in ops {
         match op {
             DrawOp::Pixels(DrawPixelsRequest { pixels, .. }) => {
                 let outcome = parse_pixels(pixels);
                 if let Ok(updates) = &outcome {
-                    stamps += updates.len();
-                    if stamps > MAX_STAMPS {
-                        return Err(BatchPixelsBudget::Stamps(stamps));
+                    *stamps += updates.len();
+                    if *stamps > MAX_STAMPS {
+                        return Err(BatchPixelsBudget::Stamps(*stamps));
                     }
                 }
-                parsed.push(Some(outcome));
+                parsed.push(PreparedOp {
+                    pixels: Some(outcome),
+                    children: Vec::new(),
+                });
             }
-            _ => parsed.push(None),
+            DrawOp::Symmetry(SymmetryRequest { ops, .. }) => parsed.push(PreparedOp {
+                pixels: None,
+                children: parse_prepared_ops(ops, stamps)?,
+            }),
+            _ => parsed.push(PreparedOp::default()),
         }
     }
     Ok(parsed)
+}
+
+/// Every op of one batch with its `symmetry` sub-operations expanded: one
+/// count per executed step, sharing the `MAX_BATCH_OPS` cap.
+pub(crate) fn expanded_op_count(ops: &[DrawOp]) -> usize {
+    ops.iter()
+        .map(|op| match op {
+            DrawOp::Symmetry(SymmetryRequest { ops, .. }) => 1 + expanded_op_count(ops),
+            _ => 1,
+        })
+        .sum()
+}
+
+/// Pre-execution `symmetry` structure check: the nesting of `symmetry` scopes
+/// stays within [`MAX_SYMMETRY_DEPTH`] (the top level is depth 1), and the
+/// offender is named by its nested step label in the shared batch-rejection
+/// wording.
+pub(crate) fn check_symmetry_depth(ops: &[DrawOp]) -> Result<(), String> {
+    walk_symmetry_depth(ops, None, 0)
+}
+
+fn walk_symmetry_depth(
+    ops: &[DrawOp],
+    parent_label: Option<&str>,
+    depth: usize,
+) -> Result<(), String> {
+    for (index, op) in ops.iter().enumerate() {
+        let label = match parent_label {
+            None => format!("第 {} 步", index + 1),
+            Some(parent) => child_step_label(parent, index + 1),
+        };
+        if let DrawOp::Symmetry(SymmetryRequest { ops, .. }) = op {
+            let depth = depth + 1;
+            if depth > MAX_SYMMETRY_DEPTH {
+                return Err(format!(
+                    "symmetry 嵌套过深：子操作嵌套不能超过 {MAX_SYMMETRY_DEPTH} 层（顶层 symmetry 为第 1 层），{label}嵌套到了第 {depth} 层。执行前整批拒绝，画布与 undo 历史不变。"
+                ));
+            }
+            walk_symmetry_depth(ops, Some(&label), depth)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1459,9 +1601,13 @@ mod tests {
             parse_batch_pixels(&[op("0 0 H2".into()), op("3 3".into()), op("0 0 H2".into())])
                 .unwrap();
         assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0].as_ref().unwrap().as_ref().unwrap().len(), 1);
+        assert_eq!(
+            parsed[0].pixels.as_ref().unwrap().as_ref().unwrap().len(),
+            1
+        );
         assert!(
             parsed[1]
+                .pixels
                 .as_ref()
                 .unwrap()
                 .as_ref()
@@ -1469,7 +1615,10 @@ mod tests {
                 .contains("像素字符串格式无效"),
             "{parsed:?}"
         );
-        assert_eq!(parsed[2].as_ref().unwrap().as_ref().unwrap().len(), 1);
+        assert_eq!(
+            parsed[2].pixels.as_ref().unwrap().as_ref().unwrap().len(),
+            1
+        );
     }
 
     /// #202: the byte budget is measured before any payload is parsed, so the
@@ -1556,10 +1705,10 @@ mod tests {
             matches!(
                 &err,
                 BatchGridBudget::SingleGrid {
-                    step: 1,
+                    step,
                     rows: 128,
                     cols: 129
-                }
+                } if step == "第 1 步"
             ),
             "{err:?}"
         );
@@ -2141,6 +2290,8 @@ mod tests {
             r#"{"type":"outline","color":"-","connectivity":8,"background":"H2","x0":0,"y0":0,"x1":4,"y1":4}"#,
             r#"{"type":"sprite","name":"心","x":0,"y":0}"#,
             r#"{"type":"sprite","name":"心","x":1,"y":-2,"scale":2,"rotate":90,"flip_x":true,"flip_y":false,"legend":{"a":"纯黑"}}"#,
+            r#"{"type":"symmetry","axis":"x","ops":[{"type":"pixels","pixels":"0 0 纯黑"}]}"#,
+            r#"{"type":"symmetry","axis":"both","center_x":1.5,"center_y":2.0,"ops":[{"type":"line","x0":0,"y0":0,"x1":1,"y1":0,"color":"纯黑"},{"type":"symmetry","axis":"y","ops":[{"type":"rect","x0":0,"y0":0,"x1":1,"y1":1,"color":"纯黑","fill":true}]}]}"#,
         ];
         for json in valid {
             assert!(serde_json::from_str::<DrawOp>(json).is_ok(), "{json}");
@@ -2195,6 +2346,11 @@ mod tests {
             r#"{"type":"sprite","name":"心","x":0,"y":0,"rows":["a"]}"#,
             r#"{"type":"sprite","name":"心","x":0,"y":0,"colour":"纯黑"}"#,
             r#"{"type":"sprite","name":"心","x":0,"y":0,"rotation":90}"#,
+            // The symmetry keeps only its axis/center/sub-ops contract, at
+            // both layers and inside the nested sub-operations alike.
+            r#"{"type":"symmetry","axis":"x","ops":[{"type":"pixels","pixels":"0 0 纯黑"}],"center":1.0}"#,
+            r#"{"type":"symmetry","axis":"x","ops":[{"type":"pixels","pixels":"0 0 纯黑"}],"children":[]}"#,
+            r#"{"type":"symmetry","axis":"x","ops":[{"type":"line","x0":0,"y0":0,"x1":1,"y1":0,"color":"纯黑","width":2}]}"#,
         ];
         for json in bad {
             let err = serde_json::from_str::<DrawOp>(json)
@@ -2860,10 +3016,16 @@ mod tests {
     #[test]
     fn draw_batch_schema_describes_every_operation_field() {
         let schema = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
-        let variants = schema["oneOf"].as_array().expect("oneOf variants");
-        assert_eq!(variants.len(), 17, "{schema}");
+        let root = resolve_schema(&schema, &schema);
+        let listed = root["oneOf"].as_array().expect("oneOf variants");
+        assert_eq!(listed.len(), 18, "{schema}");
+        // The recursive schema may publish each variant behind its own `$ref`.
+        let variants: Vec<&serde_json::Value> = listed
+            .iter()
+            .map(|variant| resolve_schema(&schema, variant))
+            .collect();
         let mut tags = Vec::new();
-        for variant in variants {
+        for variant in &variants {
             let description = variant["description"].as_str().unwrap_or_default();
             assert!(!description.is_empty(), "op description missing: {variant}");
             for (name, property) in variant["properties"].as_object().expect("properties") {
@@ -2898,6 +3060,7 @@ mod tests {
                 "replace_color",
                 "rounded_rect",
                 "sprite",
+                "symmetry",
                 "triangle",
             ]
         );
@@ -3085,6 +3248,33 @@ mod tests {
                 "y0",
                 "y1"
             ]
+        );
+        // #70 (T7): the `symmetry` payload is frozen to the scope contract —
+        // the axis, the two half-integer centers and the recursive
+        // sub-operation list, whose items ride the same `DrawOp` `$ref` back
+        // into this very variant list.
+        let symmetry = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "symmetry")
+            .expect("symmetry variant");
+        let mut symmetry_fields: Vec<&str> = symmetry["properties"]
+            .as_object()
+            .expect("symmetry properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        symmetry_fields.sort_unstable();
+        assert_eq!(symmetry_fields, ["axis", "center_x", "center_y", "ops"]);
+        let sub_ops = &symmetry["properties"]["ops"];
+        let items = &sub_ops["items"];
+        assert!(items.get("$ref").is_some(), "symmetry.ops items: {items}");
+        assert_eq!(
+            resolve_schema(&schema, items)["oneOf"]
+                .as_array()
+                .expect("recursive oneOf")
+                .len(),
+            18
         );
     }
 
@@ -3471,5 +3661,264 @@ mod tests {
                 "{json}"
             );
         }
+    }
+
+    /// Follows `$ref` chains inside one generated schema document, so the
+    /// recursive `DrawOp` ↔ `symmetry.ops` cycle is asserted through the same
+    /// indirection the wire schema publishes.
+    fn resolve_schema<'a>(
+        doc: &'a serde_json::Value,
+        mut schema: &'a serde_json::Value,
+    ) -> &'a serde_json::Value {
+        while let Some(reference) = schema.get("$ref").and_then(serde_json::Value::as_str) {
+            schema = doc
+                .pointer(reference.trim_start_matches('#'))
+                .unwrap_or_else(|| panic!("unresolvable $ref {reference} in {doc}"));
+        }
+        schema
+    }
+
+    /// #70 (T7): `SymmetryRequest` is strict and machine-readable — `axis` is
+    /// the `x` / `y` / `both` enum (missing names and unknown fields reject
+    /// with the same text as the batch layer), `center_x` / `center_y` declare
+    /// the `0.5`-multiple rule and stay optional, and `ops` declares
+    /// `minItems` 1 / `maxItems` 1024 with its items `$ref`-ing the very same
+    /// recursive `DrawOp` schema — sub-operations are ordinary batch ops.
+    #[test]
+    fn symmetry_declares_the_axis_centers_and_recursive_sub_ops() {
+        let op: DrawOp = serde_json::from_str(
+            r#"{"type":"symmetry","axis":"x","ops":[{"type":"pixels","pixels":"0 0 纯黑"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::Symmetry(SymmetryRequest {
+                ref axis,
+                center_x: None,
+                center_y: None,
+                ref ops,
+            }) if axis == "x" && ops.len() == 1
+        ));
+        let op: DrawOp = serde_json::from_str(
+            r#"{"type":"symmetry","axis":"both","center_x":1.5,"center_y":2.0,"ops":[{"type":"line","x0":0,"y0":0,"x1":1,"y1":0,"color":"纯黑"},{"type":"symmetry","axis":"y","ops":[{"type":"rect","x0":0,"y0":0,"x1":1,"y1":1,"color":"纯黑","fill":true}]}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::Symmetry(SymmetryRequest {
+                ref axis,
+                center_x: Some(cx),
+                center_y: Some(cy),
+                ref ops,
+            }) if axis == "both" && cx == 1.5 && cy == 2.0
+                && matches!(&ops[1], DrawOp::Symmetry(_))
+        ));
+
+        // An unknown field is rejected with exactly the single-request error
+        // text at both layers, including inside a nested sub-operation.
+        let single = serde_json::from_value::<SymmetryRequest>(serde_json::json!({
+            "axis": "x", "ops": [{"type": "pixels", "pixels": "0 0 纯黑"}], "center": 1.0
+        }))
+        .unwrap_err()
+        .to_string();
+        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "symmetry", "axis": "x", "ops": [{"type": "pixels", "pixels": "0 0 纯黑"}], "center": 1.0
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(single.contains("unknown field"), "{single}");
+        assert_eq!(batch, single);
+        let nested = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "symmetry", "axis": "x",
+            "ops": [{"type": "line", "x0": 0, "y0": 0, "x1": 1, "y1": 0, "color": "纯黑", "width": 2}]
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(nested.contains("unknown field"), "{nested}");
+
+        let schema = serde_json::to_value(schemars::schema_for!(SymmetryRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let axis = &schema["properties"]["axis"];
+        assert_eq!(axis["type"], "string", "{axis}");
+        assert_eq!(
+            axis["enum"],
+            serde_json::json!(["x", "y", "both"]),
+            "{axis}"
+        );
+        for name in ["center_x", "center_y"] {
+            let field = &schema["properties"][name];
+            assert_eq!(
+                field["type"],
+                serde_json::json!(["number", "null"]),
+                "{name}: {field}"
+            );
+            let description = field["description"].as_str().unwrap_or_default();
+            assert!(description.contains("0.5"), "{name}: {description}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{4FFF}').contains(&c)),
+                "{name}: {description}"
+            );
+        }
+        let ops = &schema["properties"]["ops"];
+        assert_eq!(ops["minItems"], 1, "{ops}");
+        assert_eq!(ops["maxItems"], MAX_BATCH_OPS, "{ops}");
+        // The recursion rides a `$ref`: the items schema resolves to the very
+        // same `DrawOp` variant list the batch publishes.
+        let items = &ops["items"];
+        assert!(
+            items.get("$ref").is_some(),
+            "ops.items must ride a $ref: {items}"
+        );
+        let resolved = resolve_schema(&schema, items);
+        assert_eq!(
+            resolved["oneOf"].as_array().expect("oneOf").len(),
+            18,
+            "{resolved}"
+        );
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .map(|item| item.as_str().expect("required name"))
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["axis", "ops"], "{schema}");
+    }
+
+    /// #70 (T7): the `symmetry` sub-operations share every batch budget — the
+    /// `pixels` byte and stamp totals, the per-`grid` expansion cap and the
+    /// shared `grid` / `sprite` non-skip total all count the children, and the
+    /// offenders are named in the nested `（symmetry）的子操作第 k 步` wording.
+    #[test]
+    fn symmetry_children_share_the_pixels_and_grid_budgets() {
+        fn symmetry(children: Vec<DrawOp>) -> DrawOp {
+            DrawOp::Symmetry(SymmetryRequest {
+                axis: "x".into(),
+                center_x: None,
+                center_y: None,
+                ops: children,
+            })
+        }
+        fn pixels(text: String) -> DrawOp {
+            DrawOp::Pixels(DrawPixelsRequest {
+                pixels: text,
+                brush: None,
+            })
+        }
+        fn grid(rows: Vec<String>) -> DrawOp {
+            DrawOp::Grid(GridRequest {
+                x: 0,
+                y: 0,
+                legend: BTreeMap::new(),
+                rows,
+                scale: None,
+                flip_x: false,
+                flip_y: false,
+            })
+        }
+        fn matrix(rows: usize, cols: usize, fill: char) -> Vec<String> {
+            (0..rows).map(|_| fill.to_string().repeat(cols)).collect()
+        }
+
+        // A child `pixels` payload counts toward the aggregate stamp budget:
+        // MAX_STAMPS stamps inside the scope plus one outside crosses it.
+        let full = "0 0 H2 ".repeat(MAX_STAMPS);
+        let err = parse_batch_pixels(&[symmetry(vec![pixels(full)]), pixels("0 0 H2".into())])
+            .unwrap_err();
+        assert!(
+            matches!(&err, BatchPixelsBudget::Stamps(total) if *total == MAX_STAMPS + 1),
+            "{err:?}"
+        );
+
+        // An oversized `grid` child is named by its nested step label.
+        let err = check_grid_budget(
+            &[symmetry(vec![
+                grid(matrix(128, 128, 'a')),
+                grid(matrix(128, 129, 'a')),
+            ])],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                BatchGridBudget::SingleGrid {
+                    step,
+                    rows: 128,
+                    cols: 129,
+                } if step == "第 1 步（symmetry）的子操作第 2 步"
+            ),
+            "{err:?}"
+        );
+
+        // Children share the batch non-skip total: three full grids nested in
+        // one scope plus one outside sum to exactly 65,536, and a fifth grid
+        // child crosses the cap at its own position.
+        let full = || grid(matrix(128, 128, 'a'));
+        assert!(
+            check_grid_budget(
+                &[symmetry(vec![full(), full(), full()]), full()],
+                &BTreeMap::new()
+            )
+            .is_ok()
+        );
+        let err = check_grid_budget(
+            &[
+                symmetry(vec![full(), full(), full(), full(), full()]),
+                full(),
+            ],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, BatchGridBudget::Units(total) if *total == 5 * 16_384),
+            "{err:?}"
+        );
+    }
+
+    /// #70 (T7): `symmetry` nesting stops at [`MAX_SYMMETRY_DEPTH`] — the top
+    /// level is depth 1, one nested scope is depth 2, and a third level
+    /// rejects the batch in the pre-execution pass, naming the nested step —
+    /// while the expanded step count puts every child into the shared
+    /// `MAX_BATCH_OPS` cap.
+    #[test]
+    fn symmetry_depth_stops_at_two_and_expanded_steps_count_every_child() {
+        fn symmetry(children: Vec<DrawOp>) -> DrawOp {
+            DrawOp::Symmetry(SymmetryRequest {
+                axis: "x".into(),
+                center_x: None,
+                center_y: None,
+                ops: children,
+            })
+        }
+        fn pixels() -> DrawOp {
+            DrawOp::Pixels(DrawPixelsRequest {
+                pixels: "0 0 纯黑".into(),
+                brush: None,
+            })
+        }
+
+        // Two levels are legal; a third level is named by its nested label.
+        let depth_two = vec![symmetry(vec![symmetry(vec![pixels()])])];
+        assert!(check_symmetry_depth(&depth_two).is_ok());
+        let depth_three = vec![symmetry(vec![symmetry(vec![symmetry(vec![pixels()])])])];
+        let err = check_symmetry_depth(&depth_three).unwrap_err();
+        assert!(err.contains("symmetry 嵌套过深"), "{err}");
+        assert!(err.contains("不能超过 2 层"), "{err}");
+        assert!(err.contains("第 3 层"), "{err}");
+        assert!(
+            err.contains("第 1 步（symmetry）的子操作第 1 步（symmetry）的子操作第 1 步"),
+            "{err}"
+        );
+        assert!(err.contains("执行前整批拒绝"), "{err}");
+
+        // The expanded count walks the whole tree in execution order.
+        assert_eq!(expanded_op_count(&[pixels(), pixels(), pixels()]), 3);
+        assert_eq!(
+            expanded_op_count(&[symmetry(vec![pixels(), symmetry(vec![pixels(), pixels()])])]),
+            5
+        );
     }
 }

@@ -21,9 +21,9 @@ use crate::schema::{
     DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawOp, DrawPixelsRequest,
     DrawRectRequest, DrawTriangleRequest, ExportOutput, FloodFillRequest, GridRequest,
     ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, MirrorRequest, OutlineRequest,
-    ParsedPixels, PolygonRequest, PreviewMode, RegionRequest, ReplaceColorRequest, ReturnPreview,
-    RoundedRectRequest, SaveImageRequest, SpriteRequest, UndoRequest, check_grid_budget,
-    check_sprites, parse_batch_pixels,
+    PolygonRequest, PreparedOp, PreviewMode, RegionRequest, ReplaceColorRequest, ReturnPreview,
+    RoundedRectRequest, SaveImageRequest, SpriteRequest, SymmetryRequest, UndoRequest,
+    check_grid_budget, check_sprites, check_symmetry_depth, expanded_op_count, parse_batch_pixels,
 };
 use crate::shapes::SpriteDef;
 
@@ -343,7 +343,7 @@ impl PixelDraw {
                 canvas.height(),
             )
         };
-        let steps = ops.len();
+        let steps = expanded_op_count(&ops);
         // The success text embeds the canvas summary with the batch's
         // non-blocking warning list; an empty list renders no warning section.
         let text = format!(
@@ -493,12 +493,14 @@ impl ServerHandler for PixelDraw {
 }
 
 /// Pre-execution validation of one `ops` batch, shared by `draw_batch` and
-/// `create_canvas`'s initial `ops`: the step-count limits, the whole-batch
-/// `pixels` budgets (raw bytes and stamps), the `grid` budgets (per-matrix
-/// expansion cells and the batch non-skip total shared with `sprite`
-/// placements) and the request-scoped `sprites` template definitions are
-/// enforced before any canvas work, and every `pixels` payload is parsed
-/// exactly once so execution replays the parse instead of tokenizing twice.
+/// `create_canvas`'s initial `ops`: the step-count limit over the expanded op
+/// tree (`symmetry` sub-operations included), the `symmetry` nesting cap, the
+/// whole-batch `pixels` budgets (raw bytes and stamps, children included), the
+/// `grid` budgets (per-matrix expansion cells and the batch non-skip total
+/// shared with `sprite` placements, children included) and the request-scoped
+/// `sprites` template definitions are enforced before any canvas work, and
+/// every `pixels` payload is parsed exactly once so execution replays the parse
+/// instead of tokenizing twice.
 ///
 /// `mode` is the locked palette mode the `sprites` legend values resolve
 /// against; it is required whenever `sprites` is non-empty and unused
@@ -507,16 +509,17 @@ fn prepare_ops(
     ops: &[DrawOp],
     sprites: &BTreeMap<String, SpriteDef>,
     mode: Option<PaletteMode>,
-) -> Result<Vec<Option<ParsedPixels>>, String> {
-    if ops.len() > MAX_BATCH_OPS {
+) -> Result<Vec<PreparedOp>, String> {
+    let steps = expanded_op_count(ops);
+    if steps > MAX_BATCH_OPS {
         return Err(format!(
-            "批量操作不能超过 {MAX_BATCH_OPS} 步，当前 {} 步。",
-            ops.len()
+            "批量操作不能超过 {MAX_BATCH_OPS} 步，当前 {steps} 步。"
         ));
     }
     if ops.is_empty() {
         return Err("ops 不能为空。".into());
     }
+    check_symmetry_depth(ops)?;
     let parsed = parse_batch_pixels(ops).map_err(|budget| budget.message())?;
     // The `grid` budgets are a layer of their own over the `pixels` ones and
     // run before any canvas work as well.
@@ -559,6 +562,7 @@ fn op_name(op: &DrawOp) -> &'static str {
         DrawOp::CopyRegion(_) => "copy_region",
         DrawOp::Mirror(_) => "mirror",
         DrawOp::Outline(_) => "outline",
+        DrawOp::Symmetry(_) => "symmetry",
         DrawOp::Pixels(_) => "pixels",
     }
 }
@@ -586,11 +590,14 @@ fn aggregated_error_message(errors: &[(usize, &'static str, String)]) -> String 
     text
 }
 
-/// What one applied op step did: how many cells it wrote, and whether the step
-/// clipped down to zero canvas cells and deserves the non-blocking warning.
+/// What one applied op step did: how many cells it wrote, whether the step
+/// clipped down to zero canvas cells and deserves the non-blocking warning,
+/// and the clip notes of a `symmetry` scope's children — already in the nested
+/// `子操作第 k 步（op）…` wording relative to this step.
 struct StepOutcome {
     written: usize,
     clipped_empty: bool,
+    clip_notes: Vec<String>,
 }
 
 impl StepOutcome {
@@ -600,6 +607,7 @@ impl StepOutcome {
         Self {
             written,
             clipped_empty: written == 0,
+            clip_notes: Vec::new(),
         }
     }
 
@@ -609,7 +617,26 @@ impl StepOutcome {
         Self {
             written,
             clipped_empty: false,
+            clip_notes: Vec::new(),
         }
+    }
+}
+
+/// One applied step's failure: the step itself, or the named child steps of a
+/// `symmetry` scope. Child failures are kept separate so each one joins the
+/// aggregated batch answer as its own `- 第 n 步（symmetry）：子操作第 k 步（op）：
+/// 原因` line at every nesting level.
+enum ApplyError {
+    /// The step itself failed with this reason.
+    Step(CanvasError),
+    /// One or more `symmetry` sub-operations failed: 1-based child step, child
+    /// wire name, reason (already nested for deeper scopes).
+    Children(Vec<(usize, &'static str, String)>),
+}
+
+impl From<CanvasError> for ApplyError {
+    fn from(err: CanvasError) -> Self {
+        Self::Step(err)
     }
 }
 
@@ -628,7 +655,7 @@ impl StepOutcome {
 fn apply_ops(
     canvas: &mut Canvas,
     ops: &[DrawOp],
-    parsed: &[Option<ParsedPixels>],
+    prepared: &[PreparedOp],
     sprites: &BTreeMap<String, SpriteDef>,
 ) -> Result<(usize, Vec<String>), String> {
     canvas.begin_batch();
@@ -636,8 +663,14 @@ fn apply_ops(
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     for (index, op) in ops.iter().enumerate() {
-        match apply_draw_op(canvas, op, parsed[index].as_ref(), sprites) {
+        match apply_draw_op(canvas, op, &prepared[index], sprites) {
             Ok(step) => {
+                // A `symmetry` scope's clipped children warn in the nested
+                // `子操作第 k 步（op）` wording before the scope's own stamped
+                // warning.
+                for note in &step.clip_notes {
+                    warnings.push(format!("第 {} 步（{}）：{note}", index + 1, op_name(op)));
+                }
                 if step.clipped_empty
                     && let Some(name) = clip_warned_op_name(op)
                 {
@@ -648,7 +681,18 @@ fn apply_ops(
                 }
                 total += step.written;
             }
-            Err(err) => errors.push((index + 1, op_name(op), err.to_string())),
+            Err(ApplyError::Step(err)) => {
+                errors.push((index + 1, op_name(op), err.to_string()));
+            }
+            Err(ApplyError::Children(children)) => {
+                for (child_step, child_name, reason) in children {
+                    errors.push((
+                        index + 1,
+                        op_name(op),
+                        format!("子操作第 {child_step} 步（{child_name}）：{reason}"),
+                    ));
+                }
+            }
         }
     }
     if !errors.is_empty() {
@@ -662,9 +706,9 @@ fn apply_ops(
 fn apply_draw_op(
     canvas: &mut Canvas,
     op: &DrawOp,
-    pixels: Option<&ParsedPixels>,
+    prepared: &PreparedOp,
     sprites: &BTreeMap<String, SpriteDef>,
-) -> Result<StepOutcome, CanvasError> {
+) -> Result<StepOutcome, ApplyError> {
     match op {
         DrawOp::Line(DrawLineRequest {
             x0,
@@ -678,6 +722,7 @@ fn apply_draw_op(
             canvas
                 .paint_line(*x0, *y0, *x1, *y1, color, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::Rect(DrawRectRequest {
             x0,
@@ -692,6 +737,7 @@ fn apply_draw_op(
             canvas
                 .paint_rect(*x0, *y0, *x1, *y1, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::Triangle(DrawTriangleRequest {
             x0,
@@ -708,6 +754,7 @@ fn apply_draw_op(
             canvas
                 .paint_triangle(*x0, *y0, *x1, *y1, *x2, *y2, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::Circle(DrawCircleRequest {
             x,
@@ -721,6 +768,7 @@ fn apply_draw_op(
             canvas
                 .paint_circle(*x, *y, *diameter, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::Ellipse(DrawEllipseRequest {
             x,
@@ -735,6 +783,7 @@ fn apply_draw_op(
             canvas
                 .paint_ellipse(*x, *y, *width, *height, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::Diamond(DrawDiamondRequest {
             x,
@@ -749,6 +798,7 @@ fn apply_draw_op(
             canvas
                 .paint_diamond(*x, *y, *width, *height, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::Curve(DrawCurveRequest {
             points,
@@ -762,10 +812,12 @@ fn apply_draw_op(
                 canvas
                     .paint_curve_fill(&path, color, brush)
                     .map(StepOutcome::stamped)
+                    .map_err(ApplyError::from)
             } else {
                 canvas
                     .paint_curve(&path, color, brush)
                     .map(StepOutcome::stamped)
+                    .map_err(ApplyError::from)
             }
         }
         DrawOp::Grid(GridRequest {
@@ -784,6 +836,7 @@ fn apply_draw_op(
             Ok(StepOutcome {
                 written: outcome.written,
                 clipped_empty: outcome.written == 0 && outcome.requested > 0,
+                clip_notes: Vec::new(),
             })
         }
         DrawOp::Sprite(SpriteRequest {
@@ -812,6 +865,7 @@ fn apply_draw_op(
             Ok(StepOutcome {
                 written: outcome.written,
                 clipped_empty: outcome.written == 0 && outcome.requested > 0,
+                clip_notes: Vec::new(),
             })
         }
         DrawOp::Polygon(PolygonRequest {
@@ -825,6 +879,7 @@ fn apply_draw_op(
             canvas
                 .paint_polygon(&vertices, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::RoundedRect(RoundedRectRequest {
             x0,
@@ -840,10 +895,12 @@ fn apply_draw_op(
             canvas
                 .paint_rounded_rect(*x0, *y0, *x1, *y1, *radius, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
-        DrawOp::FloodFill(FloodFillRequest { x, y, color }) => {
-            canvas.flood_fill(*x, *y, color).map(StepOutcome::quiet)
-        }
+        DrawOp::FloodFill(FloodFillRequest { x, y, color }) => canvas
+            .flood_fill(*x, *y, color)
+            .map(StepOutcome::quiet)
+            .map_err(ApplyError::from),
         DrawOp::ReplaceColor(ReplaceColorRequest {
             from,
             to,
@@ -862,7 +919,8 @@ fn apply_draw_op(
                 *x1,
                 *y1,
             )
-            .map(|outcome| StepOutcome::quiet(outcome.written)),
+            .map(|outcome| StepOutcome::quiet(outcome.written))
+            .map_err(ApplyError::from),
         DrawOp::CopyRegion(RegionRequest {
             x0,
             y0,
@@ -878,7 +936,9 @@ fn apply_draw_op(
             .map(|outcome| StepOutcome {
                 written: outcome.written,
                 clipped_empty: outcome.dest_clipped_empty,
-            }),
+                clip_notes: Vec::new(),
+            })
+            .map_err(ApplyError::from),
         DrawOp::Mirror(MirrorRequest {
             x0,
             y0,
@@ -900,7 +960,9 @@ fn apply_draw_op(
             .map(|outcome| StepOutcome {
                 written: outcome.written,
                 clipped_empty: outcome.dest_clipped_empty,
-            }),
+                clip_notes: Vec::new(),
+            })
+            .map_err(ApplyError::from),
         DrawOp::Outline(OutlineRequest {
             color,
             connectivity,
@@ -919,12 +981,82 @@ fn apply_draw_op(
                 *x1,
                 *y1,
             )
-            .map(|outcome| StepOutcome::quiet(outcome.written)),
+            .map(|outcome| StepOutcome::quiet(outcome.written))
+            .map_err(ApplyError::from),
+        DrawOp::Symmetry(SymmetryRequest {
+            axis,
+            center_x,
+            center_y,
+            ops,
+        }) => {
+            // Empty scope: nothing to mirror, an ordinary step error.
+            if ops.is_empty() {
+                return Err(CanvasError::InvalidOp {
+                    message: "symmetry 的 ops 不能为空：至少给 1 个子操作。".into(),
+                }
+                .into());
+            }
+            canvas.begin_symmetry(axis, *center_x, *center_y)?;
+            debug_assert_eq!(ops.len(), prepared.children.len());
+            let mut children_errors: Vec<(usize, &'static str, String)> = Vec::new();
+            let mut clip_notes: Vec<String> = Vec::new();
+            for (child_step, (child, child_prepared)) in
+                ops.iter().zip(&prepared.children).enumerate()
+            {
+                let child_step = child_step + 1;
+                match apply_draw_op(canvas, child, child_prepared, sprites) {
+                    Ok(outcome) => {
+                        // Deeper scopes rewrap their notes on the way out, so
+                        // every note carries its full `子操作` chain.
+                        for note in outcome.clip_notes {
+                            clip_notes.push(format!(
+                                "子操作第 {child_step} 步（{}）：{note}",
+                                op_name(child)
+                            ));
+                        }
+                        if outcome.clipped_empty
+                            && let Some(name) = clip_warned_op_name(child)
+                        {
+                            clip_notes.push(format!(
+                                "子操作第 {child_step} 步（{name}）参数合法，但裁剪后没有格子落入画布，该子操作未写入任何格子。"
+                            ));
+                        }
+                    }
+                    Err(ApplyError::Step(err)) => {
+                        children_errors.push((child_step, op_name(child), err.to_string()));
+                    }
+                    Err(ApplyError::Children(grand_children)) => {
+                        for (grand_step, grand_name, reason) in grand_children {
+                            children_errors.push((
+                                child_step,
+                                op_name(child),
+                                format!("子操作第 {grand_step} 步（{grand_name}）：{reason}"),
+                            ));
+                        }
+                    }
+                }
+                // Each child syncs its captured writes before the next one
+                // runs, so later children see the symmetric picture.
+                canvas.sync_symmetry();
+            }
+            let written = canvas.end_symmetry();
+            if !children_errors.is_empty() {
+                return Err(ApplyError::Children(children_errors));
+            }
+            Ok(StepOutcome {
+                written,
+                clipped_empty: written == 0,
+                clip_notes,
+            })
+        }
         DrawOp::Pixels(DrawPixelsRequest { brush, .. }) => {
             // `draw_batch` parses every payload once before the first op runs
             // and always hands the matching outcome in, so there is no second
             // parse here — only the stored result is replayed.
-            let parsed = pixels.expect("draw_batch pre-parses every pixels payload");
+            let parsed = prepared
+                .pixels
+                .as_ref()
+                .expect("draw_batch pre-parses every pixels payload");
             let updates = parsed.as_ref().map_err(|message| CanvasError::InvalidOp {
                 message: message.clone(),
             })?;
@@ -935,6 +1067,7 @@ fn apply_draw_op(
             Ok(StepOutcome {
                 written,
                 clipped_empty: written == 0 && !updates.is_empty(),
+                clip_notes: Vec::new(),
             })
         }
     }
@@ -4031,5 +4164,377 @@ mod tests {
             crate::pattern::encode_png(&before).unwrap()
         );
         assert_ne!(response_png(&drawn), before.encode_png_8x().unwrap());
+    }
+
+    /// #70 (T7): a `symmetry` step's sub-operation errors join the aggregated
+    /// batch answer in the nested wording — `第 n 步（symmetry）：子操作第 k 步
+    /// （op）：原因`, one line per bad child at every nesting level, unknown
+    /// colors carrying their candidates — and the batch stays atomic with its
+    /// history untouched. Twelve bad children still stop at the ten reported
+    /// lines and name the total.
+    #[tokio::test]
+    async fn symmetry_steps_aggregate_child_errors_in_the_nested_wording() {
+        fn pixels(text: &str) -> DrawOp {
+            DrawOp::Pixels(DrawPixelsRequest {
+                pixels: text.into(),
+                brush: None,
+            })
+        }
+        fn symmetry(axis: &str, children: Vec<DrawOp>) -> DrawOp {
+            DrawOp::Symmetry(SymmetryRequest {
+                axis: axis.into(),
+                center_x: None,
+                center_y: None,
+                ops: children,
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        let blank = server.canvas.lock().unwrap().as_ref().unwrap().codes();
+        let undo = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
+
+        let rejected = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    symmetry(
+                        "x",
+                        vec![
+                            pixels("0 0 纯黑"),
+                            DrawOp::Rect(DrawRectRequest {
+                                x0: 0,
+                                y0: 0,
+                                x1: 1,
+                                y1: 1,
+                                color: "彩虹".into(),
+                                fill: true,
+                                brush: None,
+                            }),
+                            DrawOp::Line(DrawLineRequest {
+                                x0: 0,
+                                y0: 0,
+                                x1: 1,
+                                y1: 0,
+                                color: "纯黑".into(),
+                                brush: Some(3),
+                            }),
+                        ],
+                    ),
+                    DrawOp::Line(DrawLineRequest {
+                        x0: 400,
+                        y0: 0,
+                        x1: 1,
+                        y1: 0,
+                        color: "纯黑".into(),
+                        brush: None,
+                    }),
+                    symmetry("y", vec![symmetry("x", vec![pixels("0 400 F2")])]),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+        let assert_line = |text: &str, step: usize, op: &str, reason: &str| {
+            let line = format!("- 第 {step} 步（{op}）：");
+            let at = text
+                .find(&line)
+                .unwrap_or_else(|| panic!("{line} missing from {text}"));
+            assert!(text[at..].contains(reason), "{reason} missing from {text}");
+        };
+        let text = tool_text(&rejected);
+        assert_line(text, 1, "symmetry", "子操作第 2 步（rect）：未知颜色");
+        assert_line(text, 1, "symmetry", "最接近的候选");
+        assert_line(text, 1, "symmetry", "子操作第 3 步（line）：笔刷大小无效");
+        assert_line(text, 2, "line", "坐标超出允许范围");
+        assert_line(
+            text,
+            3,
+            "symmetry",
+            "子操作第 1 步（symmetry）：子操作第 1 步（pixels）：无效的 Y 坐标「400」",
+        );
+        assert!(
+            text.starts_with("批量预校验未通过，整批已拒绝，画布与 undo 历史不变："),
+            "{text}"
+        );
+
+        // The rejected batch rolled back completely: same picture, same
+        // history.
+        let guard = server.canvas.lock().unwrap();
+        let canvas = guard.as_ref().unwrap();
+        assert_eq!(canvas.codes(), blank);
+        assert_eq!(canvas.undo_len(), undo);
+        drop(guard);
+
+        // Twelve bad children report the first ten lines and name the total.
+        let flooded = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![symmetry(
+                    "x",
+                    (0..12)
+                        .map(|_| {
+                            DrawOp::Rect(DrawRectRequest {
+                                x0: 0,
+                                y0: 0,
+                                x1: 0,
+                                y1: 0,
+                                color: "彩虹".into(),
+                                fill: true,
+                                brush: None,
+                            })
+                        })
+                        .collect(),
+                )],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(flooded.is_error, Some(true));
+        let text = tool_text(&flooded);
+        assert_line(text, 1, "symmetry", "子操作第 10 步（rect）");
+        assert!(!text.contains("子操作第 11 步"), "{text}");
+        assert!(
+            text.contains("（共 12 条错误，仅显示前 10 条。）"),
+            "{text}"
+        );
+    }
+
+    /// #70 (T7): fully clipped `symmetry` children warn in the nested wording
+    /// while the scope itself stays the stamped family — a scope that ends up
+    /// writing nothing carries its own 1-based warning and records no undo
+    /// step, and a successful symmetric batch is still exactly one undo step
+    /// that restores the whole picture.
+    #[tokio::test]
+    async fn symmetry_children_warn_when_clipped_and_the_scope_undoes_as_one() {
+        fn pixels(text: &str) -> DrawOp {
+            DrawOp::Pixels(DrawPixelsRequest {
+                pixels: text.into(),
+                brush: None,
+            })
+        }
+        fn symmetry(axis: &str, children: Vec<DrawOp>) -> DrawOp {
+            DrawOp::Symmetry(SymmetryRequest {
+                axis: axis.into(),
+                center_x: None,
+                center_y: None,
+                ops: children,
+            })
+        }
+        fn grid(x: i32, y: i32) -> DrawOp {
+            DrawOp::Grid(GridRequest {
+                x,
+                y,
+                legend: std::collections::BTreeMap::from([("a".to_string(), "纯黑".to_string())]),
+                rows: vec![String::from("a")],
+                scale: None,
+                flip_x: false,
+                flip_y: false,
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+
+        // Child 1 clips away entirely and warns; child 2 writes one bead (and
+        // its mirror), so the scope itself stays quiet.
+        let drawn = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![symmetry("x", vec![grid(10, 10), pixels("0 0 纯黑")])],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(drawn.is_error, Some(true), "{drawn:?}");
+        let text = tool_text(&drawn).to_string();
+        assert!(
+            text.contains(
+                "- 第 1 步（symmetry）：子操作第 1 步（grid）参数合法，但裁剪后没有格子落入画布，该子操作未写入任何格子。"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("第 1 步（symmetry）参数合法"), "{text}");
+
+        // A scope whose only child clips away warns as a whole step too and
+        // records no undo step — zero writes stay zero steps.
+        let undo = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
+        let empty = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![symmetry("x", vec![pixels("20 20 纯黑")])],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(empty.is_error, Some(true), "{empty:?}");
+        let text = tool_text(&empty).to_string();
+        assert!(
+            text.contains(
+                "- 第 1 步（symmetry）：子操作第 1 步（pixels）参数合法，但裁剪后没有格子落入画布，该子操作未写入任何格子。"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "- 第 1 步（symmetry）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            undo
+        );
+
+        // One successful batch with a `symmetry` step is exactly one undo step
+        // that restores the whole picture.
+        let before = server
+            .canvas
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .codes()
+            .to_vec();
+        let undo_before = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
+        let drawn = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![symmetry("x", vec![pixels("1 1 正红")]), pixels("0 0 纯黑")],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(drawn.is_error, Some(true), "{drawn:?}");
+        {
+            let guard = server.canvas.lock().unwrap();
+            let canvas = guard.as_ref().unwrap();
+            let codes = canvas.codes();
+            assert_eq!(canvas.undo_len(), undo_before + 1);
+            // Hand-derived 4×4 rows at cx2 = 3: (1, 1) → index 5 and its
+            // mirror (2, 1) → index 6.
+            assert_eq!(codes[5], Some("F2"));
+            assert_eq!(codes[6], Some("F2"));
+            assert_eq!(codes[0], Some("H7"));
+        }
+        let undone = server
+            .undo(Parameters(UndoRequest { steps: Some(1) }))
+            .await
+            .unwrap();
+        assert_ne!(undone.is_error, Some(true), "{undone:?}");
+        let guard = server.canvas.lock().unwrap();
+        assert_eq!(guard.as_ref().unwrap().codes(), before);
+    }
+
+    /// #70 (T7): the structural `symmetry` rules run in the pre-execution pass
+    /// on both entry points — nesting deeper than `MAX_SYMMETRY_DEPTH` and a
+    /// batch whose expanded step count crosses `MAX_BATCH_OPS` reject before a
+    /// single step runs (the children count toward the shared cap), while an
+    /// empty `symmetry.ops` is an ordinary aggregated step error.
+    #[tokio::test]
+    async fn symmetry_structure_and_expanded_caps_reject_on_both_entry_points() {
+        fn pixels() -> DrawOp {
+            DrawOp::Pixels(DrawPixelsRequest {
+                pixels: "0 0 纯黑".into(),
+                brush: None,
+            })
+        }
+        fn symmetry(axis: &str, children: Vec<DrawOp>) -> DrawOp {
+            DrawOp::Symmetry(SymmetryRequest {
+                axis: axis.into(),
+                center_x: None,
+                center_y: None,
+                ops: children,
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+
+        // Three levels of nesting: rejected before anything runs.
+        let deep = vec![symmetry(
+            "x",
+            vec![symmetry("y", vec![symmetry("both", vec![pixels()])])],
+        )];
+        let over_batch = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: deep.clone(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(over_batch.is_error, Some(true));
+        let text = tool_text(&over_batch);
+        assert!(text.contains("symmetry 嵌套过深"), "{text}");
+        assert!(text.contains("第 3 层"), "{text}");
+        let over_create = server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                sprites: None,
+                ops: Some(deep),
+                preview: Some(PreviewMode::None),
+                width: 8,
+                height: 8,
+                palette: Some("24".into()),
+                background: Background::White,
+                background_color: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(over_create.is_error, Some(true));
+        assert!(tool_text(&over_create).contains("symmetry 嵌套过深"));
+
+        // 1 top-level scope + 1024 children = 1025 expanded steps: rejected
+        // naming the expanded count; 1023 children fit the shared cap exactly.
+        let over = vec![symmetry("x", (0..1024).map(|_| pixels()).collect())];
+        let rejected = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: over,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+        assert!(
+            tool_text(&rejected).contains("批量操作不能超过 1024 步，当前 1025 步。"),
+            "{}",
+            tool_text(&rejected)
+        );
+        let fits = vec![symmetry("x", (0..1023).map(|_| pixels()).collect())];
+        let accepted = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: fits,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(accepted.is_error, Some(true), "{accepted:?}");
+        assert!(
+            tool_text(&accepted).contains("批量已执行 1024 步"),
+            "{}",
+            tool_text(&accepted)
+        );
+
+        // An empty sub-operation list is an ordinary aggregated step error.
+        let empty = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![symmetry("x", vec![])],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(empty.is_error, Some(true));
+        assert!(
+            tool_text(&empty).contains("- 第 1 步（symmetry）：symmetry 的 ops 不能为空"),
+            "{}",
+            tool_text(&empty)
+        );
     }
 }

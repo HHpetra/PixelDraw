@@ -3778,9 +3778,9 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
     assert!(batch.contains("一次"), "{batch}");
 }
 
-/// #41 / #56 / #66 (T3) / #68 (T5) / #69 (T6) / #65 (T2): every field of every
-/// `draw_batch` op still carries a Chinese `description`, and the seventeen
-/// kept op wire names stay frozen.
+/// #41 / #56 / #66 (T3) / #68 (T5) / #69 (T6) / #65 (T2) / #70 (T7): every
+/// field of every `draw_batch` op still carries a Chinese `description`, and
+/// the eighteen kept op wire names stay frozen.
 #[test]
 fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let output = tempfile::tempdir().expect("output directory");
@@ -3788,7 +3788,7 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let listed = process.request(2, "tools/list", json!({}));
     let input = &tool(&listed, "draw_batch")["inputSchema"];
     let variants = batch_ops(input);
-    assert_eq!(variants.len(), 17, "{input}");
+    assert_eq!(variants.len(), 18, "{input}");
 
     // The wire names of the op discriminators stay frozen.
     let kept_ops = [
@@ -3809,6 +3809,7 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
         "mirror",
         "outline",
         "sprite",
+        "symmetry",
     ];
     let mut seen = Vec::new();
     for op in &variants {
@@ -3849,6 +3850,19 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
         .collect();
     curve_fields.sort_unstable();
     assert_eq!(curve_fields, ["brush", "color", "fill", "points"]);
+    // #70 (T7): the `symmetry` payload freezes its field set to the scope
+    // contract — the axis, the two half-integer centers and the recursive
+    // sub-operation list.
+    let symmetry = op_variant(&variants, "symmetry");
+    let mut symmetry_fields: Vec<&str> = symmetry["properties"]
+        .as_object()
+        .expect("symmetry properties")
+        .keys()
+        .map(String::as_str)
+        .filter(|name| *name != "type")
+        .collect();
+    symmetry_fields.sort_unstable();
+    assert_eq!(symmetry_fields, ["axis", "center_x", "center_y", "ops"]);
     seen.sort_unstable();
     let mut expected: Vec<&str> = kept_ops.to_vec();
     expected.sort_unstable();
@@ -4062,9 +4076,9 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert_eq!(copy["additionalProperties"], false, "{copy}");
 
     // #56: `DrawOp` reuses the kept request structs, so the batch payloads
-    // publish the same bounds and the seventeen frozen op names — the four
+    // publish the same bounds and the eighteen frozen op names — the four
     // removed op types are gone from the schema entirely.
-    assert_eq!(variants.len(), 17, "{batch}");
+    assert_eq!(variants.len(), 18, "{batch}");
 
     // #64 (T1): the `grid` payload publishes the signed anchor range, the
     // `rows` floor and the 1..=8 `scale` enum.
@@ -4082,6 +4096,35 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
         grid_scale["enum"],
         json!([1, 2, 3, 4, 5, 6, 7, 8]),
         "{grid_scale}"
+    );
+
+    // #70 (T7): the `symmetry` payload publishes the `x` / `y` / `both` axis
+    // enum, the numeric half-integer centers and the bounded recursive
+    // sub-operation list (its items ride the same `DrawOp` `$ref`).
+    let symmetry = op_variant(&variants, "symmetry");
+    let axis = resolve(symmetry, &symmetry["properties"]["axis"]);
+    assert_eq!(axis["type"], "string", "{axis}");
+    assert_eq!(axis["enum"], json!(["x", "y", "both"]), "{axis}");
+    for name in ["center_x", "center_y"] {
+        let field = resolve(symmetry, &symmetry["properties"][name]);
+        assert_eq!(field["type"], json!(["number", "null"]), "{name}: {field}");
+        assert!(field["format"] == "double", "{name}: {field}");
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "{name}: {field}"
+        );
+    }
+    let sub_ops = resolve(symmetry, &symmetry["properties"]["ops"]);
+    assert_eq!(sub_ops["minItems"], 1, "{sub_ops}");
+    assert_eq!(sub_ops["maxItems"], 1024, "{sub_ops}");
+    let items = &sub_ops["items"];
+    assert!(items.get("$ref").is_some(), "symmetry.ops items: {items}");
+    assert_eq!(
+        resolve(batch, items)["oneOf"]
+            .as_array()
+            .expect("oneOf")
+            .len(),
+        18
     );
 
     // #66 (T3): the `polygon` payload publishes the 3..=1024 vertex bounds and
