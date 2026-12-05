@@ -4359,6 +4359,66 @@ fn stdio_undo_description_and_instructions_document_the_16_step_limit() {
     }
 }
 
+/// #62 (T7): the `save_image` description and the server instructions document
+/// the `return_preview` rules — `pixel` (the default) attaches only the light
+/// 8x pixel-art PNG and never the pattern sheet, `none` attaches no PNG at
+/// all, `all` attaches every exported PNG — and the `draw_batch` description
+/// and instructions keep documenting the aggregated pre-validation (at most
+/// the first 10 step-numbered errors) and the closest-candidate suggestions
+/// next to the embedded canvas summary.
+#[test]
+fn stdio_tool_descriptions_document_the_export_preview_and_batch_diagnostics() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    let initialized = process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "t7-preview-doc-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let listed = process.request(2, "tools/list", json!({}));
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+
+    let save = tool(&listed, "save_image")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "return_preview",
+        "只附带 1 张 8 倍像素画",
+        "不附带任何 PNG",
+        "全部 PNG",
+    ] {
+        assert!(save.contains(phrase), "{phrase} missing from: {save}");
+    }
+    for phrase in ["return_preview", "只附带 1 张 8 倍像素画", "不附带任何 PNG"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in ["预校验", "前 10 条", "最接近的候选", "画布摘要"] {
+        assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+}
+
 /// #60 (T5): `create_canvas`'s initial `ops` run through the same structures
 /// and pipeline as `draw_batch` — unaligned thick-brush `pixels`, transparent
 /// `copy_region` and the `replace_color` map behave identically in one call,
