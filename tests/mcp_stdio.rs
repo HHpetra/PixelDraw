@@ -2332,7 +2332,7 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         ("draw_circle", "绘制圆形", false, false, false, false),
         ("draw_ellipse", "绘制椭圆", false, false, false, false),
         ("draw_diamond", "绘制像素菱形", false, false, false, false),
-        ("draw_motif", "盖印预置小图形", false, false, false, false),
+        ("draw_motif", "盖预置小图形", false, false, false, false),
         ("draw_curve", "绘制曲线", false, false, false, false),
         ("flood_fill", "油漆桶填充", false, false, false, false),
         ("fill_background", "覆盖背景色", false, true, false, false),

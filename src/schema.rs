@@ -98,7 +98,7 @@ pub(crate) struct DrawLineRequest {
     pub(crate) x1: u32,
     /// 终点 Y
     pub(crate) y1: u32,
-    /// 颜色（当前色表的中文名或 MARD 色号）
+    /// 规范化色号（当前色表的中文名或 MARD 色号）
     pub(crate) color: String,
     /// 线宽笔刷：1、2、4 或 8，默认 1。按画笔大小加粗，不要求网格对齐。
     #[serde(default)]
