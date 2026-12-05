@@ -462,7 +462,8 @@ fn clip_warned_op_name(op: &DrawOp) -> Option<&'static str> {
         DrawOp::Diamond(_) => Some("diamond"),
         DrawOp::Curve(_) => Some("curve"),
         DrawOp::Pixels(_) => Some("pixels"),
-        DrawOp::FloodFill(_) | DrawOp::ReplaceColor(_) | DrawOp::CopyRegion(_) => None,
+        DrawOp::CopyRegion(_) => Some("copy_region"),
+        DrawOp::FloodFill(_) | DrawOp::ReplaceColor(_) => None,
     }
 }
 
@@ -658,7 +659,10 @@ fn apply_draw_op(
             skip_empty,
         }) => canvas
             .copy_region(*x0, *y0, *x1, *y1, *dx, *dy, *tx, *ty, *skip_empty)
-            .map(|outcome| StepOutcome::quiet(outcome.written)),
+            .map(|outcome| StepOutcome {
+                written: outcome.written,
+                clipped_empty: outcome.dest_clipped_empty,
+            }),
         DrawOp::Pixels(DrawPixelsRequest { brush, .. }) => {
             // `draw_batch` parses every payload once before the first op runs
             // and always hands the matching outcome in, so there is no second
@@ -1612,6 +1616,67 @@ mod tests {
         let text = tool_text(&empty);
         assert!(text.contains("第 1 步"), "{text}");
         assert!(text.contains("第 2 步"), "{text}");
+        assert!(text.contains("可撤回 1 步"), "{text}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
+    }
+
+    /// #60 (T5): a copy step whose destination rectangle clips down to zero
+    /// canvas cells is not an error — the batch succeeds, the summary warns
+    /// with the 1-based step number and the canvas keeps its cells and history.
+    #[tokio::test]
+    async fn fully_clipped_copy_region_steps_warn_with_1_based_step_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        let clipped_copy = || {
+            DrawOp::CopyRegion(RegionRequest {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+                dx: None,
+                dy: None,
+                tx: Some(9),
+                ty: Some(0),
+                skip_empty: false,
+            })
+        };
+        let result = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "0 0 纯黑".into(),
+                        brush: None,
+                    }),
+                    clipped_copy(),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result);
+        assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+        assert!(text.contains("第 2 步"), "{text}");
+        assert!(text.contains("copy_region"), "{text}");
+        assert!(!text.contains("第 1 步"), "{text}");
+        assert!(text.contains("可撤回 1 步"), "{text}");
+
+        // A batch that is only a clipped copy writes nothing and records no
+        // undo step.
+        let empty = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![clipped_copy()],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(empty.is_error, Some(true), "{empty:?}");
+        let text = tool_text(&empty);
+        assert!(text.contains("第 1 步"), "{text}");
         assert!(text.contains("可撤回 1 步"), "{text}");
         assert_eq!(
             server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),

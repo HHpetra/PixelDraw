@@ -3779,6 +3779,105 @@ fn stdio_copy_region_skip_empty_overlays_only_beads() {
     assert_eq!(img.to_rgba8().get_pixel(8, 0).0[3], 0, "source 空格");
 }
 
+/// #60 (T5): `copy_region` destination clipping over the wire — an overhanging
+/// destination writes its surviving cells (fed from the matching source
+/// cells), a fully clipped destination warns with its 1-based step number and
+/// leaves the sheet untouched, while source endpoints and the dx/dy vs tx/ty
+/// exclusivity keep rejecting whole calls.
+#[test]
+fn stdio_copy_region_clips_the_destination_and_warns_when_fully_clipped() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":2,"palette":"24"}}),
+    );
+    let drawn = process.request(
+        3,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 正红"})),
+    );
+    assert!(!tool_failed(&drawn), "{drawn}");
+
+    // dx=3: the 2-cell source lands at (3..5, 0) and keeps (3, 0), fed from
+    // source (0, 0) — 正红.
+    let copied = process.request(
+        4,
+        "tools/call",
+        one_op(
+            "copy_region",
+            json!({"x0":0,"y0":0,"x1":1,"y1":0,"dx":3,"dy":0}),
+        ),
+    );
+    assert!(!tool_failed(&copied), "{copied}");
+    let text = copied["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("共绘制 1 个格"), "{text}");
+    let img = image::load_from_memory(&tool_png(&copied))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(cell(&img, 3, 0), [0xFC, 0x3D, 0x46], "clipped destination");
+    assert_eq!(cell(&img, 2, 0), [254, 255, 255], "outside the block");
+    let copied_png = tool_png(&copied);
+
+    // A fully clipped destination warns with its step number and changes
+    // nothing.
+    let warned = process.request(
+        5,
+        "tools/call",
+        one_op(
+            "copy_region",
+            json!({"x0":0,"y0":0,"x1":0,"y1":0,"tx":9,"ty":0}),
+        ),
+    );
+    assert!(!tool_failed(&warned), "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步"), "{text}");
+    assert!(text.contains("copy_region"), "{text}");
+    assert!(text.contains("共绘制 0 个格"), "{text}");
+    let still = process.request(
+        6,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"clip-kept","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), copied_png);
+
+    // Source endpoints and the addressing exclusivity still reject whole calls.
+    let mut id = 7u64;
+    for (arguments, expected) in [
+        (
+            one_op(
+                "copy_region",
+                json!({"x0":0,"y0":0,"x1":9,"y1":0,"dx":1,"dy":0}),
+            ),
+            "坐标越界",
+        ),
+        (
+            one_op(
+                "copy_region",
+                json!({"x0":0,"y0":0,"x1":0,"y1":0,"dx":1,"dy":0,"tx":2,"ty":0}),
+            ),
+            "只能给一组",
+        ),
+        (
+            one_op("copy_region", json!({"x0":0,"y0":0,"x1":0,"y1":0})),
+            "只能给一组",
+        ),
+    ] {
+        let response = process.exchange(id, "tools/call", arguments);
+        id += 1;
+        assert!(tool_failed(&response), "{response}");
+        assert!(failure_text(&response).contains(expected), "{response}");
+    }
+    let final_png = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"rejects-kept","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&final_png), copied_png);
+}
+
 #[test]
 fn stdio_save_image_rejects_empty_stems_and_dot_dash_prefixed_names() {
     let output = tempfile::tempdir().unwrap();

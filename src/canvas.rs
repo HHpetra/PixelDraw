@@ -145,11 +145,15 @@ pub struct RegionOutcome {
     pub y0: u32,
     pub x1: u32,
     pub y1: u32,
-    /// Inclusive destination bounds.
+    /// Inclusive destination bounds after clipping to the canvas: exactly the
+    /// cells the copy could reach. All zero when `dest_clipped_empty` is true.
     pub nx0: u32,
     pub ny0: u32,
     pub nx1: u32,
     pub ny1: u32,
+    /// True when the destination rectangle missed the canvas entirely: nothing
+    /// is written, and the batch reports a non-blocking warning.
+    pub dest_clipped_empty: bool,
 }
 
 /// Maximum number of undo snapshots kept per canvas.
@@ -1251,9 +1255,11 @@ impl Canvas {
     /// Copy the inclusive source rectangle onto a new position.
     ///
     /// Pass exactly one address pair: relative `(dx, dy)`, or absolute
-    /// destination top-left `(tx, ty)`. A source endpoint or a destination
-    /// rectangle outside the canvas is rejected and the canvas is left
-    /// unchanged. The source stays. `skip_empty` decides what the source's
+    /// destination top-left `(tx, ty)`. A source endpoint outside the canvas is
+    /// rejected and the canvas is left unchanged. The destination rectangle may
+    /// overhang the canvas and clips to it; one that clips down to zero cells
+    /// writes nothing and reports [`RegionOutcome::dest_clipped_empty`]. The
+    /// source stays. `skip_empty` decides what the source's
     /// empty cells (空格) do at the destination: `false` covers the destination
     /// block cell for cell (empty cells included), `true` overlays only beads
     /// and leaves the destination cells under source empty cells untouched.
@@ -1316,22 +1322,43 @@ impl Canvas {
             ),
             RegionAddress::Origin(tx, ty) => (i64::from(tx), i64::from(ty)),
         };
-        let fits = origin_x >= 0
-            && origin_y >= 0
-            && origin_x + i64::from(w) <= i64::from(self.width)
-            && origin_y + i64::from(h) <= i64::from(self.height);
-        if !fits {
-            return Err(CanvasError::InvalidOp {
-                message: format!(
-                    "目标区域越界：起点 ({origin_x}, {origin_y}) 加尺寸 {w}x{h} 超出 0..{} x 0..{}。请调整 dx/dy 或 tx/ty。",
-                    self.width, self.height
-                ),
+        // #60 (T5): the destination rectangle may overhang the canvas and
+        // clips to it. A rectangle that misses the canvas entirely writes
+        // nothing — `dest_clipped_empty` names that case for the batch warning.
+        let clip_x0 = origin_x.max(0);
+        let clip_y0 = origin_y.max(0);
+        let clip_x1 = origin_x
+            .saturating_add(i64::from(w))
+            .min(i64::from(self.width));
+        let clip_y1 = origin_y
+            .saturating_add(i64::from(h))
+            .min(i64::from(self.height));
+        let dest_clipped_empty = clip_x0 >= clip_x1 || clip_y0 >= clip_y1;
+        let (nx0, ny0, nx1, ny1) = if dest_clipped_empty {
+            (0, 0, 0, 0)
+        } else {
+            (
+                u32::try_from(clip_x0).expect("clipped origin is on the canvas"),
+                u32::try_from(clip_y0).expect("clipped origin is on the canvas"),
+                u32::try_from(clip_x1 - 1).expect("clipped end is on the canvas"),
+                u32::try_from(clip_y1 - 1).expect("clipped end is on the canvas"),
+            )
+        };
+        if dest_clipped_empty {
+            return Ok(RegionOutcome {
+                changed: false,
+                written: 0,
+                x0: sx0,
+                y0: sy0,
+                x1: sx1,
+                y1: sy1,
+                nx0,
+                ny0,
+                nx1,
+                ny1,
+                dest_clipped_empty,
             });
         }
-        let nx0 = u32::try_from(origin_x).expect("destination origin is in range");
-        let ny0 = u32::try_from(origin_y).expect("destination origin is in range");
-        let nx1 = nx0 + w - 1;
-        let ny1 = ny0 + h - 1;
 
         let mut buffer = Vec::with_capacity((w as usize) * (h as usize));
         for y in sy0..=sy1 {
@@ -1340,8 +1367,8 @@ impl Canvas {
             }
         }
         let place = PlacedRegion {
-            tx: nx0,
-            ty: ny0,
+            ox: origin_x,
+            oy: origin_y,
             w,
             h,
         };
@@ -1355,6 +1382,7 @@ impl Canvas {
             &mut next,
             &self.cells,
             self.width,
+            self.height,
             &buffer,
             &place,
             skip_empty,
@@ -1370,6 +1398,7 @@ impl Canvas {
             ny0,
             nx1,
             ny1,
+            dest_clipped_empty,
         };
         if !outcome.changed {
             return Ok(outcome);
@@ -1432,8 +1461,10 @@ enum RegionAddress {
 }
 
 struct PlacedRegion {
-    tx: u32,
-    ty: u32,
+    /// Intended destination top-left; may sit off the canvas, where the blit
+    /// clips it.
+    ox: i64,
+    oy: i64,
     w: u32,
     h: u32,
 }
@@ -1442,12 +1473,14 @@ struct PlacedRegion {
 ///
 /// Returns how many distinct cells end up with a different bead code: each
 /// destination cell is compared exactly once against `before`, the untouched
-/// grid. With `skip_empty` the buffer's empty cells (空格) are not stamped at
+/// grid. Cells the intended rectangle places outside the canvas are clipped,
+/// and with `skip_empty` the buffer's empty cells (空格) are not stamped at
 /// all — the destination keeps whatever it held under them.
 fn blit_region(
     cells: &mut [Cell],
     before: &[Cell],
     width: u32,
+    height: u32,
     buffer: &[Cell],
     place: &PlacedRegion,
     skip_empty: bool,
@@ -1455,11 +1488,16 @@ fn blit_region(
     let mut written = 0;
     for row in 0..place.h {
         for col in 0..place.w {
+            let px = place.ox + i64::from(col);
+            let py = place.oy + i64::from(row);
+            if px < 0 || py < 0 || px >= i64::from(width) || py >= i64::from(height) {
+                continue;
+            }
             let source = buffer[(row * place.w + col) as usize];
             if skip_empty && source.is_none() {
                 continue;
             }
-            let index = ((place.ty + row) * width + (place.tx + col)) as usize;
+            let index = ((py as u32) * width + (px as u32)) as usize;
             cells[index] = source;
             if before[index] != cells[index] {
                 written += 1;
@@ -2955,6 +2993,69 @@ mod tests {
         );
     }
 
+    /// #60 (T5): the destination rectangle may overhang the canvas and clips
+    /// to it — the overlapping cells are written, fed from the source cells
+    /// that map onto them. A destination that clips down to zero cells changes
+    /// nothing and reports `dest_clipped_empty` (for the batch warning). The
+    /// reported destination bounds are the clipped, actually written ones.
+    #[test]
+    fn copy_region_clips_the_destination_and_flags_a_fully_clipped_one() {
+        // 4x2 canvas with beads [正红, 纯黑] in row 0.
+        let mut canvas = Canvas::new(4, 2, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(1, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let undo = canvas.undo_len();
+
+        // dx=3 puts the 2-cell source at (3..5, 0): only (3, 0) survives the
+        // right edge, fed from source (0, 0) — 正红.
+        let outcome = canvas
+            .copy_region(0, 0, 1, 0, Some(3), Some(0), None, None, false)
+            .unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.written, 1);
+        assert!(!outcome.dest_clipped_empty);
+        assert_eq!(
+            (outcome.nx0, outcome.ny0, outcome.nx1, outcome.ny1),
+            (3, 0, 3, 0)
+        );
+        assert_eq!(cell(&canvas, 3, 0), Some("F2"));
+        assert_eq!(canvas.undo_len(), undo + 1);
+
+        // tx=-1 shifts the source one cell left of the origin: only column 0
+        // lands, fed from source column 1 — 纯黑.
+        let outcome = canvas
+            .copy_region(0, 0, 1, 0, None, None, Some(-1), Some(0), false)
+            .unwrap();
+        assert_eq!(outcome.written, 1);
+        assert!(!outcome.dest_clipped_empty);
+        assert_eq!(
+            (outcome.nx0, outcome.ny0, outcome.nx1, outcome.ny1),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(cell(&canvas, 0, 0), Some("H7"));
+
+        // A destination entirely past the right edge clips to nothing: no
+        // change, no undo step, and the flag names the empty clip.
+        let before = canvas.codes().to_vec();
+        let undo = canvas.undo_len();
+        for (dx, dy, tx, ty) in [
+            (Some(9), Some(0), None, None),
+            (None, None, Some(9), Some(0)),
+            (None, None, Some(0), Some(-5)),
+            (Some(i32::MIN), Some(i32::MAX), None, None),
+        ] {
+            let outcome = canvas
+                .copy_region(0, 0, 0, 0, dx, dy, tx, ty, false)
+                .unwrap();
+            assert!(!outcome.changed, "{dx:?},{dy:?},{tx:?},{ty:?}");
+            assert_eq!(outcome.written, 0);
+            assert!(outcome.dest_clipped_empty, "{dx:?},{dy:?},{tx:?},{ty:?}");
+        }
+        assert_eq!(canvas.codes(), &before[..]);
+        assert_eq!(canvas.undo_len(), undo);
+    }
+
     #[test]
     fn huge_diameter_is_capped_without_hanging() {
         let mut canvas = Canvas::new(128, 128, PaletteMode::Colors24).unwrap();
@@ -4274,8 +4375,12 @@ mod tests {
         canvas.codes()[(y * canvas.width() + x) as usize]
     }
 
+    /// #60 (T5): source endpoints outside the canvas and ambiguous addressing
+    /// still reject the whole call without touching cells or undo — while the
+    /// destination rectangle's overhang is clipped now (covered by
+    /// `copy_region_clips_the_destination_and_flags_a_fully_clipped_one`).
     #[test]
-    fn region_transplant_rejects_out_of_bounds_without_undo() {
+    fn region_transplant_rejects_source_out_of_bounds_without_undo() {
         let mut canvas = Canvas::new(4, 3, PaletteMode::Colors144).unwrap();
         canvas
             .paint(&[stamp(0, 0, "正红")], BrushSize::One)
@@ -4288,50 +4393,17 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.to_string(), "坐标越界：(4, 0) 不在 0..4 x 0..3 范围内");
 
-        let err = canvas
-            .copy_region(0, 0, 1, 0, Some(3), Some(0), None, None, false)
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "目标区域越界：起点 (3, 0) 加尺寸 2x1 超出 0..4 x 0..3。请调整 dx/dy 或 tx/ty。"
-        );
-        let err = canvas
-            .copy_region(0, 0, 0, 0, None, None, Some(-1), Some(0), false)
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "目标区域越界：起点 (-1, 0) 加尺寸 1x1 超出 0..4 x 0..3。请调整 dx/dy 或 tx/ty。"
-        );
-        assert!(
-            canvas
-                .copy_region(
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(i32::MIN),
-                    Some(i32::MAX),
-                    None,
-                    None,
-                    false
-                )
-                .is_err()
-        );
-        assert!(
-            canvas
-                .copy_region(
-                    0,
-                    0,
-                    0,
-                    0,
-                    None,
-                    None,
-                    Some(i32::MAX),
-                    Some(i32::MIN),
-                    false
-                )
-                .is_err()
-        );
+        // `dx,dy` and `tx,ty` stay mutually exclusive: exactly one pair.
+        for (dx, dy, tx, ty) in [
+            (Some(1), Some(0), Some(2), Some(0)),
+            (Some(1), None, None, None),
+            (None, None, None, None),
+        ] {
+            let err = canvas
+                .copy_region(0, 0, 0, 0, dx, dy, tx, ty, false)
+                .unwrap_err();
+            assert!(err.to_string().contains("只能给一组"), "{err}");
+        }
 
         canvas.begin_batch();
         assert!(
@@ -4339,7 +4411,7 @@ mod tests {
                 .copy_region(0, 0, 9, 0, Some(1), Some(0), None, None, false)
                 .is_err()
         );
-        canvas.end_batch();
+        canvas.abort_batch();
 
         assert_eq!(canvas.codes(), &codes[..]);
         assert_eq!(canvas.undo_len(), undo);
