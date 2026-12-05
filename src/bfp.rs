@@ -82,7 +82,11 @@ pub fn encode_bfp(
     let mut packs: Vec<u16> = palette.iter().map(|cell| cell.pack_id).collect();
     packs.sort_unstable();
     packs.dedup();
-    let pack_ids = packs;
+    let mut pack_ids = packs;
+    if pack_ids.is_empty() {
+        // 全空格且无背景的规范化特例：pack_count = 1、pack_ids = [1]。
+        pack_ids.push(1);
+    }
     let compact = pack_ids.len() == 1;
 
     let mut out = Vec::new();
@@ -112,17 +116,19 @@ pub fn encode_bfp(
             out.push(bead.color_idx);
         }
     }
-    for cell in cells {
-        let index = if *cell == BeadId::EMPTY {
-            0u8
-        } else {
-            let position = palette
-                .binary_search(cell)
-                .expect("cell beads are always in the palette") as u8
-                + 1;
-            position
-        };
-        out.push(index);
+    if k != 0 {
+        for cell in cells {
+            let index = if *cell == BeadId::EMPTY {
+                0u8
+            } else {
+                let position = palette
+                    .binary_search(cell)
+                    .expect("cell beads are always in the palette") as u8
+                    + 1;
+                position
+            };
+            out.push(index);
+        }
     }
     Ok(out)
 }
@@ -189,6 +195,21 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
         palette.push(bead);
     }
     let total = usize::from(width) * usize::from(height);
+    if k == 0 {
+        // K = 0 ⟺ 全空格画布：矩阵隐式全空格，payload 必须是 0 字节。
+        let rest = reader.rest().len();
+        if rest != 0 {
+            return Err(format!(
+                "BFP1 payload 长度与 K / codec 不自洽：K=0 时 payload 必须为 0 字节，实际多出 {rest} 字节。"
+            ));
+        }
+        return Ok(DecodedBfp {
+            width,
+            height,
+            cells: vec![BeadId::EMPTY; total],
+            background: None,
+        });
+    }
     let raw = reader.rest();
     let expected = total;
     if raw.len() != expected {
@@ -373,5 +394,37 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (2, 1));
         assert_eq!(decoded.cells, cells);
         assert_eq!(decoded.background, None);
+    }
+
+    /// #79 (T2)：全空格画布是合法 `.bfp`，规范化特例逐字钉死——`K = 0`、
+    /// payload 0 字节（不是每格一个 `0`）、无背景时 `pack_count = 1`、
+    /// `pack_ids = [1]`，并且照样往返。
+    #[test]
+    fn an_all_empty_canvas_is_a_legal_bfp_with_zero_colors_and_no_payload() {
+        // 手工推导（LE）：magic | version=1 | flags=0x04 | width=1 |
+        // height=1 | pack_count=1 | pack_ids=[1] | K=0 | payload 空。
+        let one: [u8; 14] = [
+            0x42, 0x46, 0x50, 0x31, // magic "BFP1"
+            0x01, // version
+            0x04, // flags: codec=0, compact_single_pack=1
+            0x01, 0x00, // width = 1
+            0x01, 0x00, // height = 1
+            0x01, // pack_count = 1（全空格且无背景的规范化特例）
+            0x01, 0x00, // pack_ids[0] = 1
+            0x00, // used_color_count K = 0
+        ];
+        assert_eq!(encode_bfp(1, 1, &[BeadId::EMPTY], None).unwrap(), one);
+        let decoded = decode_bfp(&one).unwrap();
+        assert_eq!(decoded.cells, vec![BeadId::EMPTY]);
+        assert_eq!(decoded.background, None);
+
+        // 3×2 全空格：payload 依旧 0 字节，文件总长与 1×1 相同。
+        let mut six = one;
+        six[6] = 0x03; // width = 3
+        six[8] = 0x02; // height = 2
+        let empty_six = [BeadId::EMPTY; 6];
+        assert_eq!(encode_bfp(3, 2, &empty_six, None).unwrap(), six);
+        let decoded = decode_bfp(&six).unwrap();
+        assert_eq!(decoded.cells, empty_six);
     }
 }
