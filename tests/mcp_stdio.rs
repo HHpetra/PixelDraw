@@ -1575,6 +1575,180 @@ fn stdio_diamond_uses_the_bounding_box_with_odd_and_even_sizes() {
     assert!(tool_failed(&empty), "{empty}");
 }
 
+/// #59 (T4): geometry coordinates are bounded signed integers — inside
+/// `-128..=256` a negative or overhanging footprint clips to an edge-hugging
+/// shape, and outside that range the whole batch is rejected, naming the
+/// bounds, without touching the canvas.
+#[test]
+fn stdio_geometry_clips_signed_coordinates_and_rejects_out_of_range() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+    );
+    let white = [254, 255, 255];
+    let red = [0xE7, 0x00, 0x2F];
+    let black = [0, 0, 0];
+
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"rect","x0":-2,"y0":-2,"x1":2,"y1":2,"color":"F5","fill":true},
+            {"type":"line","x0":-4,"y0":5,"x1":10,"y1":5,"color":"H7"}
+        ]}}),
+    );
+    assert!(!tool_failed(&drawn), "{drawn}");
+    let img = image::load_from_memory(&response_png(&drawn))
+        .unwrap()
+        .to_rgb8();
+    // The rect clips to its 3x3 on-canvas corner and hugs the top-left edges.
+    for x in 0..=2u32 {
+        for y in 0..=2u32 {
+            assert_eq!(cell(&img, x, y), red, "rect {x},{y}");
+        }
+    }
+    assert_eq!(cell(&img, 3, 0), white);
+    assert_eq!(cell(&img, 0, 3), white);
+    // The line clips to the visible span of its row.
+    for x in 0..8u32 {
+        assert_eq!(cell(&img, x, 5), black, "line x={x}");
+    }
+    assert_eq!(cell(&img, 0, 4), white);
+
+    // A coordinate outside -128..=256 rejects the whole batch, names the
+    // bounds, and leaves the canvas exactly as it was.
+    let mut id = 4u64;
+    for op in [
+        json!({"type":"line","x0":300,"y0":0,"x1":1,"y1":1,"color":"H7"}),
+        json!({"type":"line","x0":-129,"y0":0,"x1":1,"y1":1,"color":"H7"}),
+        json!({"type":"curve","points":[[0,0],[2,257]],"color":"H7"}),
+    ] {
+        let rejected = process.exchange(
+            id,
+            "tools/call",
+            json!({"name":"draw_batch","arguments":{"ops":[op]}}),
+        );
+        id += 1;
+        assert!(tool_failed(&rejected), "{rejected}");
+        let text = failure_text(&rejected);
+        assert!(text.contains("-128"), "{text}");
+        assert!(text.contains("256"), "{text}");
+    }
+    let saved = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"coords-kept","output":"pixel"}}),
+    );
+    assert_eq!(response_png(&saved), response_png(&drawn));
+}
+
+/// #59 (T4): a fully clipped geometry step is a non-blocking warning carrying
+/// its 1-based step number, and a batch that clips down to zero written cells
+/// records no undo step at all.
+#[test]
+fn stdio_fully_clipped_steps_warn_and_skip_undo() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"none"}}),
+    );
+    let warned = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"none","ops":[
+            {"type":"pixels","pixels":"0 0 纯黑"},
+            {"type":"circle","x":200,"y":200,"diameter":4,"color":"H7","fill":true}
+        ]}}),
+    );
+    assert!(!tool_failed(&warned), "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 2 步"), "{text}");
+    assert!(text.contains("circle"), "{text}");
+    assert!(!text.contains("第 1 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+
+    // A batch with zero written cells warns about every step and still
+    // records no undo step.
+    let empty = process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"none","ops":[
+            {"type":"line","x0":200,"y0":200,"x1":240,"y1":240,"color":"H7"},
+            {"type":"diamond","x":-128,"y":-128,"width":1,"height":1,"color":"H7","fill":true}
+        ]}}),
+    );
+    assert!(!tool_failed(&empty), "{empty}");
+    let text = empty["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("第 1 步"), "{text}");
+    assert!(text.contains("第 2 步"), "{text}");
+    assert!(text.contains("diamond"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+
+    // The only undo step is the pixels batch: one undo returns to the blank
+    // sheet and the next undo has nothing left.
+    process.request(5, "tools/call", json!({"name":"undo","arguments":{}}));
+    let empty_undo = process.exchange(6, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty_undo), "{empty_undo}");
+}
+
+/// #59 (T4): the `draw_batch` description and the server instructions document
+/// the unified geometry contract — the diamond's top-left bounding box, the
+/// bounded signed coordinates with clipping and whole-call rejection, `-`
+/// hollowing and the fully clipped warning — and no retired diamond wording
+/// survives.
+#[test]
+fn stdio_tool_descriptions_document_the_unified_geometry_contract() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    let initialized = process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "geometry-contract-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let listed = process.request(2, "tools/list", json!({}));
+
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in ["外接矩形", "-128", "256", "空格", "非阻塞警告", "格心"] {
+        assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
+    }
+    for retired in ["半轴", "2*rx+1", "中心格", "总是奇数"] {
+        assert!(!batch.contains(retired), "{retired} still in: {batch}");
+    }
+
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in ["外接矩形", "-128", "256", "格心", "空格"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+    for retired in ["半轴", "中心格", "总是奇数"] {
+        assert!(
+            !instructions.contains(retired),
+            "{retired} still in: {instructions}"
+        );
+    }
+}
+
 #[test]
 fn stdio_batch_failure_keeps_a_full_undo_history_and_restores_cells() {
     let output = tempfile::tempdir().unwrap();

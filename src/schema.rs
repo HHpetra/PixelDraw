@@ -1494,6 +1494,24 @@ mod tests {
                 "triangle",
             ]
         );
+        // #59 (T4): the diamond payload's field set is frozen to the bounding
+        // box contract — the retired `cx`/`cy`/`rx`/`ry` are gone.
+        let diamond = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "diamond")
+            .expect("diamond variant");
+        let mut diamond_fields: Vec<&str> = diamond["properties"]
+            .as_object()
+            .expect("diamond properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        diamond_fields.sort_unstable();
+        assert_eq!(
+            diamond_fields,
+            ["brush", "color", "fill", "height", "width", "x", "y"]
+        );
     }
 
     fn assert_palette_enum(schema: &serde_json::Value, owner: &str) {
