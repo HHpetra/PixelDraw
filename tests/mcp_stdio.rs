@@ -2629,12 +2629,12 @@ fn failure_kind(response: &Value) -> String {
     panic!("the call unexpectedly succeeded: {response}");
 }
 
-/// #56 (T1) / #66 (T3): `draw_batch` runs exactly the thirteen kept op types —
-/// and a removed op type (`motif` / `fill_background` / `move_region` /
-/// `flip_region`) is rejected as an unknown operation, so a batch holding one
-/// executes nothing at all and records no undo step.
+/// #56 (T1) / #66 (T3) / #68 (T5): `draw_batch` runs exactly the fourteen kept
+/// op types — and a removed op type (`motif` / `fill_background` /
+/// `move_region` / `flip_region`) is rejected as an unknown operation, so a
+/// batch holding one executes nothing at all and records no undo step.
 #[test]
-fn stdio_draw_batch_accepts_thirteen_ops_and_rejects_removed_op_types() {
+fn stdio_draw_batch_accepts_fourteen_ops_and_rejects_removed_op_types() {
     let output = tempfile::tempdir().expect("output directory");
     let mut process = handshake(output.path());
     let created = process.request(
@@ -2644,7 +2644,7 @@ fn stdio_draw_batch_accepts_thirteen_ops_and_rejects_removed_op_types() {
     );
     let blank = response_png(&created);
 
-    // All thirteen kept op types execute in one ordered batch: one undo step.
+    // All fourteen kept op types execute in one ordered batch: one undo step.
     let all = process.request(
         3,
         "tools/call",
@@ -2659,6 +2659,7 @@ fn stdio_draw_batch_accepts_thirteen_ops_and_rejects_removed_op_types() {
             {"type":"curve","points":[[0,7],[3,6],[7,7]],"color":"H7"},
             {"type":"grid","x":0,"y":6,"legend":{"a":"纯黑"},"rows":["a.a"]},
             {"type":"polygon","points":[[5,0],[7,2],[5,3]],"color":"A4","fill":true},
+            {"type":"rounded_rect","x0":4,"y0":4,"x1":6,"y1":6,"radius":1,"color":"C4","fill":false},
             {"type":"flood_fill","x":7,"y":7,"color":"A4"},
             {"type":"replace_color","from":"纯黑","to":"F5"},
             {"type":"copy_region","x0":0,"y0":0,"x1":0,"y1":0,"dx":0,"dy":0}
@@ -2666,7 +2667,7 @@ fn stdio_draw_batch_accepts_thirteen_ops_and_rejects_removed_op_types() {
     );
     assert_ne!(all["isError"], true, "{all}");
     let text = all["content"][0]["text"].as_str().unwrap().to_string();
-    assert!(text.contains("批量已执行 13 步"), "{text}");
+    assert!(text.contains("批量已执行 14 步"), "{text}");
     assert_ne!(response_png(&all), blank);
     let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
     assert_eq!(response_png(&undone), blank);
@@ -2818,7 +2819,7 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
         .as_str()
         .unwrap_or_default();
     for phrase in [
-        "13 种操作",
+        "14 种操作",
         "legend",
         "- 清为空格",
         "不是 H2 白豆",
@@ -2835,7 +2836,7 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
         .unwrap_or_default();
     assert!(create.contains("grid"), "{create}");
 
-    // The server instructions carry the same thirteen-op list with `grid`.
+    // The server instructions carry the same fourteen-op list with `grid`.
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
         docs.path(),
@@ -2854,7 +2855,7 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["13 种操作", "字符点阵", "legend", "16384", "互不相干"] {
+    for phrase in ["14 种操作", "字符点阵", "legend", "16384", "互不相干"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3017,13 +3018,13 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
     assert!(text.contains("第 1 步（polygon）"), "{text}");
     assert!(!text.contains("第 2 步"), "{text}");
 
-    // The docs list the thirteen ops with `polygon` and its vertex rules.
+    // The docs list the fourteen ops with `polygon` and its vertex rules.
     let listed = process.request(8, "tools/list", json!({}));
     let batch = tool(&listed, "draw_batch")["description"]
         .as_str()
         .unwrap_or_default();
     for phrase in [
-        "13 种操作",
+        "14 种操作",
         "polygon",
         "3 到 1024",
         "奇偶",
@@ -3036,7 +3037,7 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
         .as_str()
         .unwrap_or_default();
     assert!(create.contains("polygon"), "{create}");
-    assert!(create.contains("13 种操作"), "{create}");
+    assert!(create.contains("14 种操作"), "{create}");
 
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
@@ -3056,7 +3057,182 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["13 种操作", "polygon", "3 到 1024", "奇偶", "闭合"] {
+    for phrase in ["14 种操作", "polygon", "3 到 1024", "奇偶", "闭合"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+}
+
+/// #68 (T5): `rounded_rect` runs end to end over the protocol layer —
+/// `create_canvas` initial ops stamp the pixel-circle corner fill, `draw_batch`
+/// hollows cells with `-` (空格, never H2) and strokes the 1-cell outline with a
+/// thick brush in one undo step, out-of-range corners and unknown colors are
+/// aggregated at their 1-based step numbers with candidates and leave the
+/// picture untouched, a fully clipped rounded rect warns without failing, and
+/// the tool docs list the `rounded_rect` op with its radius rules.
+#[test]
+fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let black = [0u8, 0, 0, 255];
+    let red = [0xFCu8, 0x3D, 0x46, 255];
+
+    // `create_canvas` initial ops accept `rounded_rect`: the 8×8 fill with
+    // `radius` 3 keeps `.######.` on the first and last row and a full
+    // `########` in between, and the initial picture is no undo step.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel","ops":[
+            {"type":"rounded_rect","x0":0,"y0":0,"x1":7,"y1":7,"radius":3,"color":"纯黑","fill":true}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = response_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    for (x, y) in [
+        (1, 0),
+        (6, 0),
+        (0, 1),
+        (0, 6),
+        (3, 3),
+        (1, 7),
+        (6, 7),
+        (7, 1),
+    ] {
+        assert_eq!(rgba_at(&initial, x, y), black, "fill ({x},{y})");
+    }
+    for (x, y) in [(0, 0), (7, 0), (0, 7), (7, 7)] {
+        assert_eq!(rgba_at(&initial, x, y)[3], 0, "corner notch ({x},{y})");
+    }
+
+    // `draw_batch` hollows the 4×4 `radius` 2 box (the pixel circle of
+    // diameter 4) with `-` and strokes the plain rounded rect with a 2×2
+    // brush — 12 + 8 written cells in one undo step.
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"rounded_rect","x0":2,"y0":2,"x1":5,"y1":5,"radius":2,"color":"-","fill":true},
+            {"type":"rounded_rect","x0":0,"y0":6,"x1":2,"y1":7,"radius":0,"color":"正红","fill":false,"brush":2}
+        ]}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("批量已执行 2 步"), "{text}");
+    assert!(text.contains("共绘制 20 个格"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    let drawn_img = image::load_from_memory(&response_png(&drawn))
+        .unwrap()
+        .to_rgba8();
+    for (x, y) in [
+        (3, 2),
+        (4, 2),
+        (2, 3),
+        (5, 3),
+        (2, 4),
+        (5, 4),
+        (3, 5),
+        (4, 5),
+    ] {
+        assert_eq!(rgba_at(&drawn_img, x, y)[3], 0, "hollowed ({x},{y})");
+    }
+    assert_eq!(rgba_at(&drawn_img, 2, 2), black, "the corner notch stays");
+    for (x, y) in [(0, 6), (3, 6), (0, 7), (3, 7)] {
+        assert_eq!(rgba_at(&drawn_img, x, y), red, "brush stroke ({x},{y})");
+    }
+
+    // One undo restores the initial fill exactly.
+    let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), initial_png);
+
+    // Out-of-range corners and an unknown color are aggregated at their
+    // 1-based step numbers with candidates and bounds named — and the whole
+    // rejected batch leaves the picture untouched.
+    let rejected = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":"4 4 正红"},
+            {"type":"rounded_rect","x0":300,"y0":0,"x1":310,"y1":10,"radius":2,"color":"纯黑","fill":true},
+            {"type":"rounded_rect","x0":0,"y0":0,"x1":3,"y1":3,"radius":1,"color":"彩虹","fill":true}
+        ]}}),
+    );
+    assert!(tool_failed(&rejected), "{rejected}");
+    let text = failure_text(&rejected);
+    assert!(text.contains("批量预校验未通过"), "{text}");
+    assert!(text.contains("- 第 2 步（rounded_rect）："), "{text}");
+    assert!(text.contains("坐标超出允许范围"), "{text}");
+    assert!(text.contains("- 第 3 步（rounded_rect）："), "{text}");
+    assert!(text.contains("最接近的候选"), "{text}");
+    let still = process.request(
+        6,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-rounded-rect","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), initial_png);
+
+    // A fully clipped rounded rect warns with its 1-based step number instead
+    // of failing, and the second step draws normally.
+    let warned = process.request(
+        7,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"rounded_rect","x0":200,"y0":200,"x1":210,"y1":210,"radius":2,"color":"纯黑","fill":true},
+            {"type":"pixels","pixels":"7 0 纯黑"}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步（rounded_rect）"), "{text}");
+    assert!(!text.contains("第 2 步"), "{text}");
+
+    // The docs list the fourteen ops with `rounded_rect` and its radius rules.
+    let listed = process.request(8, "tools/list", json!({}));
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "14 种操作",
+        "rounded_rect",
+        "反序自动归一化",
+        "钳位",
+        "radius 为 0",
+        "- 清为空格",
+        "不是 H2 白豆",
+    ] {
+        assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
+    }
+    let create = tool(&listed, "create_canvas")["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(create.contains("rounded_rect"), "{create}");
+    assert!(create.contains("14 种操作"), "{create}");
+
+    let docs = tempfile::tempdir().expect("instructions output directory");
+    let mut fresh = Process::spawn(
+        docs.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            docs.path().as_os_str(),
+        ],
+    );
+    let initialized = fresh.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "rounded-rect-doc-test", "version": "1"}
+        }),
+    );
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in ["14 种操作", "rounded_rect", "钳位", "radius 为 0"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3147,8 +3323,9 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
     assert!(batch.contains("一次"), "{batch}");
 }
 
-/// #41 / #56 / #66 (T3): every field of every `draw_batch` op still carries a
-/// Chinese `description`, and the thirteen kept op wire names stay frozen.
+/// #41 / #56 / #66 (T3) / #68 (T5): every field of every `draw_batch` op still
+/// carries a Chinese `description`, and the fourteen kept op wire names stay
+/// frozen.
 #[test]
 fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let output = tempfile::tempdir().expect("output directory");
@@ -3156,7 +3333,7 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let listed = process.request(2, "tools/list", json!({}));
     let input = &tool(&listed, "draw_batch")["inputSchema"];
     let variants = batch_ops(input);
-    assert_eq!(variants.len(), 13, "{input}");
+    assert_eq!(variants.len(), 14, "{input}");
 
     // The wire names of the op discriminators stay frozen.
     let kept_ops = [
@@ -3170,6 +3347,7 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
         "curve",
         "grid",
         "polygon",
+        "rounded_rect",
         "flood_fill",
         "replace_color",
         "copy_region",
@@ -3271,7 +3449,16 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     }
 
     for tag in [
-        "pixels", "line", "rect", "triangle", "circle", "ellipse", "diamond", "curve", "polygon",
+        "pixels",
+        "line",
+        "rect",
+        "triangle",
+        "circle",
+        "ellipse",
+        "diamond",
+        "curve",
+        "polygon",
+        "rounded_rect",
     ] {
         let brush = &op_variant(&variants, tag)["properties"]["brush"];
         assert_eq!(brush["enum"], json!([1, 2, 4, 8]), "{tag}: {brush}");
@@ -3396,9 +3583,9 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert_eq!(copy["additionalProperties"], false, "{copy}");
 
     // #56: `DrawOp` reuses the kept request structs, so the batch payloads
-    // publish the same bounds and the twelve frozen op names — the four
+    // publish the same bounds and the fourteen frozen op names — the four
     // removed op types are gone from the schema entirely.
-    assert_eq!(variants.len(), 13, "{batch}");
+    assert_eq!(variants.len(), 14, "{batch}");
 
     // #64 (T1): the `grid` payload publishes the signed anchor range, the
     // `rows` floor and the 1..=8 `scale` enum.
@@ -3428,6 +3615,21 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     let vertex = resolve(batch, &polygon_points["items"]["items"]);
     assert_eq!(vertex["minimum"], -128, "{vertex}");
     assert_eq!(vertex["maximum"], 256, "{vertex}");
+
+    // #68 (T5): the `rounded_rect` payload publishes the signed corner range
+    // and the `radius` floor without a maximum — an oversized radius clamps to
+    // half the short side at runtime instead of being rejected.
+    let rounded = op_variant(&variants, "rounded_rect");
+    for name in ["x0", "y0", "x1", "y1"] {
+        let field = resolve(rounded, &rounded["properties"][name]);
+        assert_eq!(field["type"], "integer", "{name}: {field}");
+        assert_eq!(field["minimum"], -128, "{name}: {field}");
+        assert_eq!(field["maximum"], 256, "{name}: {field}");
+    }
+    let radius = resolve(rounded, &rounded["properties"]["radius"]);
+    assert_eq!(radius["type"], "integer", "{radius}");
+    assert_eq!(radius["minimum"], 0, "{radius}");
+    assert!(radius.get("maximum").is_none(), "{radius}");
 
     // `deny_unknown_fields` stays `additionalProperties: false` everywhere.
     assert_eq!(create["additionalProperties"], false, "{create}");

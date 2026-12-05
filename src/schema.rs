@@ -493,6 +493,36 @@ pub(crate) struct PolygonRequest {
     pub(crate) brush: Option<u32>,
 }
 
+/// The single `rounded_rect` request and the `draw_batch` `rounded_rect` op
+/// payload (the op wraps this very struct).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RoundedRectRequest {
+    /// 对角起点 X（可大于 x1，反序自动归一化）。几何坐标为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x0: i32,
+    /// 对角起点 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y0: i32,
+    /// 对角终点 X（含端点）。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x1: i32,
+    /// 对角终点 Y（含端点）。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y1: i32,
+    /// 圆角半径（格子数），非负整数。radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致；超过短边一半时自动钳位到短边一半（不报错）；大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称
+    #[schemars(range(min = 0))]
+    pub(crate) radius: u32,
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
+    pub(crate) color: String,
+    /// true 为填充，false 为该填充的 1 格轮廓
+    pub(crate) fill: bool,
+    /// 描边线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 pixels 一致），坐标不必对齐网格；填充时忽略
+    #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    pub(crate) brush: Option<u32>,
+}
+
 #[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UndoRequest {
@@ -600,6 +630,8 @@ pub(crate) enum DrawOp {
     Grid(GridRequest),
     /// 任意多边形：points 为 [x, y] 顶点列（3 到 1024 个，末点到首点自动闭合）；fill=true 按格心奇偶规则填充内部，fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边（描边可用 brush）
     Polygon(PolygonRequest),
+    /// 圆角矩形：对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius；radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，超过短边一半自动钳位到短边一半（不报错）；大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）
+    RoundedRect(RoundedRectRequest),
     /// 油漆桶
     FloodFill(FloodFillRequest),
     /// 无状态换色：from 与 to 成对给定做单组替换，或只给非空 map 做批量映射（两者互斥；单遍原子替换，A→B、B→C 不串色）
@@ -1680,6 +1712,8 @@ mod tests {
             r#"{"type":"replace_color","from":"-","to":"纯黑","x0":0,"y0":0,"x1":1,"y1":1}"#,
             r#"{"type":"grid","x":0,"y":0,"legend":{"a":"纯黑"},"rows":["a"],"scale":2,"flip_x":true}"#,
             r#"{"type":"polygon","points":[[0,0],[4,0],[0,4]],"color":"纯黑","fill":true,"brush":2}"#,
+            r#"{"type":"rounded_rect","x0":0,"y0":0,"x1":3,"y1":3,"radius":1,"color":"纯黑","fill":true}"#,
+            r#"{"type":"rounded_rect","x0":3,"y0":3,"x1":0,"y1":0,"radius":0,"color":"-","fill":false,"brush":8}"#,
         ];
         for json in valid {
             assert!(serde_json::from_str::<DrawOp>(json).is_ok(), "{json}");
@@ -1717,6 +1751,10 @@ mod tests {
             // The polygon keeps only its vertex-list fields.
             r#"{"type":"polygon","points":[[0,0],[4,0],[0,4]],"color":"纯黑","fill":true,"radius":1}"#,
             r#"{"type":"polygon","points":[[0,0],[4,0],[0,4]],"color":"纯黑","fill":true,"width":2}"#,
+            // The rounded rect keeps only its corner/radius fields.
+            r#"{"type":"rounded_rect","x0":0,"y0":0,"x1":3,"y1":3,"radius":1,"color":"纯黑","fill":true,"corner":2}"#,
+            r#"{"type":"rounded_rect","x0":0,"y0":0,"x1":3,"y1":3,"radius":1,"color":"纯黑","fill":true,"diameter":2}"#,
+            r#"{"type":"rounded_rect","x0":0,"y0":0,"x1":3,"y1":3,"radius":1,"color":"纯黑","fill":true,"cx":0}"#,
         ];
         for json in bad {
             let err = serde_json::from_str::<DrawOp>(json)
@@ -1921,7 +1959,7 @@ mod tests {
     fn draw_batch_schema_describes_every_operation_field() {
         let schema = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
         let variants = schema["oneOf"].as_array().expect("oneOf variants");
-        assert_eq!(variants.len(), 13, "{schema}");
+        assert_eq!(variants.len(), 14, "{schema}");
         let mut tags = Vec::new();
         for variant in variants {
             let description = variant["description"].as_str().unwrap_or_default();
@@ -1954,6 +1992,7 @@ mod tests {
                 "polygon",
                 "rect",
                 "replace_color",
+                "rounded_rect",
                 "triangle",
             ]
         );
@@ -2043,6 +2082,25 @@ mod tests {
             .collect();
         polygon_fields.sort_unstable();
         assert_eq!(polygon_fields, ["brush", "color", "fill", "points"]);
+        // #68 (T5): the `rounded_rect` payload is frozen to the rounded-box
+        // contract — the two corners, the radius, the color, the fill flag and
+        // the stroke brush.
+        let rounded = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "rounded_rect")
+            .expect("rounded_rect variant");
+        let mut rounded_fields: Vec<&str> = rounded["properties"]
+            .as_object()
+            .expect("rounded_rect properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        rounded_fields.sort_unstable();
+        assert_eq!(
+            rounded_fields,
+            ["brush", "color", "fill", "radius", "x0", "x1", "y0", "y1"]
+        );
     }
 
     fn assert_palette_enum(schema: &serde_json::Value, owner: &str) {
@@ -2165,10 +2223,11 @@ mod tests {
 
     /// #59 (T4): the machine-readable JSON Schema bounds match the runtime
     /// coordinate contract one-for-one — every geometry coordinate of the
-    /// seven primitives (curve path points included) declares the signed
-    /// `COORD_MIN..=COORD_MAX` range, the diamond sides declare `>= 1` with no
-    /// maximum (they clamp at 512 at runtime), and the diamond payload stays
-    /// strict (`additionalProperties: false` rejects the retired fields).
+    /// primitives (curve path points and polygon vertices included) declares
+    /// the signed `COORD_MIN..=COORD_MAX` range, the diamond sides declare
+    /// `>= 1` with no maximum (they clamp at 512 at runtime), and the diamond
+    /// payload stays strict (`additionalProperties: false` rejects the retired
+    /// fields).
     #[test]
     fn geometry_coordinates_and_diamond_bounds_are_machine_readable() {
         fn assert_coord_range(schema: &serde_json::Value, owner: &str, name: &str) {
@@ -2184,6 +2243,10 @@ mod tests {
             ),
             (
                 serde_json::to_value(schemars::schema_for!(DrawRectRequest)).unwrap(),
+                ["x0", "y0", "x1", "y1"].as_slice(),
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(RoundedRectRequest)).unwrap(),
                 ["x0", "y0", "x1", "y1"].as_slice(),
             ),
             (
@@ -2258,6 +2321,16 @@ mod tests {
                 "{retired} in {diamond}"
             );
         }
+
+        // #68 (T5): the rounded-rectangle `radius` declares its non-negative
+        // floor and no maximum — an oversized radius clamps to half the short
+        // side at runtime instead of failing — and the payload stays strict.
+        let rounded = serde_json::to_value(schemars::schema_for!(RoundedRectRequest)).unwrap();
+        let radius = &rounded["properties"]["radius"];
+        assert_eq!(radius["type"], "integer", "{radius}");
+        assert_eq!(radius["minimum"], 0, "{radius}");
+        assert!(radius.get("maximum").is_none(), "{radius}");
+        assert_eq!(rounded["additionalProperties"], false, "{rounded}");
     }
 
     /// #58 (T3): `create_canvas` publishes the optional initial `ops` (at least
