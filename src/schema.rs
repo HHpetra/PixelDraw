@@ -53,24 +53,33 @@ pub(crate) enum Background {
     Empty,
 }
 
+/// The `save_image` export mode. `bfp` (the default) writes the data trio
+/// `<stem>.bfp` + `<stem>.bflog.jsonl.zst` + `<stem>.manifest.json`; `all`
+/// writes the trio plus the two PNGs. The variants carry no doc comments on
+/// purpose: a commented variant would publish itself as a separate `const`
+/// branch instead of the flat enum the wire contract promises.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ExportOutput {
     #[default]
+    Bfp,
     Pixel,
     Pattern,
     Both,
+    All,
 }
 
 impl ExportOutput {
-    /// The lowercase wire value (`pixel` / `pattern` / `both`), used by the
-    /// `save_image` success message so it never echoes the Rust `Debug`
-    /// spelling (`Pixel` / `Both`).
+    /// The lowercase wire value (`bfp` / `pixel` / `pattern` / `both` / `all`),
+    /// used by the `save_image` success message so it never echoes the Rust
+    /// `Debug` spelling (`Bfp` / `Both`).
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            ExportOutput::Bfp => "bfp",
             ExportOutput::Pixel => "pixel",
             ExportOutput::Pattern => "pattern",
             ExportOutput::Both => "both",
+            ExportOutput::All => "all",
         }
     }
 }
@@ -898,8 +907,9 @@ pub(crate) struct SaveImageRequest {
     /// 可选文件名，例如 `cat.png`，不填则按时间戳自动命名。不覆盖已有文件。仅允许 ASCII 字母、数字、点、下划线和连字符；禁止路径、空名、尾点、空主干名（`.png`、`..png`）、以 `.` 或 `-` 开头的名字（`.hidden.png`、`-a.png`）、Windows 设备名，补全 .png 后最多 200 字节。自动命名重名时最多尝试 100 个数字后缀；`both` 的后缀插在 `-pattern` 之前（`<base>-<n>.png` + `<base>-<n>-pattern.png`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) filename: Option<String>,
-    /// pixel（默认）：8 倍像素画；pattern：四边序号、逐格色号、计数线与色号数量图例的 PNG；both：两者。
+    /// 导出模式：bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（8 倍像素画 PNG）、pattern（四边序号、逐格色号、计数线与色号数量图例的拼豆图纸 PNG）、both（像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份，共享主干名）。
     #[serde(default)]
+    #[schemars(extend("default" = "bfp"))]
     pub(crate) output: ExportOutput,
     /// 回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG；all 附带本次 output 导出的全部 PNG；none 只返回保存路径与统计文本，不附带任何 PNG。output 为 pattern 或 both 时，pixel 也不回传拼豆图纸。
     #[serde(default)]
@@ -1350,9 +1360,27 @@ mod tests {
 
     #[test]
     fn defaults_and_invalid_output_are_typed() {
+        // #81 (T4): the default `output` moved from `pixel` to `bfp`, and the
+        // enum grew `bfp` / `all` alongside the three PNG modes.
         let req: SaveImageRequest = serde_json::from_str("{}").unwrap();
-        assert!(matches!(req.output, ExportOutput::Pixel));
+        assert!(matches!(req.output, ExportOutput::Bfp));
+        for (json, expected) in [
+            (r#"{"output":"bfp"}"#, ExportOutput::Bfp),
+            (r#"{"output":"pixel"}"#, ExportOutput::Pixel),
+            (r#"{"output":"pattern"}"#, ExportOutput::Pattern),
+            (r#"{"output":"both"}"#, ExportOutput::Both),
+            (r#"{"output":"all"}"#, ExportOutput::All),
+        ] {
+            let req: SaveImageRequest = serde_json::from_str(json).unwrap();
+            assert_eq!(req.output, expected, "{json}");
+        }
+        assert_eq!(ExportOutput::Bfp.as_str(), "bfp");
+        assert_eq!(ExportOutput::Pixel.as_str(), "pixel");
+        assert_eq!(ExportOutput::Pattern.as_str(), "pattern");
+        assert_eq!(ExportOutput::Both.as_str(), "both");
+        assert_eq!(ExportOutput::All.as_str(), "all");
         assert!(serde_json::from_str::<SaveImageRequest>(r#"{"output":"unknown"}"#).is_err());
+        assert!(serde_json::from_str::<SaveImageRequest>(r#"{"output":"Bfp"}"#).is_err());
         let req: CreateCanvasRequest = serde_json::from_str(r#"{"width":1,"height":1}"#).unwrap();
         assert!(matches!(req.background, Background::White));
         assert!(req.background_color.is_none());
@@ -3727,6 +3755,27 @@ mod tests {
                 serde_json::from_str::<DrawBatchRequest>(json).is_err(),
                 "{json}"
             );
+        }
+    }
+
+    /// #81 (T4): `save_image` publishes the `output` enum `bfp`（默认）/ `pixel`
+    /// / `pattern` / `both` / `all` — the data trio, the three PNG modes and the
+    /// five-file combination — with a machine-readable `bfp` default and a
+    /// Chinese field description.
+    #[test]
+    fn save_image_declares_the_output_enum_with_the_bfp_default() {
+        let save = serde_json::to_value(schemars::schema_for!(SaveImageRequest)).unwrap();
+        let output = &save["properties"]["output"];
+        assert_eq!(output["default"], "bfp", "{output}");
+        let resolved = resolve_schema(&save, output);
+        assert_eq!(
+            resolved["enum"],
+            serde_json::json!(["bfp", "pixel", "pattern", "both", "all"]),
+            "{resolved}"
+        );
+        let description = output["description"].as_str().unwrap_or_default();
+        for phrase in ["bfp", "pixel", "pattern", "both", "all", "默认"] {
+            assert!(description.contains(phrase), "{phrase}: {description}");
         }
     }
 

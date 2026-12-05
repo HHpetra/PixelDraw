@@ -274,13 +274,17 @@ fn stdio_exports_both_with_empty_background_and_clear() {
         .iter()
         .find(|t| t["name"] == "save_image")
         .unwrap();
-    let reference = save["inputSchema"]["properties"]["output"]["$ref"]
-        .as_str()
-        .unwrap();
+    let output_property = &save["inputSchema"]["properties"]["output"];
+    // #81 (T4): the enum grew `bfp` / `all` and the default moved to `bfp`.
+    assert_eq!(output_property["default"], "bfp", "{output_property}");
+    let reference = output_property["$ref"].as_str().unwrap();
     let output_schema = save["inputSchema"]
         .pointer(reference.trim_start_matches('#'))
         .unwrap();
-    assert_eq!(output_schema["enum"], json!(["pixel", "pattern", "both"]));
+    assert_eq!(
+        output_schema["enum"],
+        json!(["bfp", "pixel", "pattern", "both", "all"])
+    );
     let created = process.request(
         3,
         "tools/call",

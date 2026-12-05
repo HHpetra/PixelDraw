@@ -468,8 +468,7 @@ pub(crate) struct SessionLog {
 
 impl SessionLog {
     /// 开一份新日志（header 一行 + 空操作序列）。
-    pub(crate) fn start(session: StartSession) -> Self {
-        Self {
+    pub(crate) fn start(session: StartSession) -> Self {        Self {
             header: HeaderLine {
                 schema_version: 1,
                 session_id: session.session_id,
@@ -507,6 +506,11 @@ impl SessionLog {
             changed_cells,
             after_sha256,
         });
+    }
+
+    /// 画布创建时间（`header.created_at_utc`，#81 (T4) 的 manifest 口径）。
+    pub(crate) fn created_at_utc(&self) -> &str {
+        &self.header.created_at_utc
     }
 
     /// 导出快照：完整 JSONL（正文 + 新追加的 `finalize` 行）与正文哈希。
@@ -548,8 +552,9 @@ fn push_line(out: &mut Vec<u8>, line: &LogLine) -> Result<(), String> {
     Ok(())
 }
 
-/// SHA-256 over raw bytes, 64 lowercase hex digits.
-fn hex_sha256(bytes: &[u8]) -> String {
+/// SHA-256 over raw bytes, 64 lowercase hex digits（#81 (T4) 的
+/// `bfp_sha256` / `log_sha256` 口径）。
+pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut out = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
