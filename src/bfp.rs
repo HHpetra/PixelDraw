@@ -66,8 +66,11 @@ pub fn encode_bfp(
             cells.len()
         ));
     }
-    if background.is_some() {
-        return Err("BFP1 has_background 编码尚未实现。".to_string());
+    if background == Some(BeadId::EMPTY) {
+        return Err(
+            "BFP1 背景色非法：has_background 的背景色必须是实际颜色（空格背景请不带背景色）。"
+                .to_string(),
+        );
     }
 
     // 局部色表只收格子实际出现的颜色，按 (pack_id, color_idx) 升序去重。
@@ -82,6 +85,11 @@ pub fn encode_bfp(
     let wide = k > 255;
 
     let mut packs: Vec<u16> = palette.iter().map(|cell| cell.pack_id).collect();
+    if let Some(background) = background {
+        // 背景色不进 local_palette，但它所属的色卡包要进 pack_ids——即使
+        // 背景色被前景完全覆盖。
+        packs.push(background.pack_id);
+    }
     packs.sort_unstable();
     packs.dedup();
     let mut pack_ids = packs;
@@ -125,6 +133,9 @@ pub fn encode_bfp(
     if wide {
         flags |= FLAG_WIDE_CELL_INDEX;
     }
+    if background.is_some() {
+        flags |= FLAG_HAS_BACKGROUND;
+    }
 
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
@@ -136,22 +147,16 @@ pub fn encode_bfp(
     for pack_id in &pack_ids {
         out.extend_from_slice(&pack_id.to_le_bytes());
     }
+    if let Some(background) = background {
+        write_bead_entry(&mut out, background, compact, &pack_ids);
+    }
     if wide {
         out.extend_from_slice(&(k as u16).to_le_bytes());
     } else {
         out.push(k as u8);
     }
     for bead in &palette {
-        if compact {
-            out.push(bead.color_idx);
-        } else {
-            let slot = pack_ids
-                .iter()
-                .position(|pack_id| *pack_id == bead.pack_id)
-                .expect("palette beads always belong to a listed pack") as u8;
-            out.push(slot);
-            out.push(bead.color_idx);
-        }
+        write_bead_entry(&mut out, *bead, compact, &pack_ids);
     }
     out.extend_from_slice(&payload);
     Ok(out)
@@ -198,6 +203,11 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
     for _ in 0..pack_count {
         pack_ids.push(reader.take_u16("pack_ids 项")?);
     }
+    let background = if flags & FLAG_HAS_BACKGROUND != 0 {
+        Some(read_bead_entry(&mut reader, compact, &pack_ids, pack_count)?)
+    } else {
+        None
+    };
     let k = if wide {
         let k = usize::from(reader.take_u16("used_color_count")?);
         if k > MAX_USED_COLORS {
@@ -211,22 +221,7 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
     };
     let mut palette = Vec::with_capacity(k);
     for _ in 0..k {
-        let bead = if compact {
-            BeadId {
-                pack_id: pack_ids.first().copied().unwrap_or(0),
-                color_idx: reader.take_u8("local_palette 项")?,
-            }
-        } else {
-            let slot = reader.take_u8("local_palette 项")?;
-            let pack_id = *pack_ids
-                .get(usize::from(slot))
-                .ok_or_else(|| format!("BFP1 pack_slot 越界：{slot}（pack_count={pack_count}）。"))?;
-            BeadId {
-                pack_id,
-                color_idx: reader.take_u8("local_palette 项")?,
-            }
-        };
-        palette.push(bead);
+        palette.push(read_bead_entry(&mut reader, compact, &pack_ids, pack_count)?);
     }
     let total = usize::from(width) * usize::from(height);
     if k == 0 {
@@ -241,7 +236,7 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
             width,
             height,
             cells: vec![BeadId::EMPTY; total],
-            background: None,
+            background,
         });
     }
     let symbols: Vec<u16> = if codec == 0 {
@@ -294,7 +289,7 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
         width,
         height,
         cells,
-        background: None,
+        background,
     })
 }
 
@@ -352,6 +347,47 @@ fn symbol_size(wide: bool) -> usize {
         2
     } else {
         1
+    }
+}
+
+/// Write one `local_palette` / `background_color` entry: the compact form is
+/// a single `color_idx` byte, otherwise `[pack_slot, color_idx]`.
+fn write_bead_entry(out: &mut Vec<u8>, bead: BeadId, compact: bool, pack_ids: &[u16]) {
+    if compact {
+        out.push(bead.color_idx);
+    } else {
+        let slot = pack_ids
+            .iter()
+            .position(|pack_id| *pack_id == bead.pack_id)
+            .expect("entry beads always belong to a listed pack") as u8;
+        out.push(slot);
+        out.push(bead.color_idx);
+    }
+}
+
+/// Read one `local_palette` / `background_color` entry and restore its stable
+/// identity: the `pack_slot` indexes `pack_ids`, so the file-local slot turns
+/// back into the real `pack_id`.
+fn read_bead_entry(
+    reader: &mut Reader<'_>,
+    compact: bool,
+    pack_ids: &[u16],
+    pack_count: u8,
+) -> Result<BeadId, String> {
+    if compact {
+        Ok(BeadId {
+            pack_id: pack_ids.first().copied().unwrap_or(0),
+            color_idx: reader.take_u8("色表项")?,
+        })
+    } else {
+        let slot = reader.take_u8("色表项")?;
+        let pack_id = *pack_ids
+            .get(usize::from(slot))
+            .ok_or_else(|| format!("BFP1 pack_slot 越界：{slot}（pack_count={pack_count}）。"))?;
+        Ok(BeadId {
+            pack_id,
+            color_idx: reader.take_u8("色表项")?,
+        })
     }
 }
 
@@ -754,5 +790,59 @@ mod tests {
             &bytes[..16]
         );
         assert_eq!(decode_bfp(&bytes).unwrap().cells, wide);
+    }
+
+    /// #79 (T2)：`has_background = 1` 完整支持背景色——含背景色被前景完全
+    /// 覆盖的场景（背景不进 `local_palette`，但其色卡包仍须出现在
+    /// `pack_ids`）。这是 #53 / ADR-0002（画布不记忆背景色）与跨仓契约的
+    /// 衔接点：画布导出路径将来由 T81 固定 `has_background = 0`，本测试只钉
+    /// 编解码能力本身可往返、可保留背景色。
+    #[test]
+    fn a_background_color_round_trips_and_stays_out_of_the_local_palette() {
+        // 手工推导（LE）：1 格 (1,5)，背景色 (2,7) 且被前景完全覆盖——
+        // `pack_ids = [1, 2]`（背景色的包 2 只因背景色出现）、`K=1`（色表
+        // 只有格子的颜色）、背景色项 `[pack_slot=1, color_idx=7]` 排在
+        // `used_color_count` 之前。flags=0x10（has_background，两包故不紧
+        // 凑，1 色故不宽索引，1 格 raw 故不 RLE）。
+        let expected: [u8; 21] = [
+            0x42, 0x46, 0x50, 0x31, // magic "BFP1"
+            0x01, // version
+            0x10, // flags: has_background=1
+            0x01, 0x00, // width = 1
+            0x01, 0x00, // height = 1
+            0x02, // pack_count = 2
+            0x01, 0x00, // pack_ids[0] = 1（格子的包）
+            0x02, 0x00, // pack_ids[1] = 2（背景色的包）
+            0x01, 0x07, // background_color = (2,7)：pack_slot 1 → pack_ids[1]
+            0x01, // used_color_count K = 1（背景色不进色表）
+            0x00, 0x05, // local_palette: pack_slot 0 → (1,5)
+            0x01, // payload: 1 格取色表第 1 项
+        ];
+        let cell = BeadId {
+            pack_id: 1,
+            color_idx: 5,
+        };
+        let background = BeadId {
+            pack_id: 2,
+            color_idx: 7,
+        };
+        assert_eq!(
+            encode_bfp(1, 1, &[cell], Some(background)).unwrap(),
+            expected,
+            "背景色被覆盖的 .bfp 字节"
+        );
+
+        let decoded = decode_bfp(&expected).unwrap();
+        assert_eq!(decoded.cells, vec![cell]);
+        assert_eq!(decoded.background, Some(background));
+        assert!(
+            !decoded.cells.contains(&background),
+            "背景色被前景完全覆盖：不在格子里，只在头部"
+        );
+        // 解码 → 再编码：规范化字节原样稳定。
+        assert_eq!(
+            encode_bfp(decoded.width, decoded.height, &decoded.cells, decoded.background).unwrap(),
+            expected
+        );
     }
 }
