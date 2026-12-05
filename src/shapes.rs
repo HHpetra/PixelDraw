@@ -829,6 +829,172 @@ fn diamond_stroke_points_inner(
     outline_spans(raster.rows(), clip, |py| raster.span(py))
 }
 
+/// Per-row spans of a rounded rectangle over the inclusive corner box
+/// `[left, right] × [top, bottom]`, in absolute coordinates.
+///
+/// The effective corner radius is `radius.min(min(w, h) / 2)` — a bigger
+/// `radius` clamps instead of failing, and `radius == 0` degenerates to the
+/// plain rectangle. The middle cross (every row `top + radius ..= bottom -
+/// radius` and every column `left + radius ..= right - radius`) is filled
+/// outright; each `radius × radius` corner keeps exactly the cells of the
+/// pixel circle of diameter `2 * radius` anchored at that corner, and the
+/// three other corners mirror that quadrant. Mirroring is what makes the fill
+/// strictly symmetric left-right and up-down, and every row stays one
+/// contiguous span — the fill is row-convex exactly like the circle / ellipse /
+/// diamond, so [`fill_spans`] and [`outline_spans`] apply unchanged.
+struct RoundedRectRaster {
+    left: i64,
+    top: i64,
+    right: i64,
+    bottom: i64,
+    radius: i64,
+    /// The corner pixel circle: diameter `2 * radius`, anchored top-left.
+    corner: EllipseRaster,
+}
+
+impl RoundedRectRaster {
+    fn new(x0: i32, y0: i32, x1: i32, y1: i32, radius: u32) -> Self {
+        let (left, top, right, bottom) = rect_bounds(x0, y0, x1, y1);
+        let width = i64::from(right - left + 1);
+        let height = i64::from(bottom - top + 1);
+        let radius = i64::from(radius).min(width.min(height) / 2);
+        let diameter = i32::try_from(2 * radius).expect("clamped radius fits i32");
+        Self {
+            left: i64::from(left),
+            top: i64::from(top),
+            right: i64::from(right),
+            bottom: i64::from(bottom),
+            radius,
+            corner: EllipseRaster::new(left, top, diameter, diameter),
+        }
+    }
+
+    /// Inclusive absolute rows the rounded rectangle occupies.
+    fn rows(&self) -> (i64, i64) {
+        (self.top, self.bottom)
+    }
+
+    /// Inclusive absolute column span of the fill on row `py`.
+    ///
+    /// Rows of the middle cross span the whole box. A corner row takes its
+    /// inset from the top-left corner circle's span on the matching top row —
+    /// the bottom band mirrors the top band row for row, and the mirrored
+    /// right quadrant cuts the same inset off the right side. With
+    /// `radius == 0` every row is a middle row, so the shape is the plain
+    /// rectangle.
+    fn span(&self, py: i64) -> Option<(i64, i64)> {
+        if py < self.top || py > self.bottom {
+            return None;
+        }
+        let mid_first = self.top + self.radius;
+        let mid_last = self.bottom - self.radius;
+        if (mid_first..=mid_last).contains(&py) {
+            return Some((self.left, self.right));
+        }
+        let row = if py < mid_first {
+            py
+        } else {
+            self.top + self.bottom - py
+        };
+        // The corner circle of diameter `2 * radius` spans every one of its
+        // rows, so a `None` can only mean the quadrant keeps nothing and the
+        // row degenerates to the plain cross band.
+        let inset = self
+            .corner
+            .span(row)
+            .map(|(lo, _)| (lo - self.left).max(0))
+            .unwrap_or(self.radius);
+        (self.left + inset <= self.right - inset).then_some((self.left + inset, self.right - inset))
+    }
+}
+
+/// Filled cells of a rounded rectangle over the inclusive corner box
+/// `(x0, y0)-(x1, y1)` (reversed corners normalize like [`rect_fill_points`])
+/// with corner `radius` in cells.
+///
+/// `radius` clamps to `min(w, h) / 2` — an oversized value never fails — and
+/// `radius == 0` is the plain rectangle, cell for cell. A positive radius cuts
+/// each corner with the pixel circle of diameter `2 * radius` (the cell-center
+/// rule of [`circle_fill_points`]), so the fill is strictly symmetric
+/// left-right and up-down.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
+pub fn rounded_rect_fill_points(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+) -> Vec<(i32, i32)> {
+    rounded_rect_fill_points_inner(x0, y0, x1, y1, radius, None)
+}
+
+/// `rounded_rect_fill_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn rounded_rect_fill_points_clipped(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+    clip: Clip,
+) -> Vec<(i32, i32)> {
+    rounded_rect_fill_points_inner(x0, y0, x1, y1, radius, Some(clip))
+}
+
+fn rounded_rect_fill_points_inner(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+    clip: Option<Clip>,
+) -> Vec<(i32, i32)> {
+    let raster = RoundedRectRaster::new(x0, y0, x1, y1, radius);
+    fill_spans(raster.rows(), clip, |py| raster.span(py))
+}
+
+/// 1-cell outline of `rounded_rect_fill_points`, the same row-convex
+/// [`outline_spans`] rule as the circle / ellipse / diamond strokes: a filled
+/// cell with a 4-neighbor outside the fill. `radius == 0` is therefore the
+/// plain `rect` stroke, cell for cell.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
+pub fn rounded_rect_stroke_points(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+) -> Vec<(i32, i32)> {
+    rounded_rect_stroke_points_inner(x0, y0, x1, y1, radius, None)
+}
+
+/// `rounded_rect_stroke_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn rounded_rect_stroke_points_clipped(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+    clip: Clip,
+) -> Vec<(i32, i32)> {
+    rounded_rect_stroke_points_inner(x0, y0, x1, y1, radius, Some(clip))
+}
+
+fn rounded_rect_stroke_points_inner(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+    clip: Option<Clip>,
+) -> Vec<(i32, i32)> {
+    let raster = RoundedRectRaster::new(x0, y0, x1, y1, radius);
+    outline_spans(raster.rows(), clip, |py| raster.span(py))
+}
+
 /// Manhattan distance between two integer points, in a width that cannot
 /// overflow when the endpoints sit at opposite `i32` extremes.
 fn manhattan(a: (i32, i32), b: (i32, i32)) -> i64 {
@@ -2419,6 +2585,316 @@ mod tests {
         );
     }
 
+    // --- Rounded rectangle: pixel-circle corners over the middle cross ---
+
+    /// #68 (T5): the rounded-rectangle fill keeps the middle cross and cuts
+    /// each `radius × radius` corner with the pixel circle of diameter
+    /// `2 * radius` — the literal art is hand-derived from the cell-center
+    /// rule alone (a 10×10 box with `radius` 4 and an 8×8 box with `radius` 3),
+    /// and every corner quadrant holds exactly the pixel circle anchored at
+    /// that corner, the three other corners being its mirrors.
+    #[test]
+    fn rounded_rect_fill_cuts_the_corners_from_the_pixel_circle_quadrants() {
+        let fill = unique(&rounded_rect_fill_points(0, 0, 9, 9, 4));
+        assert_eq!(
+            art(&fill, 0, 0, 10, 10),
+            rows(&[
+                "..######..",
+                ".########.",
+                "##########",
+                "##########",
+                "##########",
+                "##########",
+                "##########",
+                "##########",
+                ".########.",
+                "..######..",
+            ])
+        );
+
+        let fill = unique(&rounded_rect_fill_points(0, 0, 7, 7, 3));
+        assert_eq!(
+            art(&fill, 0, 0, 8, 8),
+            rows(&[
+                ".######.", "########", "########", "########", "########", "########", "########",
+                ".######.",
+            ])
+        );
+
+        // The top-left corner keeps exactly the pixel circle of diameter 2r
+        // anchored at `(x0, y0)` inside its `r × r` quadrant, and the three
+        // other corners are its left-right / up-down mirrors.
+        for &(x0, y0, x1, y1, radius) in &[
+            (0, 0, 9, 9, 4),
+            (2, 3, 12, 8, 3),
+            (-4, -2, 5, 7, 5),
+            (1, 1, 20, 6, 2),
+            (0, 0, 7, 7, 3),
+            (0, 0, 3, 9, 1),
+        ] {
+            let r = radius as i32;
+            let fill = unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius));
+            let circle = unique(&circle_fill_points(x0, y0, 2 * r));
+            for &(cx, cy) in &circle {
+                if cx >= x0 + r || cy >= y0 + r {
+                    continue; // Outside the top-left quadrant.
+                }
+                for (px, py) in [
+                    (cx, cy),
+                    (x0 + x1 - cx, cy),
+                    (cx, y0 + y1 - cy),
+                    (x0 + x1 - cx, y0 + y1 - cy),
+                ] {
+                    assert!(
+                        fill.contains(&(px, py)),
+                        "corner cell ({px},{py}) of ({x0},{y0})-({x1},{y1}) r={radius} is missing"
+                    );
+                    assert!(
+                        (x0..=x1).contains(&px) && (y0..=y1).contains(&py),
+                        "({px},{py}) left the bounding box"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The rounded-rectangle fill assembled from the spec text alone: the
+    /// middle cross plus the four pixel-circle corner quadrants (the pixel
+    /// circle of diameter `2 * radius` anchored at `(x0, y0)`, its top-left
+    /// quadrant kept and mirrored to the other three corners), `radius`
+    /// clamped to `min(w, h) / 2` and reversed corners normalized. Independent
+    /// of the row-span rasterizer.
+    fn oracle_rounded_rect(x0: i32, y0: i32, x1: i32, y1: i32, radius: u32) -> HashSet<(i32, i32)> {
+        let (left, top, right, bottom) = rect_bounds(x0, y0, x1, y1);
+        let w = right - left + 1;
+        let h = bottom - top + 1;
+        let r = i32::try_from(radius).unwrap_or(i32::MAX).min(w.min(h) / 2);
+        if r == 0 {
+            return unique(&rect_fill_points(left, top, right, bottom));
+        }
+        let mut cells = HashSet::new();
+        for y in top..=bottom {
+            for x in (left + r)..=(right - r) {
+                cells.insert((x, y));
+            }
+        }
+        for y in (top + r)..=(bottom - r) {
+            for x in left..=right {
+                cells.insert((x, y));
+            }
+        }
+        for (cx, cy) in circle_fill_points(left, top, 2 * r) {
+            if cx >= left + r || cy >= top + r {
+                continue; // Outside the top-left quadrant.
+            }
+            for (px, py) in [
+                (cx, cy),
+                (left + right - cx, cy),
+                (cx, top + bottom - cy),
+                (left + right - cx, top + bottom - cy),
+            ] {
+                cells.insert((px, py));
+            }
+        }
+        cells
+    }
+
+    /// #68 (T5): across sizes, radii and reversed corners the fill equals the
+    /// spec's construction cell for cell — the middle cross plus the four
+    /// pixel-circle quadrants — so the row-span rasterizer cannot drift from
+    /// the definition.
+    #[test]
+    fn rounded_rect_fill_is_the_cross_plus_the_pixel_circle_quadrants() {
+        for &(x0, y0, x1, y1, radius) in &[
+            (0, 0, 9, 9, 4),
+            (0, 0, 7, 7, 3),
+            (0, 0, 9, 5, 3),
+            (2, 3, 12, 8, 3),
+            (-4, -2, 5, 7, 5),
+            (1, 1, 20, 6, 2),
+            (0, 0, 3, 9, 1),
+            (5, 5, 5, 5, 0),
+            (0, 0, 15, 15, 8),
+            (0, 0, 9, 9, 99),
+            (7, 9, 0, 2, 3),
+            (-128, -128, 256, 256, 64),
+        ] {
+            assert_eq!(
+                unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius)),
+                oracle_rounded_rect(x0, y0, x1, y1, radius),
+                "({x0},{y0})-({x1},{y1}) r={radius}"
+            );
+        }
+    }
+
+    /// #68 (T5): the rounded-rectangle stroke is the 1-cell outline of its
+    /// fill — the same four-neighbor definition the circle / ellipse / diamond
+    /// strokes lock — for every small size and radius, for clamped oversized
+    /// radii, and for the big shapes.
+    #[test]
+    fn row_convex_rounded_rect_strokes_match_the_four_neighbor_oracle() {
+        for width in 1..=16 {
+            for height in 1..=12 {
+                for radius in 0..=8u32 {
+                    let x0 = 2;
+                    let y0 = 3;
+                    let fill = unique(&rounded_rect_fill_points(
+                        x0,
+                        y0,
+                        x0 + width - 1,
+                        y0 + height - 1,
+                        radius,
+                    ));
+                    let stroke = unique(&rounded_rect_stroke_points(
+                        x0,
+                        y0,
+                        x0 + width - 1,
+                        y0 + height - 1,
+                        radius,
+                    ));
+                    assert_eq!(
+                        stroke,
+                        outline_oracle(&fill),
+                        "{width}x{height} r={radius} drifted from the 4-neighbor outline"
+                    );
+                }
+            }
+        }
+        for &(x0, y0, x1, y1, radius) in &[
+            (-128, -128, 256, 256, 64),
+            (0, 0, 200, 7, 4),
+            (0, 0, 9, 9, 99),
+            (0, 0, 31, 15, 16),
+        ] {
+            let fill = unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius));
+            let stroke = unique(&rounded_rect_stroke_points(x0, y0, x1, y1, radius));
+            assert_eq!(
+                stroke,
+                outline_oracle(&fill),
+                "({x0},{y0})-({x1},{y1}) r={radius}"
+            );
+        }
+    }
+
+    /// #68 (T5): the one-cell ring rounds the corners exactly like the fill
+    /// does — the hand-drawn art is derived from the four-neighbor outline
+    /// definition alone (10×10 with `radius` 4, 8×8 with `radius` 3).
+    #[test]
+    fn rounded_rect_stroke_rounds_the_corners_in_one_cell_rings() {
+        let stroke = unique(&rounded_rect_stroke_points(0, 0, 9, 9, 4));
+        assert_eq!(
+            art(&stroke, 0, 0, 10, 10),
+            rows(&[
+                "..######..",
+                ".#......#.",
+                "#........#",
+                "#........#",
+                "#........#",
+                "#........#",
+                "#........#",
+                "#........#",
+                ".#......#.",
+                "..######..",
+            ])
+        );
+
+        let stroke = unique(&rounded_rect_stroke_points(0, 0, 7, 7, 3));
+        assert_eq!(
+            art(&stroke, 0, 0, 8, 8),
+            rows(&[
+                ".######.", "#......#", "#......#", "#......#", "#......#", "#......#", "#......#",
+                ".######.",
+            ])
+        );
+    }
+
+    /// #68 (T5): `radius` 0 draws the plain `rect`, cell for cell, in both
+    /// modes — including the degenerate 1×1 / 1×N / N×1 boxes and a radius that
+    /// clamps down to 0 — and reversed corners normalize the same way.
+    #[test]
+    fn rounded_rect_radius_zero_matches_the_plain_rect_cell_for_cell() {
+        for &(x0, y0, x1, y1, radius) in &[
+            (1, 1, 1, 1, 0),
+            (2, 3, 2, 9, 0),
+            (2, 3, 9, 3, 0),
+            (0, 0, 4, 4, 0),
+            (5, 7, 1, 2, 0),
+            (-4, -2, 5, 7, 0),
+            // A radius that clamps down to 0 on a thin box is the plain rect.
+            (0, 0, 9, 0, 5),
+            (0, 0, 0, 9, 1),
+            (1, 1, 1, 1, 3),
+            (2, 3, 2, 9, 2),
+        ] {
+            assert_eq!(
+                sorted(rounded_rect_fill_points(x0, y0, x1, y1, radius)),
+                sorted(rect_fill_points(x0, y0, x1, y1)),
+                "fill ({x0},{y0})-({x1},{y1}) r={radius}"
+            );
+            assert_eq!(
+                sorted(rounded_rect_stroke_points(x0, y0, x1, y1, radius)),
+                sorted(rect_stroke_points(x0, y0, x1, y1)),
+                "stroke ({x0},{y0})-({x1},{y1}) r={radius}"
+            );
+        }
+    }
+
+    /// #68 (T5): an oversized `radius` clamps to half the short side instead
+    /// of failing — `radius` 99 on the 8×6 box draws exactly the `radius` 3
+    /// shape, whose hand-derived art still rounds every corner — and the
+    /// clamped result stays a legal rounded rectangle in both modes.
+    #[test]
+    fn rounded_rect_clamps_the_radius_to_half_the_short_side() {
+        assert_eq!(
+            art(
+                &unique(&rounded_rect_fill_points(0, 0, 7, 5, 99)),
+                0,
+                0,
+                8,
+                6
+            ),
+            rows(&[
+                ".######.", "########", "########", "########", "########", ".######.",
+            ])
+        );
+        for radius in [4, 8, 512, u32::MAX] {
+            assert_eq!(
+                sorted(rounded_rect_fill_points(0, 0, 7, 5, radius)),
+                sorted(rounded_rect_fill_points(0, 0, 7, 5, 3)),
+                "fill clamps at r={radius}"
+            );
+            assert_eq!(
+                sorted(rounded_rect_stroke_points(0, 0, 7, 5, radius)),
+                sorted(rounded_rect_stroke_points(0, 0, 7, 5, 3)),
+                "stroke clamps at r={radius}"
+            );
+        }
+    }
+
+    /// #68 (T5): the fill — and with it the one-cell outline — is strictly
+    /// symmetric left-right, up-down and diagonally inside the bounding box,
+    /// for every box shape and radius.
+    #[test]
+    fn rounded_rect_fill_is_four_fold_symmetric() {
+        for &(x0, y0, x1, y1, radius) in &[
+            (0, 0, 9, 9, 4),
+            (0, 0, 7, 5, 3),
+            (2, 3, 12, 8, 3),
+            (0, 0, 15, 15, 8),
+            (0, 0, 3, 9, 1),
+            (0, 0, 9, 9, 99),
+            (0, 0, 12, 7, 5),
+            (0, 0, 6, 6, 3),
+        ] {
+            let width = x1 - x0 + 1;
+            let height = y1 - y0 + 1;
+            let fill = unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius));
+            assert_box_symmetry(&fill, x0, y0, width, height);
+            let stroke = unique(&rounded_rect_stroke_points(x0, y0, x1, y1, radius));
+            assert_box_symmetry(&stroke, x0, y0, width, height);
+        }
+    }
+
     #[test]
     fn clipped_generators_equal_the_unclipped_cells_inside_the_clip() {
         let clips = [
@@ -2531,6 +3007,35 @@ mod tests {
                     unique(&polygon_stroke_points_clipped(polygon, clip)),
                     inside_clip(&stroke, clip),
                     "polygon stroke {polygon:?} clip {clip:?}"
+                );
+            }
+        }
+        // #68 (T5): the rounded-rectangle fill and stroke generators clip the
+        // same way.
+        for &(x0, y0, x1, y1, radius) in &[
+            (0, 0, 9, 9, 4),
+            (2, 3, 12, 8, 3),
+            (-4, -2, 5, 7, 5),
+            (0, 0, 7, 5, 99),
+            (1, 1, 1, 1, 0),
+            (0, 0, 3, 9, 1),
+        ] {
+            let fill = unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius));
+            let stroke = unique(&rounded_rect_stroke_points(x0, y0, x1, y1, radius));
+            for clip in clips {
+                assert_eq!(
+                    unique(&rounded_rect_fill_points_clipped(
+                        x0, y0, x1, y1, radius, clip
+                    )),
+                    inside_clip(&fill, clip),
+                    "rounded_rect fill ({x0},{y0})-({x1},{y1}) r={radius} clip {clip:?}"
+                );
+                assert_eq!(
+                    unique(&rounded_rect_stroke_points_clipped(
+                        x0, y0, x1, y1, radius, clip
+                    )),
+                    inside_clip(&stroke, clip),
+                    "rounded_rect stroke ({x0},{y0})-({x1},{y1}) r={radius} clip {clip:?}"
                 );
             }
         }
