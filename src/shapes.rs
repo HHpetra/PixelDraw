@@ -2,6 +2,11 @@
 //! Coordinates are signed so thick brushes can expand past the origin;
 //! the canvas clips when stamping.
 
+use std::collections::BTreeMap;
+
+use rmcp::schemars;
+use serde::Deserialize;
+
 /// Integer Bresenham line. Same endpoints always cover the same pixels,
 /// regardless of draw direction (A→B equals reversed B→A).
 pub fn line_points(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
@@ -129,9 +134,8 @@ impl Clip {
 
     /// True when `(x, y)` lies inside the inclusive rectangle.
     ///
-    /// The rasterizers clip per row and column span, so this cell-level check
-    /// stays for tests.
-    #[cfg(test)]
+    /// The row/span rasterizers clip per row and column span; the polygon
+    /// stroke clips point by point, so this cell-level check is its clip.
     pub const fn contains(self, x: i32, y: i32) -> bool {
         self.x0 <= x && x <= self.x1 && self.y0 <= y && y <= self.y1
     }
@@ -535,6 +539,176 @@ pub fn triangle_fill_points(
     points
 }
 
+/// Filled cells of an arbitrary polygon under the even-odd rule.
+///
+/// A cell belongs to the fill when the closed polyline
+/// `p[0] → p[1] → … → p[n-1] → p[0]` crosses the horizontal line through its
+/// center `(gx + 0.5, gy + 0.5)` an odd number of times — or when that center
+/// lands exactly on the boundary, the same inclusive convention as the pixel
+/// circle / ellipse / diamond `<=` predicate, so single-cell corners and
+/// extremely narrow strips never drop a cell.
+///
+/// Everything is exact doubled-integer arithmetic: vertices double to even
+/// coordinates and a scanline sits at the odd `2*gy + 1`, so a scanline never
+/// hits a vertex, a horizontal edge never crosses anything and a duplicate
+/// vertex contributes a zero-length edge that vanishes. Each crossing is the
+/// exact rational `num / den` of its edge with the scanline, so a center on an
+/// edge is compared exactly instead of being rounded one way or the other.
+/// The closing edge is edge `n-1 → 0`, counted by exactly the same rule as
+/// every other edge.
+///
+/// Degenerate (zero-area / collinear) polygons fall out of the same rule with
+/// no special case: usually empty, but a chain that runs exactly through cell
+/// centers keeps those cells.
+///
+/// The canvas always clips; the unclipped form is also used to tell a
+/// degenerate zero-area ring apart from a fill the canvas clipped away.
+pub fn polygon_fill_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    polygon_fill_points_inner(points, None)
+}
+
+/// `polygon_fill_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn polygon_fill_points_clipped(points: &[(i32, i32)], clip: Clip) -> Vec<(i32, i32)> {
+    polygon_fill_points_inner(points, Some(clip))
+}
+
+fn polygon_fill_points_inner(points: &[(i32, i32)], clip: Option<Clip>) -> Vec<(i32, i32)> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    // The fill stays inside the vertices' bounding box (convex hull), and cell
+    // centers sit at `gy + 0.5`, so only rows `top ..= bottom - 1` can hold one.
+    let mut top = i64::from(points[0].1);
+    let mut bottom = top;
+    for &(_, y) in points {
+        let y = i64::from(y);
+        top = top.min(y);
+        bottom = bottom.max(y);
+    }
+    let (first, last) = match clip {
+        Some(clip) => match clip.rows(top, bottom - 1) {
+            Some(rows) => rows,
+            None => return Vec::new(),
+        },
+        None => (top, bottom - 1),
+    };
+    let doubled: Vec<(i64, i64)> = points
+        .iter()
+        .map(|&(x, y)| (2 * i64::from(x), 2 * i64::from(y)))
+        .collect();
+    let mut crossings: Vec<(i64, i64)> = Vec::with_capacity(points.len());
+    let mut spans: Vec<(i64, i64)> = Vec::new();
+    let mut out = Vec::new();
+    for gy in first..=last {
+        let scan = 2 * gy + 1;
+        crossings.clear();
+        for index in 0..doubled.len() {
+            let (x0, y0) = doubled[index];
+            let (x1, y1) = doubled[(index + 1) % doubled.len()];
+            if y0 == y1 {
+                continue;
+            }
+            // Half-open in `y` with the strict form: `scan` is odd and the
+            // endpoints are even, so equality is impossible and each shared
+            // vertex is counted by exactly one of its two edges.
+            if (y0 < scan && scan < y1) || (y1 < scan && scan < y0) {
+                let mut num = x0 * (y1 - y0) + (x1 - x0) * (scan - y0);
+                let mut den = y1 - y0;
+                if den < 0 {
+                    num = -num;
+                    den = -den;
+                }
+                crossings.push((num, den));
+            }
+        }
+        crossings.sort_unstable_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)));
+        spans.clear();
+        for pair in crossings.as_chunks::<2>().0 {
+            let (lo_num, lo_den) = pair[0];
+            let (hi_num, hi_den) = pair[1];
+            // Centers `2*gx + 1` inside `[lo, hi]` with both ends inclusive:
+            // `gx >= ceil((lo - 1) / 2)` and `gx <= floor((hi - 1) / 2)`, where
+            // `lo = lo_num / lo_den` and `hi = hi_num / hi_den` are the exact
+            // doubled crossing coordinates.
+            let lo = ceil_div(lo_num - lo_den, 2 * lo_den);
+            let hi = floor_div(hi_num - hi_den, 2 * hi_den);
+            if lo > hi {
+                continue;
+            }
+            match spans.last_mut() {
+                // Coincident crossings can hand the shared boundary cell to two
+                // spans; merge so every cell is emitted once.
+                Some(last) if lo <= last.1 + 1 => last.1 = last.1.max(hi),
+                _ => spans.push((lo, hi)),
+            }
+        }
+        for &(lo, hi) in &spans {
+            let (lo, hi) = match clip {
+                Some(clip) => match clip.cols(lo, hi) {
+                    Some(cols) => cols,
+                    None => continue,
+                },
+                None => (lo, hi),
+            };
+            let gy = i32::try_from(gy).expect("row fits i32");
+            for x in lo..=hi {
+                out.push((i32::try_from(x).expect("column fits i32"), gy));
+            }
+        }
+    }
+    out
+}
+
+/// `ceil(value / divisor)` for a positive divisor.
+fn ceil_div(value: i64, divisor: i64) -> i64 {
+    debug_assert!(divisor > 0);
+    value.div_euclid(divisor) + i64::from(value.rem_euclid(divisor) != 0)
+}
+
+/// `floor(value / divisor)` for a positive divisor.
+fn floor_div(value: i64, divisor: i64) -> i64 {
+    debug_assert!(divisor > 0);
+    value.div_euclid(divisor)
+}
+
+/// Closed vertex-to-vertex stroke of an arbitrary polygon.
+///
+/// Every `(points[i], points[(i + 1) % n])` pair — the closing edge included —
+/// is drawn with the symmetric [`line_points`] Bresenham, so the ring has no
+/// gap at the first/last vertex and a degenerate collinear polygon still draws
+/// its full (retraced) polyline. Segment direction never matters.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
+pub fn polygon_stroke_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    polygon_stroke_points_inner(points, None)
+}
+
+/// `polygon_stroke_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn polygon_stroke_points_clipped(points: &[(i32, i32)], clip: Clip) -> Vec<(i32, i32)> {
+    polygon_stroke_points_inner(points, Some(clip))
+}
+
+fn polygon_stroke_points_inner(points: &[(i32, i32)], clip: Option<Clip>) -> Vec<(i32, i32)> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for index in 0..points.len() {
+        let (x0, y0) = points[index];
+        let (x1, y1) = points[(index + 1) % points.len()];
+        for (x, y) in line_points(x0, y0, x1, y1) {
+            if let Some(clip) = clip
+                && !clip.contains(x, y)
+            {
+                continue;
+            }
+            out.push((x, y));
+        }
+    }
+    out
+}
+
 /// Filled pixel ellipse anchored at the top-left `(x, y)`.
 ///
 /// A cell `(i, j)` is inside when its center `(i+0.5, j+0.5)` lies in the
@@ -655,6 +829,172 @@ fn diamond_stroke_points_inner(
         return Vec::new();
     }
     let raster = DiamondRaster::new(x, y, width, height);
+    outline_spans(raster.rows(), clip, |py| raster.span(py))
+}
+
+/// Per-row spans of a rounded rectangle over the inclusive corner box
+/// `[left, right] × [top, bottom]`, in absolute coordinates.
+///
+/// The effective corner radius is `radius.min(min(w, h) / 2)` — a bigger
+/// `radius` clamps instead of failing, and `radius == 0` degenerates to the
+/// plain rectangle. The middle cross (every row `top + radius ..= bottom -
+/// radius` and every column `left + radius ..= right - radius`) is filled
+/// outright; each `radius × radius` corner keeps exactly the cells of the
+/// pixel circle of diameter `2 * radius` anchored at that corner, and the
+/// three other corners mirror that quadrant. Mirroring is what makes the fill
+/// strictly symmetric left-right and up-down, and every row stays one
+/// contiguous span — the fill is row-convex exactly like the circle / ellipse /
+/// diamond, so [`fill_spans`] and [`outline_spans`] apply unchanged.
+struct RoundedRectRaster {
+    left: i64,
+    top: i64,
+    right: i64,
+    bottom: i64,
+    radius: i64,
+    /// The corner pixel circle: diameter `2 * radius`, anchored top-left.
+    corner: EllipseRaster,
+}
+
+impl RoundedRectRaster {
+    fn new(x0: i32, y0: i32, x1: i32, y1: i32, radius: u32) -> Self {
+        let (left, top, right, bottom) = rect_bounds(x0, y0, x1, y1);
+        let width = i64::from(right) - i64::from(left) + 1;
+        let height = i64::from(bottom) - i64::from(top) + 1;
+        let radius = i64::from(radius).min(width.min(height) / 2);
+        let diameter = i32::try_from(2 * radius).expect("clamped radius fits i32");
+        Self {
+            left: i64::from(left),
+            top: i64::from(top),
+            right: i64::from(right),
+            bottom: i64::from(bottom),
+            radius,
+            corner: EllipseRaster::new(left, top, diameter, diameter),
+        }
+    }
+
+    /// Inclusive absolute rows the rounded rectangle occupies.
+    fn rows(&self) -> (i64, i64) {
+        (self.top, self.bottom)
+    }
+
+    /// Inclusive absolute column span of the fill on row `py`.
+    ///
+    /// Rows of the middle cross span the whole box. A corner row takes its
+    /// inset from the top-left corner circle's span on the matching top row —
+    /// the bottom band mirrors the top band row for row, and the mirrored
+    /// right quadrant cuts the same inset off the right side. With
+    /// `radius == 0` every row is a middle row, so the shape is the plain
+    /// rectangle.
+    fn span(&self, py: i64) -> Option<(i64, i64)> {
+        if py < self.top || py > self.bottom {
+            return None;
+        }
+        let mid_first = self.top + self.radius;
+        let mid_last = self.bottom - self.radius;
+        if (mid_first..=mid_last).contains(&py) {
+            return Some((self.left, self.right));
+        }
+        let row = if py < mid_first {
+            py
+        } else {
+            self.top + self.bottom - py
+        };
+        // The corner circle of diameter `2 * radius` spans every one of its
+        // rows, so a `None` can only mean the quadrant keeps nothing and the
+        // row degenerates to the plain cross band.
+        let inset = self
+            .corner
+            .span(row)
+            .map(|(lo, _)| (lo - self.left).max(0))
+            .unwrap_or(self.radius);
+        (self.left + inset <= self.right - inset).then_some((self.left + inset, self.right - inset))
+    }
+}
+
+/// Filled cells of a rounded rectangle over the inclusive corner box
+/// `(x0, y0)-(x1, y1)` (reversed corners normalize like [`rect_fill_points`])
+/// with corner `radius` in cells.
+///
+/// `radius` clamps to `min(w, h) / 2` — an oversized value never fails — and
+/// `radius == 0` is the plain rectangle, cell for cell. A positive radius cuts
+/// each corner with the pixel circle of diameter `2 * radius` (the cell-center
+/// rule of [`circle_fill_points`]), so the fill is strictly symmetric
+/// left-right and up-down.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
+pub fn rounded_rect_fill_points(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+) -> Vec<(i32, i32)> {
+    rounded_rect_fill_points_inner(x0, y0, x1, y1, radius, None)
+}
+
+/// `rounded_rect_fill_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn rounded_rect_fill_points_clipped(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+    clip: Clip,
+) -> Vec<(i32, i32)> {
+    rounded_rect_fill_points_inner(x0, y0, x1, y1, radius, Some(clip))
+}
+
+fn rounded_rect_fill_points_inner(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+    clip: Option<Clip>,
+) -> Vec<(i32, i32)> {
+    let raster = RoundedRectRaster::new(x0, y0, x1, y1, radius);
+    fill_spans(raster.rows(), clip, |py| raster.span(py))
+}
+
+/// 1-cell outline of `rounded_rect_fill_points`, the same row-convex
+/// [`outline_spans`] rule as the circle / ellipse / diamond strokes: a filled
+/// cell with a 4-neighbor outside the fill. `radius == 0` is therefore the
+/// plain `rect` stroke, cell for cell.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
+pub fn rounded_rect_stroke_points(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+) -> Vec<(i32, i32)> {
+    rounded_rect_stroke_points_inner(x0, y0, x1, y1, radius, None)
+}
+
+/// `rounded_rect_stroke_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn rounded_rect_stroke_points_clipped(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+    clip: Clip,
+) -> Vec<(i32, i32)> {
+    rounded_rect_stroke_points_inner(x0, y0, x1, y1, radius, Some(clip))
+}
+
+fn rounded_rect_stroke_points_inner(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: u32,
+    clip: Option<Clip>,
+) -> Vec<(i32, i32)> {
+    let raster = RoundedRectRaster::new(x0, y0, x1, y1, radius);
     outline_spans(raster.rows(), clip, |py| raster.span(py))
 }
 
@@ -827,6 +1167,193 @@ pub fn catmull_rom_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
             chain_samples(&samples)
         }
     }
+}
+
+/// Rasterized polyline of a `curve` path, by the shared curve semantics:
+/// 2 points draw a line, 3 points a quadratic Bezier (the middle point is the
+/// control point), 4 points a cubic Bezier (the middle two are the control
+/// points) and 5+ points a Catmull-Rom spline through every waypoint. The
+/// chained samples form one 8-connected, gap-free path whose first and last
+/// cells are the two path endpoints.
+pub fn curve_path_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    match points.len() {
+        2 => line_points(points[0].0, points[0].1, points[1].0, points[1].1),
+        3 => quadratic_bezier_points(
+            points[0].0,
+            points[0].1,
+            points[1].0,
+            points[1].1,
+            points[2].0,
+            points[2].1,
+        ),
+        4 => cubic_bezier_points(points[0], points[1], points[2], points[3]),
+        _ => catmull_rom_points(points),
+    }
+}
+
+/// Closed fill of a `curve` path: the sampled polyline of
+/// [`curve_path_points`] closed head-to-tail, filled with the polygon
+/// even-odd cell-center scanline, then unioned with every cell the closed
+/// sampled outline runs through — the polyline cells plus the closing edge's
+/// Bresenham cells. That union is the deliberate difference from the plain
+/// polygon fill: an extremely thin petal or tip can lose its whole row to the
+/// cell-center rule and would otherwise vanish.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
+pub fn curve_fill_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    curve_fill_points_inner(points, None)
+}
+
+/// `curve_fill_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn curve_fill_points_clipped(points: &[(i32, i32)], clip: Clip) -> Vec<(i32, i32)> {
+    curve_fill_points_inner(points, Some(clip))
+}
+
+fn curve_fill_points_inner(points: &[(i32, i32)], clip: Option<Clip>) -> Vec<(i32, i32)> {
+    let path = curve_path_points(points);
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let mut out = polygon_fill_points_inner(&path, clip);
+    // `curve_path_points` is already one 8-connected polyline, so every sample
+    // is part of the closed outline. Only the single closing edge still needs
+    // Bresenham — re-stroking every adjacent segment would allocate one Vec per
+    // sample and duplicate the path cells.
+    match clip {
+        Some(clip) => out.extend(path.iter().copied().filter(|&(x, y)| clip.contains(x, y))),
+        None => out.extend(path.iter().copied()),
+    }
+    let (first_x, first_y) = path[0];
+    let (last_x, last_y) = path[path.len() - 1];
+    match clip {
+        Some(clip) => out.extend(
+            line_points(last_x, last_y, first_x, first_y)
+                .into_iter()
+                .filter(|&(x, y)| clip.contains(x, y)),
+        ),
+        None => out.extend(line_points(last_x, last_y, first_x, first_y)),
+    }
+    out
+}
+
+/// One `grid` row reduced to its Unicode columns: every ASCII whitespace
+/// character is stripped first (a row may group columns visually), then columns
+/// count `char`s. Shared by the row parser and the batch `grid` budgets.
+pub fn grid_columns(row: &str) -> Vec<char> {
+    row.chars().filter(|ch| !ch.is_ascii_whitespace()).collect()
+}
+
+/// What one `grid` character stands for before palette resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridMark {
+    /// `.`: keep whatever the cell already holds — never overwritten.
+    Skip,
+    /// `-`: clear the cell to 空格 (never an H2 white bead).
+    Clear,
+    /// A legend key the caller maps to a bead (or to `-`).
+    Paint(char),
+}
+
+/// One request-scoped `sprites` template: the same `legend` + `rows` pair
+/// [`parse_grid_legend`] / [`parse_grid_rows`] parse for `grid`, named so the
+/// `sprite` op can place it repeatedly inside one call. Templates live only in
+/// the `create_canvas` / `draw_batch` request that defines them — never in the
+/// canvas state (ADR-0001) — and every definition is validated, referenced or
+/// not.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpriteDef {
+    /// 字符图例：把单字符映射到当前锁定色表的规范化色号（中文名或 MARD 色号）或 -（- 清为空格，不是 H2 白豆）。键必须恰好是单个字符，不得重定义 .（跳过）、- 或空白字符；省略则默认空表，rows 中只允许 .、- 与被剔除的空白
+    #[serde(default)]
+    pub legend: BTreeMap<String, String>,
+    /// 字符点阵行列表，非空；与 grid 共用解析：每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行剔除后的列数必须一致。. 固定跳过不覆盖已有格子；- 清为空格（不是 H2 白豆）；其余字符必须在 legend 中
+    #[schemars(extend("minItems" = 1))]
+    pub rows: Vec<String>,
+}
+
+/// Validate `grid` legend keys and keep their raw values for palette
+/// resolution.
+///
+/// A key must be exactly one `char`, and `.`, `-` and whitespace characters are
+/// reserved — `.` is the skip mark, `-` clears to 空格 and whitespace is
+/// stripped before columns are counted, so none of them may be redefined. An
+/// illegal key names itself in the error; the values stay untouched here since
+/// resolving them needs the locked palette.
+pub fn parse_grid_legend(
+    legend: &BTreeMap<String, String>,
+) -> Result<BTreeMap<char, &str>, String> {
+    let mut parsed = BTreeMap::new();
+    for (key, value) in legend {
+        let mut chars = key.chars();
+        let (Some(first), None) = (chars.next(), chars.next()) else {
+            return Err(format!(
+                "legend 的键「{key}」非法：键必须恰好是单个字符，当前为 {} 个字符。",
+                key.chars().count()
+            ));
+        };
+        if first == '.' || first == '-' || first.is_whitespace() {
+            return Err(format!(
+                "legend 的键「{key}」非法：`.` 固定跳过不覆盖、`-` 固定清为空格（不是 H2 白豆），空白字符会被剔除，都不得重定义。"
+            ));
+        }
+        parsed.insert(first, value.as_str());
+    }
+    Ok(parsed)
+}
+
+/// Parse the `grid` row matrix against its validated legend keys.
+///
+/// Every row is stripped to [`grid_columns`] first; the matrix must keep at
+/// least one row and one column per row, and every row must have the first
+/// row's column count. A ragged or empty row reports its 1-based row number
+/// next to its own column count and the first row's; a character outside `.` /
+/// `-` / the legend reports its 1-based row and column and the character.
+pub fn parse_grid_rows(
+    rows: &[String],
+    legend: &BTreeMap<char, &str>,
+) -> Result<Vec<Vec<GridMark>>, String> {
+    if rows.is_empty() {
+        return Err("grid 的 rows 不能为空。".into());
+    }
+    let mut matrix = Vec::with_capacity(rows.len());
+    let mut expected = None;
+    for (index, row) in rows.iter().enumerate() {
+        let number = index + 1;
+        let columns = grid_columns(row);
+        if columns.is_empty() {
+            return Err(format!(
+                "grid 第 {number} 行剔除空白后为 0 列（空行），首行为 {} 列；每行必须至少保留 1 个有效字符。",
+                expected.unwrap_or(0)
+            ));
+        }
+        let width = columns.len();
+        match expected {
+            None => expected = Some(width),
+            Some(first) if first != width => {
+                return Err(format!(
+                    "grid 行宽不一致：第 {number} 行剔除空白后为 {width} 列，首行为 {first} 列；各行列数必须一致。"
+                ));
+            }
+            Some(_) => {}
+        }
+        let mut marks = Vec::with_capacity(width);
+        for (column, ch) in columns.into_iter().enumerate() {
+            marks.push(match ch {
+                '.' => GridMark::Skip,
+                '-' => GridMark::Clear,
+                key if legend.contains_key(&key) => GridMark::Paint(key),
+                unknown => {
+                    return Err(format!(
+                        "grid 第 {number} 行第 {} 列的字符「{unknown}」未在 legend 中定义（行列为剔除空白后的 1 基序号）；行内只允许 `.`（跳过）、`-`（清为空格）与 legend 键。",
+                        column + 1
+                    ));
+                }
+            });
+        }
+        matrix.push(marks);
+    }
+    Ok(matrix)
 }
 
 #[cfg(test)]
@@ -1909,6 +2436,553 @@ mod tests {
         }
     }
 
+    // --- Polygon: even-odd cell-center fill and the closed vertex stroke ---
+
+    /// Cells rendered as `#` / `.` rows over the `(x0, y0)`-anchored
+    /// `width × height` box, so polygon expectations can be written as
+    /// hand-drawn literal art instead of re-derived point lists.
+    fn art(cells: &HashSet<(i32, i32)>, x0: i32, y0: i32, width: i32, height: i32) -> Vec<String> {
+        (0..height)
+            .map(|row| {
+                (0..width)
+                    .map(|col| {
+                        if cells.contains(&(x0 + col, y0 + row)) {
+                            '#'
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn rows(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| (*line).to_string()).collect()
+    }
+
+    /// #66 (T3): the polygon fill is the deterministic even-odd cell-center
+    /// scanline — a cell belongs to the fill when the closed polyline crosses
+    /// the horizontal line through its center `(gx + 0.5, gy + 0.5)` an odd
+    /// number of times to its left. The literal art is hand-derived from that
+    /// rule (the square's four centers sit strictly inside, the 45° triangle
+    /// keeps `4 - row` centers per row, the trapezoid's slanted sides take a
+    /// center in when it falls on or inside the side).
+    #[test]
+    fn polygon_fill_is_the_even_odd_cell_center_scanline() {
+        // Axis-aligned square over the four unit cells of the box.
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(0, 0), (2, 0), (2, 2), (0, 2)])),
+                0,
+                0,
+                4,
+                4
+            ),
+            rows(&["##..", "##..", "....", "...."])
+        );
+        // Right triangle with a 45° hypotenuse `x + y = 4`; the centers with
+        // `gx + gy + 1 <= 4` stay in, which is `4 - row` cells on row `row`.
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(0, 0), (4, 0), (0, 4)])),
+                0,
+                0,
+                4,
+                4
+            ),
+            rows(&["####", "###.", "##..", "#..."])
+        );
+        // Trapezoid `(1,0) (3,0) (4,4) (0,4)`: the sides reach the half-cell
+        // marks only from row 2 down, so the top rows stay one cell narrower.
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(1, 0), (3, 0), (4, 4), (0, 4)])),
+                0,
+                0,
+                4,
+                4
+            ),
+            rows(&[".##.", ".##.", "####", "####"])
+        );
+    }
+
+    /// #66 (T3): concave and self-intersecting polygons pair the sorted
+    /// crossings the even-odd way — one span per crossing pair, never the
+    /// winding fill. The U-shape crosses four times per interior row and keeps
+    /// two spans; the four-point star keeps its thin arms; the bowtie keeps
+    /// both lobes where the winding rule would drop one.
+    #[test]
+    fn polygon_fill_pairs_crossings_the_even_odd_way() {
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[
+                    (0, 0),
+                    (4, 0),
+                    (4, 4),
+                    (3, 4),
+                    (3, 1),
+                    (1, 1),
+                    (1, 4),
+                    (0, 4)
+                ])),
+                0,
+                0,
+                4,
+                4
+            ),
+            rows(&["####", "#..#", "#..#", "#..#"])
+        );
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[
+                    (4, 0),
+                    (5, 3),
+                    (8, 4),
+                    (5, 5),
+                    (4, 8),
+                    (3, 5),
+                    (0, 4),
+                    (3, 3)
+                ])),
+                0,
+                0,
+                8,
+                8
+            ),
+            rows(&[
+                "........", "...##...", "...##...", ".######.", ".######.", "...##...", "...##...",
+                "........",
+            ])
+        );
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(0, 0), (4, 0), (0, 4), (4, 4)])),
+                0,
+                0,
+                4,
+                4
+            ),
+            rows(&["####", ".##.", ".##.", "####"])
+        );
+    }
+
+    /// #66 (T3): horizontal edges cross no scanline, duplicate vertices are
+    /// zero-length edges, and the closing edge is one of the `n` edges — so
+    /// every spelling of the same square fills the same four cells.
+    #[test]
+    fn polygon_fill_ignores_horizontal_edges_duplicate_vertices_and_repeated_closure() {
+        let expected = rows(&["##..", "##..", "....", "...."]);
+        let squares: [&[(i32, i32)]; 4] = [
+            &[(0, 0), (2, 0), (2, 2), (0, 2)],
+            &[(0, 0), (2, 0), (2, 2), (2, 2), (0, 2)],
+            &[(0, 0), (2, 0), (2, 2), (0, 2), (0, 0)],
+            &[(0, 0), (2, 0), (2, 2), (0, 2), (0, 0), (0, 0)],
+        ];
+        for square in squares {
+            assert_eq!(
+                art(&unique(&polygon_fill_points(square)), 0, 0, 4, 4),
+                expected,
+                "{square:?}"
+            );
+        }
+    }
+
+    /// #66 (T3): a cell whose center lands exactly on an edge counts as
+    /// inside — the same inclusive convention as the pixel circle / ellipse /
+    /// diamond `<=` predicate — so single-cell corners and extremely narrow
+    /// strips never drop their cells. Degenerate (zero-area / collinear)
+    /// polygons fall out of the very same rule with no special case: usually
+    /// empty, but a chain running exactly through cell centers keeps those
+    /// cells. This is the defined degenerate-fill behaviour.
+    #[test]
+    fn polygon_fill_counts_boundary_centers_and_keeps_degenerate_chains_natural() {
+        // Extreme thin strip: both centers sit exactly on the slanted edges.
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(0, 0), (2, 0), (1, 1)])),
+                0,
+                0,
+                3,
+                2
+            ),
+            rows(&["##.", "..."])
+        );
+        // Single-cell corner rows: one center per row, each exactly on an edge.
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(0, 0), (1, 1), (0, 2)])),
+                0,
+                0,
+                2,
+                3
+            ),
+            rows(&["#.", "#.", ".."])
+        );
+        // Collinear along a horizontal line: no scanline ever crosses → empty.
+        assert!(polygon_fill_points(&[(0, 0), (2, 0), (4, 0)]).is_empty());
+        // Collinear diagonal chain: exactly the two cells whose centers lie on
+        // the doubled-over segment are kept.
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(0, 0), (1, 1), (2, 2)])),
+                0,
+                0,
+                3,
+                3
+            ),
+            rows(&["#..", ".#.", "..."])
+        );
+    }
+
+    /// #66 (T3): `fill: false` strokes every `(p[i], p[(i + 1) % n])` pair with
+    /// symmetric Bresenham — the closing edge included — so the ring has no
+    /// gap, the stroke of a degenerate collinear polygon retraces its full
+    /// polyline, and the thin tip triangle keeps its closing column.
+    #[test]
+    fn polygon_stroke_strokes_the_closed_ring_and_degenerate_chains() {
+        assert_eq!(
+            art(
+                &unique(&polygon_stroke_points(&[(0, 0), (2, 0), (2, 2), (0, 2)])),
+                0,
+                0,
+                3,
+                3
+            ),
+            rows(&["###", "#.#", "###"])
+        );
+        assert_eq!(
+            art(
+                &unique(&polygon_stroke_points(&[(0, 0), (2, 2), (4, 4)])),
+                0,
+                0,
+                5,
+                5
+            ),
+            rows(&["#....", ".#...", "..#..", "...#.", "....#"])
+        );
+        assert_eq!(
+            art(
+                &unique(&polygon_stroke_points(&[(0, 0), (1, 1), (0, 2)])),
+                0,
+                0,
+                2,
+                3
+            ),
+            rows(&["#.", "##", "#."])
+        );
+    }
+
+    // --- Rounded rectangle: pixel-circle corners over the middle cross ---
+
+    /// #68 (T5): the rounded-rectangle fill keeps the middle cross and cuts
+    /// each `radius × radius` corner with the pixel circle of diameter
+    /// `2 * radius` — the literal art is hand-derived from the cell-center
+    /// rule alone (a 10×10 box with `radius` 4 and an 8×8 box with `radius` 3),
+    /// and every corner quadrant holds exactly the pixel circle anchored at
+    /// that corner, the three other corners being its mirrors.
+    #[test]
+    fn rounded_rect_fill_cuts_the_corners_from_the_pixel_circle_quadrants() {
+        let fill = unique(&rounded_rect_fill_points(0, 0, 9, 9, 4));
+        assert_eq!(
+            art(&fill, 0, 0, 10, 10),
+            rows(&[
+                "..######..",
+                ".########.",
+                "##########",
+                "##########",
+                "##########",
+                "##########",
+                "##########",
+                "##########",
+                ".########.",
+                "..######..",
+            ])
+        );
+
+        let fill = unique(&rounded_rect_fill_points(0, 0, 7, 7, 3));
+        assert_eq!(
+            art(&fill, 0, 0, 8, 8),
+            rows(&[
+                ".######.", "########", "########", "########", "########", "########", "########",
+                ".######.",
+            ])
+        );
+
+        // The top-left corner keeps exactly the pixel circle of diameter 2r
+        // anchored at `(x0, y0)` inside its `r × r` quadrant, and the three
+        // other corners are its left-right / up-down mirrors.
+        for &(x0, y0, x1, y1, radius) in &[
+            (0, 0, 9, 9, 4),
+            (2, 3, 12, 8, 3),
+            (-4, -2, 5, 7, 5),
+            (1, 1, 20, 6, 2),
+            (0, 0, 7, 7, 3),
+            (0, 0, 3, 9, 1),
+        ] {
+            let r = radius as i32;
+            let fill = unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius));
+            let circle = unique(&circle_fill_points(x0, y0, 2 * r));
+            for &(cx, cy) in &circle {
+                if cx >= x0 + r || cy >= y0 + r {
+                    continue; // Outside the top-left quadrant.
+                }
+                for (px, py) in [
+                    (cx, cy),
+                    (x0 + x1 - cx, cy),
+                    (cx, y0 + y1 - cy),
+                    (x0 + x1 - cx, y0 + y1 - cy),
+                ] {
+                    assert!(
+                        fill.contains(&(px, py)),
+                        "corner cell ({px},{py}) of ({x0},{y0})-({x1},{y1}) r={radius} is missing"
+                    );
+                    assert!(
+                        (x0..=x1).contains(&px) && (y0..=y1).contains(&py),
+                        "({px},{py}) left the bounding box"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The rounded-rectangle fill assembled from the spec text alone: the
+    /// middle cross plus the four pixel-circle corner quadrants (the pixel
+    /// circle of diameter `2 * radius` anchored at `(x0, y0)`, its top-left
+    /// quadrant kept and mirrored to the other three corners), `radius`
+    /// clamped to `min(w, h) / 2` and reversed corners normalized. Independent
+    /// of the row-span rasterizer.
+    fn oracle_rounded_rect(x0: i32, y0: i32, x1: i32, y1: i32, radius: u32) -> HashSet<(i32, i32)> {
+        let (left, top, right, bottom) = rect_bounds(x0, y0, x1, y1);
+        let w = right - left + 1;
+        let h = bottom - top + 1;
+        let r = i32::try_from(radius).unwrap_or(i32::MAX).min(w.min(h) / 2);
+        if r == 0 {
+            return unique(&rect_fill_points(left, top, right, bottom));
+        }
+        let mut cells = HashSet::new();
+        for y in top..=bottom {
+            for x in (left + r)..=(right - r) {
+                cells.insert((x, y));
+            }
+        }
+        for y in (top + r)..=(bottom - r) {
+            for x in left..=right {
+                cells.insert((x, y));
+            }
+        }
+        for (cx, cy) in circle_fill_points(left, top, 2 * r) {
+            if cx >= left + r || cy >= top + r {
+                continue; // Outside the top-left quadrant.
+            }
+            for (px, py) in [
+                (cx, cy),
+                (left + right - cx, cy),
+                (cx, top + bottom - cy),
+                (left + right - cx, top + bottom - cy),
+            ] {
+                cells.insert((px, py));
+            }
+        }
+        cells
+    }
+
+    /// #68 (T5): across sizes, radii and reversed corners the fill equals the
+    /// spec's construction cell for cell — the middle cross plus the four
+    /// pixel-circle quadrants — so the row-span rasterizer cannot drift from
+    /// the definition.
+    #[test]
+    fn rounded_rect_fill_is_the_cross_plus_the_pixel_circle_quadrants() {
+        for &(x0, y0, x1, y1, radius) in &[
+            (0, 0, 9, 9, 4),
+            (0, 0, 7, 7, 3),
+            (0, 0, 9, 5, 3),
+            (2, 3, 12, 8, 3),
+            (-4, -2, 5, 7, 5),
+            (1, 1, 20, 6, 2),
+            (0, 0, 3, 9, 1),
+            (5, 5, 5, 5, 0),
+            (0, 0, 15, 15, 8),
+            (0, 0, 9, 9, 99),
+            (7, 9, 0, 2, 3),
+            (-128, -128, 256, 256, 64),
+        ] {
+            assert_eq!(
+                unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius)),
+                oracle_rounded_rect(x0, y0, x1, y1, radius),
+                "({x0},{y0})-({x1},{y1}) r={radius}"
+            );
+        }
+    }
+
+    /// #68 (T5): the rounded-rectangle stroke is the 1-cell outline of its
+    /// fill — the same four-neighbor definition the circle / ellipse / diamond
+    /// strokes lock — for every small size and radius, for clamped oversized
+    /// radii, and for the big shapes.
+    #[test]
+    fn row_convex_rounded_rect_strokes_match_the_four_neighbor_oracle() {
+        for width in 1..=16 {
+            for height in 1..=12 {
+                for radius in 0..=8u32 {
+                    let x0 = 2;
+                    let y0 = 3;
+                    let fill = unique(&rounded_rect_fill_points(
+                        x0,
+                        y0,
+                        x0 + width - 1,
+                        y0 + height - 1,
+                        radius,
+                    ));
+                    let stroke = unique(&rounded_rect_stroke_points(
+                        x0,
+                        y0,
+                        x0 + width - 1,
+                        y0 + height - 1,
+                        radius,
+                    ));
+                    assert_eq!(
+                        stroke,
+                        outline_oracle(&fill),
+                        "{width}x{height} r={radius} drifted from the 4-neighbor outline"
+                    );
+                }
+            }
+        }
+        for &(x0, y0, x1, y1, radius) in &[
+            (-128, -128, 256, 256, 64),
+            (0, 0, 200, 7, 4),
+            (0, 0, 9, 9, 99),
+            (0, 0, 31, 15, 16),
+        ] {
+            let fill = unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius));
+            let stroke = unique(&rounded_rect_stroke_points(x0, y0, x1, y1, radius));
+            assert_eq!(
+                stroke,
+                outline_oracle(&fill),
+                "({x0},{y0})-({x1},{y1}) r={radius}"
+            );
+        }
+    }
+
+    /// #68 (T5): the one-cell ring rounds the corners exactly like the fill
+    /// does — the hand-drawn art is derived from the four-neighbor outline
+    /// definition alone (10×10 with `radius` 4, 8×8 with `radius` 3).
+    #[test]
+    fn rounded_rect_stroke_rounds_the_corners_in_one_cell_rings() {
+        let stroke = unique(&rounded_rect_stroke_points(0, 0, 9, 9, 4));
+        assert_eq!(
+            art(&stroke, 0, 0, 10, 10),
+            rows(&[
+                "..######..",
+                ".#......#.",
+                "#........#",
+                "#........#",
+                "#........#",
+                "#........#",
+                "#........#",
+                "#........#",
+                ".#......#.",
+                "..######..",
+            ])
+        );
+
+        let stroke = unique(&rounded_rect_stroke_points(0, 0, 7, 7, 3));
+        assert_eq!(
+            art(&stroke, 0, 0, 8, 8),
+            rows(&[
+                ".######.", "#......#", "#......#", "#......#", "#......#", "#......#", "#......#",
+                ".######.",
+            ])
+        );
+    }
+
+    /// #68 (T5): `radius` 0 draws the plain `rect`, cell for cell, in both
+    /// modes — including the degenerate 1×1 / 1×N / N×1 boxes and a radius that
+    /// clamps down to 0 — and reversed corners normalize the same way.
+    #[test]
+    fn rounded_rect_radius_zero_matches_the_plain_rect_cell_for_cell() {
+        for &(x0, y0, x1, y1, radius) in &[
+            (1, 1, 1, 1, 0),
+            (2, 3, 2, 9, 0),
+            (2, 3, 9, 3, 0),
+            (0, 0, 4, 4, 0),
+            (5, 7, 1, 2, 0),
+            (-4, -2, 5, 7, 0),
+            // A radius that clamps down to 0 on a thin box is the plain rect.
+            (0, 0, 9, 0, 5),
+            (0, 0, 0, 9, 1),
+            (1, 1, 1, 1, 3),
+            (2, 3, 2, 9, 2),
+        ] {
+            assert_eq!(
+                sorted(rounded_rect_fill_points(x0, y0, x1, y1, radius)),
+                sorted(rect_fill_points(x0, y0, x1, y1)),
+                "fill ({x0},{y0})-({x1},{y1}) r={radius}"
+            );
+            assert_eq!(
+                sorted(rounded_rect_stroke_points(x0, y0, x1, y1, radius)),
+                sorted(rect_stroke_points(x0, y0, x1, y1)),
+                "stroke ({x0},{y0})-({x1},{y1}) r={radius}"
+            );
+        }
+    }
+
+    /// #68 (T5): an oversized `radius` clamps to half the short side instead
+    /// of failing — `radius` 99 on the 8×6 box draws exactly the `radius` 3
+    /// shape, whose hand-derived art still rounds every corner — and the
+    /// clamped result stays a legal rounded rectangle in both modes.
+    #[test]
+    fn rounded_rect_clamps_the_radius_to_half_the_short_side() {
+        assert_eq!(
+            art(
+                &unique(&rounded_rect_fill_points(0, 0, 7, 5, 99)),
+                0,
+                0,
+                8,
+                6
+            ),
+            rows(&[
+                ".######.", "########", "########", "########", "########", ".######.",
+            ])
+        );
+        for radius in [4, 8, 512, u32::MAX] {
+            assert_eq!(
+                sorted(rounded_rect_fill_points(0, 0, 7, 5, radius)),
+                sorted(rounded_rect_fill_points(0, 0, 7, 5, 3)),
+                "fill clamps at r={radius}"
+            );
+            assert_eq!(
+                sorted(rounded_rect_stroke_points(0, 0, 7, 5, radius)),
+                sorted(rounded_rect_stroke_points(0, 0, 7, 5, 3)),
+                "stroke clamps at r={radius}"
+            );
+        }
+    }
+
+    /// #68 (T5): the fill — and with it the one-cell outline — is strictly
+    /// symmetric left-right, up-down and diagonally inside the bounding box,
+    /// for every box shape and radius.
+    #[test]
+    fn rounded_rect_fill_is_four_fold_symmetric() {
+        for &(x0, y0, x1, y1, radius) in &[
+            (0, 0, 9, 9, 4),
+            (0, 0, 7, 5, 3),
+            (2, 3, 12, 8, 3),
+            (0, 0, 15, 15, 8),
+            (0, 0, 3, 9, 1),
+            (0, 0, 9, 9, 99),
+            (0, 0, 12, 7, 5),
+            (0, 0, 6, 6, 3),
+        ] {
+            let width = x1 - x0 + 1;
+            let height = y1 - y0 + 1;
+            let fill = unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius));
+            assert_box_symmetry(&fill, x0, y0, width, height);
+            let stroke = unique(&rounded_rect_stroke_points(x0, y0, x1, y1, radius));
+            assert_box_symmetry(&stroke, x0, y0, width, height);
+        }
+    }
+
     #[test]
     fn clipped_generators_equal_the_unclipped_cells_inside_the_clip() {
         let clips = [
@@ -1979,6 +3053,77 @@ mod tests {
                     unique(&diamond_stroke_points_clipped(x, y, width, height, clip)),
                     inside_clip(&stroke, clip),
                     "diamond stroke ({x},{y}) {width}x{height} clip {clip:?}"
+                );
+            }
+        }
+        // #66 (T3): the polygon fill and stroke generators clip the same way.
+        let polygons: [&[(i32, i32)]; 5] = [
+            &[(0, 0), (2, 0), (2, 2), (0, 2)],
+            &[(0, 0), (4, 0), (0, 4)],
+            &[
+                (0, 0),
+                (4, 0),
+                (4, 4),
+                (3, 4),
+                (3, 1),
+                (1, 1),
+                (1, 4),
+                (0, 4),
+            ],
+            &[
+                (4, 0),
+                (5, 3),
+                (8, 4),
+                (5, 5),
+                (4, 8),
+                (3, 5),
+                (0, 4),
+                (3, 3),
+            ],
+            &[(0, 0), (1, 1), (2, 2)],
+        ];
+        for polygon in polygons {
+            let fill = unique(&polygon_fill_points(polygon));
+            let stroke = unique(&polygon_stroke_points(polygon));
+            for clip in clips {
+                assert_eq!(
+                    unique(&polygon_fill_points_clipped(polygon, clip)),
+                    inside_clip(&fill, clip),
+                    "polygon fill {polygon:?} clip {clip:?}"
+                );
+                assert_eq!(
+                    unique(&polygon_stroke_points_clipped(polygon, clip)),
+                    inside_clip(&stroke, clip),
+                    "polygon stroke {polygon:?} clip {clip:?}"
+                );
+            }
+        }
+        // #68 (T5): the rounded-rectangle fill and stroke generators clip the
+        // same way.
+        for &(x0, y0, x1, y1, radius) in &[
+            (0, 0, 9, 9, 4),
+            (2, 3, 12, 8, 3),
+            (-4, -2, 5, 7, 5),
+            (0, 0, 7, 5, 99),
+            (1, 1, 1, 1, 0),
+            (0, 0, 3, 9, 1),
+        ] {
+            let fill = unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius));
+            let stroke = unique(&rounded_rect_stroke_points(x0, y0, x1, y1, radius));
+            for clip in clips {
+                assert_eq!(
+                    unique(&rounded_rect_fill_points_clipped(
+                        x0, y0, x1, y1, radius, clip
+                    )),
+                    inside_clip(&fill, clip),
+                    "rounded_rect fill ({x0},{y0})-({x1},{y1}) r={radius} clip {clip:?}"
+                );
+                assert_eq!(
+                    unique(&rounded_rect_stroke_points_clipped(
+                        x0, y0, x1, y1, radius, clip
+                    )),
+                    inside_clip(&stroke, clip),
+                    "rounded_rect stroke ({x0},{y0})-({x1},{y1}) r={radius} clip {clip:?}"
                 );
             }
         }
@@ -2164,5 +3309,121 @@ mod tests {
                 "consecutive duplicate cell in {curve:?}"
             );
         }
+    }
+
+    // --- Curve fill (#67, T4): closed sampled path, even-odd fill + outline ---
+
+    /// #67 (T4): closing the sampled curve fills the loop and never drops a
+    /// thin petal or a tip. The literal art is hand-derived: the quadratic
+    /// `x(t) = 4t, y(t) = 4t(1 - t)` over 32 exact binary-fraction samples
+    /// rounds to the arc `(0,0) (1,0) (1,1) (2,1) (3,1) (4,0)` and the closing
+    /// edge retraces row 0, so the plain even-odd fill of the same sampled
+    /// polyline keeps only the three centers between the arc's two row-0
+    /// crossings — the tips `(0,0) (4,0)` and the arc `(1,1) (2,1) (3,1)` are
+    /// exactly the closed outline's contribution. The straight case is the
+    /// degenerate petal: `x(t) = 8t` on row 0, whose collinear polygon fill is
+    /// empty (the T3 degenerate rule) and whose whole row is outline.
+    #[test]
+    fn curve_fill_closes_the_sampled_path_and_keeps_thin_petal_tips() {
+        let straight = [(0, 0), (4, 0), (8, 0)];
+        assert!(polygon_fill_points(&curve_path_points(&straight)).is_empty());
+        assert_eq!(
+            art(&unique(&curve_fill_points(&straight)), 0, 0, 9, 1),
+            rows(&["#########"])
+        );
+        let petal = [(0, 0), (2, 2), (4, 0)];
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&curve_path_points(&petal))),
+                0,
+                0,
+                5,
+                2
+            ),
+            rows(&[".###.", "....."])
+        );
+        assert_eq!(
+            art(&unique(&curve_fill_points(&petal)), 0, 0, 5, 2),
+            rows(&["#####", ".###."])
+        );
+    }
+
+    /// #67 (T4): the closed curve fill is exactly the spec composition — the
+    /// polygon even-odd fill of the sampled polyline plus every cell of its
+    /// closed outline (the sampled polyline cells and the head-to-tail closing
+    /// edge's Bresenham cells). Locking the composition keeps a later rewrite
+    /// from dropping the outline half (which is what keeps thin petals and
+    /// tips) or from feeding the raw path points instead of the sampled
+    /// polyline to the scanline. One case per curve kind: quadratic Bezier,
+    /// cubic Bezier and the Catmull-Rom spline.
+    #[test]
+    fn curve_fill_is_the_polygon_fill_plus_the_closed_outline_cells() {
+        for points in [
+            &[(0, 0), (4, 4), (8, 0)][..],
+            &[(0, 0), (0, 6), (6, 6), (6, 0)][..],
+            &[(4, 0), (8, 3), (7, 8), (1, 8), (0, 3)][..],
+        ] {
+            let sampled = curve_path_points(points);
+            let mut expected = unique(&polygon_fill_points(&sampled));
+            expected.extend(unique(&polygon_stroke_points(&sampled)));
+            assert_eq!(unique(&curve_fill_points(points)), expected, "{points:?}");
+        }
+    }
+
+    /// #67 (T4): the cubic bulb fills inside and keeps the rounded bottom
+    /// sample the even-odd scanline cannot see — the deepest sample lands
+    /// exactly on `(3.0, 4.5)` and rounds to the single cell `(3, 5)` below
+    /// every scanline of the bulb, so only the outline half of the composition
+    /// keeps it. The hand-picked cells keep 1+ cells of margin from the
+    /// sampled walls: the two middle rows are inside the U, the outside cells
+    /// sit past the last scanline or past the side walls.
+    #[test]
+    fn curve_fill_fills_inside_the_cubic_bulb_and_keeps_the_rounded_tip() {
+        let points = [(0, 0), (0, 6), (6, 6), (6, 0)];
+        let fill = unique(&curve_fill_points(&points));
+        for inside in [(3, 1), (3, 2), (2, 2), (4, 2), (3, 5)] {
+            assert!(fill.contains(&inside), "missing cell {inside:?}");
+        }
+        for outside in [(0, 5), (6, 5), (3, 6), (0, 6), (6, 6)] {
+            assert!(!fill.contains(&outside), "leaked into {outside:?}");
+        }
+        // The union never drops a silhouette cell of the sampled path.
+        for cell in curve_path_points(&points) {
+            assert!(fill.contains(&cell), "silhouette cell {cell:?} dropped");
+        }
+    }
+
+    /// #67 (T4): the closed Catmull-Rom loop fills inside. The loop runs
+    /// through the pentagon `(4,0) (8,3) (7,8) (1,8) (0,3)` and closes on the
+    /// chord `(0,3) → (4,0)`; the sampled silhouette deviates from it by less
+    /// than a cell, so the hand-picked cells keep 1+ cells of margin — the two
+    /// middle rows are inside, the outsides are past the chord, past the left
+    /// wall and past the right wall.
+    #[test]
+    fn curve_fill_fills_inside_the_catmull_rom_loop() {
+        let points = [(4, 0), (8, 3), (7, 8), (1, 8), (0, 3)];
+        let fill = unique(&curve_fill_points(&points));
+        for inside in [(4, 4), (4, 6)] {
+            assert!(fill.contains(&inside), "missing cell {inside:?}");
+        }
+        for outside in [(0, 0), (0, 9), (9, 4)] {
+            assert!(!fill.contains(&outside), "leaked into {outside:?}");
+        }
+        for cell in curve_path_points(&points) {
+            assert!(fill.contains(&cell), "silhouette cell {cell:?} dropped");
+        }
+    }
+
+    /// #67 (T4): the clipped form returns exactly the unclipped cells that
+    /// fall inside the clip, like every other clipped generator.
+    #[test]
+    fn curve_fill_clipped_returns_only_the_cells_inside_the_clip() {
+        let points = [(0, 0), (2, 2), (4, 0)];
+        let clip = Clip::new(1, 0, 3, 1);
+        let expected: HashSet<(i32, i32)> = unique(&curve_fill_points(&points))
+            .into_iter()
+            .filter(|&(x, y)| clip.contains(x, y))
+            .collect();
+        assert_eq!(unique(&curve_fill_points_clipped(&points, clip)), expected);
     }
 }

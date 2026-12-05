@@ -941,6 +941,10 @@ fn stdio_tool_descriptions_and_instructions_document_ops_and_preview() {
     assert!(create.contains("pixel"), "{create}");
     assert!(create.contains("grid"), "{create}");
     assert!(create.contains("none"), "{create}");
+    // #70 (T7): the closing pass keeps the count honest and names the
+    // symmetric drawing scope.
+    assert!(create.contains("18 种操作"), "{create}");
+    assert!(create.contains("symmetry"), "{create}");
     assert!(
         !create.contains("返回放大 8 倍后的 PNG"),
         "a text-only answer is the default without ops now: {create}"
@@ -953,6 +957,8 @@ fn stdio_tool_descriptions_and_instructions_document_ops_and_preview() {
     assert!(batch.contains("pixel"), "{batch}");
     assert!(batch.contains("grid"), "{batch}");
     assert!(batch.contains("none"), "{batch}");
+    assert!(batch.contains("18 种操作"), "{batch}");
+    assert!(batch.contains("symmetry"), "{batch}");
 
     let output_dir = tempfile::tempdir().expect("second output directory");
     let mut fresh = Process::spawn(
@@ -974,6 +980,9 @@ fn stdio_tool_descriptions_and_instructions_document_ops_and_preview() {
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
     assert!(instructions.contains("ops"), "{instructions}");
     assert!(instructions.contains("preview"), "{instructions}");
+    // #70 (T7): the instructions name the symmetric scope too.
+    assert!(instructions.contains("18 种操作"), "{instructions}");
+    assert!(instructions.contains("symmetry"), "{instructions}");
 }
 
 /// #57: `background: empty` and `background_color` describe two different
@@ -1035,6 +1044,12 @@ fn one_op(op: &str, arguments: Value) -> Value {
 }
 
 fn cell(image: &image::RgbImage, x: u32, y: u32) -> [u8; 3] {
+    image.get_pixel(x * 8, y * 8).0
+}
+
+/// RGBA of one canvas cell in an 8x preview — the alpha channel separates 空格
+/// (transparent) from an H2 white bead, which share a display color.
+fn rgba_at(image: &image::RgbaImage, x: u32, y: u32) -> [u8; 4] {
     image.get_pixel(x * 8, y * 8).0
 }
 
@@ -2467,11 +2482,12 @@ fn stdio_tool_surface_is_exactly_the_five_foundation_tools() {
                 "ops",
                 "palette",
                 "preview",
+                "sprites",
                 "width",
             ],
         ),
         ("list_colors", &["palette", "series"]),
-        ("draw_batch", &["ops", "preview"]),
+        ("draw_batch", &["ops", "preview", "sprites"]),
         ("undo", &["steps"]),
         ("save_image", &["filename", "output", "return_preview"]),
     ];
@@ -2623,12 +2639,13 @@ fn failure_kind(response: &Value) -> String {
     panic!("the call unexpectedly succeeded: {response}");
 }
 
-/// #56 (T1): `draw_batch` runs exactly the eleven kept op types — and a
-/// removed op type (`motif` / `fill_background` / `move_region` /
-/// `flip_region`) is rejected as an unknown operation, so a batch holding one
-/// executes nothing at all and records no undo step.
+/// #56 (T1) / #66 (T3) / #68 (T5) / #69 (T6) / #65 (T2) / #70 (T7):
+/// `draw_batch` runs exactly the eighteen kept op types — and a removed op
+/// type (`motif` / `fill_background` / `move_region` / `flip_region`) is
+/// rejected as an unknown operation, so a batch holding one executes nothing
+/// at all and records no undo step.
 #[test]
-fn stdio_draw_batch_accepts_eleven_ops_and_rejects_removed_op_types() {
+fn stdio_draw_batch_accepts_eighteen_ops_and_rejects_removed_op_types() {
     let output = tempfile::tempdir().expect("output directory");
     let mut process = handshake(output.path());
     let created = process.request(
@@ -2638,11 +2655,11 @@ fn stdio_draw_batch_accepts_eleven_ops_and_rejects_removed_op_types() {
     );
     let blank = response_png(&created);
 
-    // All eleven kept op types execute in one ordered batch: one undo step.
+    // All eighteen kept op types execute in one ordered batch: one undo step.
     let all = process.request(
         3,
         "tools/call",
-        json!({"name":"draw_batch","arguments":{"ops":[
+        json!({"name":"draw_batch","arguments":{"sprites":{"方块":{"legend":{"a":"纯黑"},"rows":["a"]}},"ops":[
             {"type":"pixels","pixels":"0 0 纯黑"},
             {"type":"line","x0":1,"y0":0,"x1":3,"y1":0,"color":"纯黑"},
             {"type":"rect","x0":0,"y0":1,"x1":3,"y1":3,"color":"F5","fill":true},
@@ -2651,14 +2668,21 @@ fn stdio_draw_batch_accepts_eleven_ops_and_rejects_removed_op_types() {
             {"type":"ellipse","x":4,"y":4,"width":4,"height":2,"color":"B5","fill":true},
             {"type":"diamond","x":5,"y":5,"width":3,"height":3,"color":"C4","fill":false},
             {"type":"curve","points":[[0,7],[3,6],[7,7]],"color":"H7"},
+            {"type":"grid","x":0,"y":6,"legend":{"a":"纯黑"},"rows":["a.a"]},
+            {"type":"polygon","points":[[5,0],[7,2],[5,3]],"color":"A4","fill":true},
+            {"type":"rounded_rect","x0":4,"y0":4,"x1":6,"y1":6,"radius":1,"color":"C4","fill":false},
             {"type":"flood_fill","x":7,"y":7,"color":"A4"},
             {"type":"replace_color","from":"纯黑","to":"F5"},
-            {"type":"copy_region","x0":0,"y0":0,"x1":0,"y1":0,"dx":0,"dy":0}
+            {"type":"copy_region","x0":0,"y0":0,"x1":0,"y1":0,"dx":0,"dy":0},
+            {"type":"mirror","axis":"horizontal"},
+            {"type":"outline","color":"纯黑"},
+            {"type":"sprite","name":"方块","x":7,"y":6},
+            {"type":"symmetry","axis":"x","center_x":3.5,"ops":[{"type":"pixels","pixels":"0 7 正红"}]}
         ]}}),
     );
     assert_ne!(all["isError"], true, "{all}");
     let text = all["content"][0]["text"].as_str().unwrap().to_string();
-    assert!(text.contains("批量已执行 11 步"), "{text}");
+    assert!(text.contains("批量已执行 19 步"), "{text}");
     assert_ne!(response_png(&all), blank);
     let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
     assert_eq!(response_png(&undone), blank);
@@ -2696,6 +2720,1011 @@ fn stdio_draw_batch_accepts_eleven_ops_and_rejects_removed_op_types() {
     assert_eq!(response_png(&still), blank);
     let empty = process.exchange(id + 1, "tools/call", json!({"name":"undo","arguments":{}}));
     assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #69 (T6): `mirror` and `outline` run end to end over the protocol layer —
+/// `create_canvas` initial ops mirror-copy a bead and ring it, `draw_batch`
+/// mixes both ops with other steps in one undo step, a fully clipped mirror
+/// target warns while a zero-change outline stays quiet, illegal axis /
+/// connectivity / center values aggregate at their 1-based step numbers and
+/// leave the picture untouched, and the tool docs describe the mirror-copy
+/// wording (never an in-place flip) plus the outline's connectivity,
+/// background and one-cell ring rules.
+#[test]
+fn stdio_mirror_and_outline_ops_run_end_to_end() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let red = [0xFCu8, 0x3D, 0x46, 255];
+    let black = [0u8, 0, 0, 255];
+
+    // `create_canvas` initial ops accept both operations: a 5×1 empty canvas
+    // stamps (0,0), mirror-copies it to (4,0) at center 2.0 (center2 = 4) and
+    // rings both beads with a 4-connected outline over the empty background.
+    // The initial picture is no undo step.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":5,"height":1,"palette":"24","background":"empty","preview":"pixel","ops":[
+            {"type":"pixels","pixels":"0 0 正红"},
+            {"type":"mirror","axis":"horizontal","center":2.0},
+            {"type":"outline","color":"纯黑"}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = tool_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    // Hand-derived row: F2 H7 · H7 F2 — the ring sits on each bead's inner
+    // side only and the middle cell stays 空格 (transparent, not an H2 bead).
+    assert_eq!(rgba_at(&initial, 0, 0), red, "source bead");
+    assert_eq!(rgba_at(&initial, 4, 0), red, "mirrored bead");
+    assert_eq!(rgba_at(&initial, 1, 0), black, "ring of (0,0)");
+    assert_eq!(rgba_at(&initial, 3, 0), black, "ring of (4,0)");
+    assert_eq!(rgba_at(&initial, 2, 0)[3], 0, "the middle stays 空格");
+
+    // `draw_batch` mixes `pixels`, `outline` and `mirror` as one undo step:
+    // step 2's outline finds no ring cell left, step 3's mirror hits an
+    // already symmetric row — neither warns, the batch records one step.
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"pixels","pixels":"2 0 正红"},
+            {"type":"outline","color":"纯黑","connectivity":8},
+            {"type":"mirror","axis":"horizontal","center":2.0}
+        ]}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("批量已执行 3 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    assert!(!text.contains("非阻塞警告"), "{text}");
+    let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(tool_png(&undone), initial_png);
+
+    // A mirror whose whole target clips out warns with its 1-based step; a
+    // zero-change outline stays quiet. The zero-write batch records no step.
+    let warned = process.request(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"none","ops":[
+            {"type":"mirror","axis":"horizontal","center":0.0,"x0":3,"y0":0,"x1":3,"y1":0},
+            {"type":"outline","color":"纯黑","background":"H2"}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步（mirror）"), "{text}");
+    assert!(!text.contains("第 2 步"), "{text}");
+    assert!(text.contains("可撤回 0 步"), "{text}");
+
+    // Illegal mirror/outline parameters aggregate at their step numbers and
+    // leave the picture untouched.
+    let rejected = process.exchange(
+        6,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"mirror","axis":"diagonal"},
+            {"type":"outline","color":"纯黑","connectivity":5},
+            {"type":"mirror","axis":"vertical","center":0.25}
+        ]}}),
+    );
+    assert!(tool_failed(&rejected), "{rejected}");
+    let text = failure_text(&rejected);
+    assert!(
+        text.contains("批量预校验未通过，整批已拒绝，画布与 undo 历史不变："),
+        "{text}"
+    );
+    assert!(text.contains("- 第 1 步（mirror）："), "{text}");
+    assert!(
+        text.contains("axis 只能是 horizontal 或 vertical"),
+        "{text}"
+    );
+    assert!(text.contains("- 第 2 步（outline）："), "{text}");
+    assert!(text.contains("connectivity 只能是 4 或 8"), "{text}");
+    assert!(text.contains("- 第 3 步（mirror）："), "{text}");
+    assert!(text.contains("0.5 的整数倍"), "{text}");
+    let still = process.request(
+        7,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-mirror","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), initial_png);
+
+    // The tool docs describe both ops: the mirror-copy wording keeps the source
+    // (never an in-place flip), and the outline documents connectivity,
+    // background and the one-cell ring.
+    let listed = process.request(8, "tools/list", json!({}));
+    for name in ["create_canvas", "draw_batch"] {
+        let description = tool(&listed, name)["description"]
+            .as_str()
+            .unwrap_or_default();
+        for phrase in [
+            "18 种操作",
+            "mirror",
+            "镜像复制",
+            "轴线另一侧",
+            "源区域保留",
+            "skip_empty",
+            "center",
+            "outline",
+            "connectivity",
+            "background",
+            "1 格宽",
+            "symmetry",
+        ] {
+            assert!(
+                description.contains(phrase),
+                "{phrase} missing from {name}: {description}"
+            );
+        }
+        assert!(
+            !description.contains("原地翻转"),
+            "{name} must not describe mirror as an in-place flip: {description}"
+        );
+    }
+    let docs = tempfile::tempdir().expect("instructions output directory");
+    let mut fresh = Process::spawn(
+        docs.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            docs.path().as_os_str(),
+        ],
+    );
+    let initialized = fresh.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "mirror-doc-test", "version": "1"}
+        }),
+    );
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "mirror",
+        "镜像复制",
+        "轴线另一侧",
+        "skip_empty",
+        "outline",
+        "connectivity",
+        "background",
+        "1 格宽",
+        "symmetry",
+    ] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+    assert!(
+        !instructions.contains("原地翻转"),
+        "instructions must not describe mirror as an in-place flip: {instructions}"
+    );
+}
+
+/// #64 (T1): `grid` runs end to end over the protocol layer — `create_canvas`
+/// initial ops stamp a legend-mapped character matrix, `draw_batch` mixes a
+/// flipping, scaling grid with other ops and undoes as one step, a ragged
+/// matrix and an unknown legend value are aggregated at their step numbers and
+/// leave the picture untouched, a fully clipped grid warns without failing, and
+/// the tool docs describe the `grid` op and its budgets — kept distinct from
+/// the `preview: "grid"` grid preview mode.
+#[test]
+fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let black = [0, 0, 0];
+    let red = [0xFC, 0x3D, 0x46];
+    let white = [254, 255, 255];
+
+    // `create_canvas` initial ops accept `grid`: one call draws the matrix and
+    // the initial picture is no undo step.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel","ops":[
+            {"type":"grid","x":0,"y":0,"legend":{"a":"纯黑","b":"正红"},"rows":["ab","ba"]}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = response_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgb8();
+    assert_eq!(cell(&initial, 0, 0), black);
+    assert_eq!(cell(&initial, 1, 0), red);
+    assert_eq!(cell(&initial, 0, 1), red);
+    assert_eq!(cell(&initial, 1, 1), black);
+    assert_eq!(cell(&initial, 2, 0), white);
+
+    // `draw_batch` flips and scales a grid next to other ops in one undo step.
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"grid","x":0,"y":0,"legend":{"a":"纯黑","b":"正红"},"rows":["ab"],"scale":2,"flip_x":true},
+            {"type":"pixels","pixels":"3 3 正红"}
+        ]}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("批量已执行 2 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    let drawn_img = image::load_from_memory(&response_png(&drawn))
+        .unwrap()
+        .to_rgb8();
+    // `ab` flipped left-right is `ba`, each cell a 2×2 block: 正红 owns
+    // (0,0)-(1,1), 纯黑 (2,0)-(3,1), and the triplet landed on (3,3).
+    assert_eq!(cell(&drawn_img, 0, 0), red);
+    assert_eq!(cell(&drawn_img, 1, 1), red);
+    assert_eq!(cell(&drawn_img, 2, 0), black);
+    assert_eq!(cell(&drawn_img, 3, 1), black);
+    assert_eq!(cell(&drawn_img, 3, 3), red);
+    assert_eq!(cell(&drawn_img, 0, 2), white);
+
+    // One undo restores the initial matrix exactly.
+    let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), initial_png);
+
+    // A ragged matrix and an unknown legend value are aggregated at their
+    // 1-based step numbers with candidates, and nothing is drawn.
+    let rejected = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"grid","x":0,"y":0,"legend":{"a":"纯黑"},"rows":["a","aa"]},
+            {"type":"grid","x":0,"y":0,"legend":{"a":"彩虹"},"rows":["a"]}
+        ]}}),
+    );
+    assert!(tool_failed(&rejected), "{rejected}");
+    let text = failure_text(&rejected);
+    assert!(text.contains("批量预校验未通过"), "{text}");
+    assert!(text.contains("- 第 1 步（grid）："), "{text}");
+    assert!(text.contains("第 2 行"), "{text}");
+    assert!(text.contains("- 第 2 步（grid）："), "{text}");
+    assert!(text.contains("最接近的候选"), "{text}");
+    let still = process.request(
+        6,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-grid","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), initial_png);
+
+    // A fully clipped grid warns with its 1-based step number instead of
+    // failing, and the second step draws normally.
+    let warned = process.request(
+        7,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"grid","x":200,"y":200,"legend":{"a":"纯黑"},"rows":["a"]},
+            {"type":"pixels","pixels":"3 3 正红"}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步（grid）"), "{text}");
+    assert!(!text.contains("第 2 步"), "{text}");
+
+    // The `draw_batch` description documents the `grid` op, its legend and
+    // budgets — and says outright that the op is not the `preview: "grid"`
+    // preview mode.
+    let listed = process.request(8, "tools/list", json!({}));
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "legend",
+        "- 清为空格",
+        "不是 H2 白豆",
+        "16384",
+        "65536",
+        "flip_x",
+        "scale",
+        "互不相干",
+    ] {
+        assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
+    }
+    let create = tool(&listed, "create_canvas")["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(create.contains("grid"), "{create}");
+
+    // The server instructions carry the same eighteen-op list with `grid`.
+    let docs = tempfile::tempdir().expect("instructions output directory");
+    let mut fresh = Process::spawn(
+        docs.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            docs.path().as_os_str(),
+        ],
+    );
+    let initialized = fresh.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "grid-doc-test", "version": "1"}
+        }),
+    );
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "字符点阵",
+        "legend",
+        "16384",
+        "互不相干",
+        "symmetry",
+    ] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+}
+
+/// #65 (T2): `sprites` templates and `sprite` placements run end to end over
+/// the protocol layer — `create_canvas` initial ops place one template twice
+/// (the fixed rotate → flip → scale order plus a local legend override),
+/// `draw_batch` places a scaled template beside another op and undoes as one
+/// step, a fully clipped placement warns with its 1-based step while an all-skip
+/// template stays quiet, and the initial picture is no undo step.
+#[test]
+fn stdio_sprite_templates_place_recolor_and_undo_end_to_end() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let red = [0xFCu8, 0x3D, 0x46, 255];
+    let black = [0u8, 0, 0, 255];
+    let white = [254u8, 255, 255, 255];
+
+    // `create_canvas` initial ops accept `sprites`: the 2×2 template `ab/ba`
+    // lands at (0,0) unchanged, and a second placement at (4,0) rotates it
+    // clockwise to `ba/ab` and overrides `a` with the local legend (H2).
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel","sprites":{"心":{"legend":{"a":"正红","b":"纯黑"},"rows":["ab","ba"]}},"ops":[
+            {"type":"sprite","name":"心","x":0,"y":0},
+            {"type":"sprite","name":"心","x":4,"y":0,"rotate":90,"legend":{"a":"H2"}}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = tool_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    // Hand-derived rows 0-1: F2 H7 · · H7 F2 · · / H7 F2 · · F2 H7 · · — the
+    // rotated, recolored placement keeps `b` on the template's 纯黑.
+    assert_eq!(rgba_at(&initial, 0, 0), red, "template a");
+    assert_eq!(rgba_at(&initial, 1, 0), black, "template b");
+    assert_eq!(rgba_at(&initial, 0, 1), black, "template b");
+    assert_eq!(rgba_at(&initial, 1, 1), red, "template a");
+    assert_eq!(rgba_at(&initial, 4, 0), black, "rotated b");
+    assert_eq!(rgba_at(&initial, 5, 0), white, "rotated a with override");
+    assert_eq!(rgba_at(&initial, 4, 1), white, "rotated a with override");
+    assert_eq!(rgba_at(&initial, 5, 1), black, "rotated b");
+    assert_eq!(rgba_at(&initial, 3, 0)[3], 0, "between the placements");
+
+    // `draw_batch` scales one template 2× beside another op in one undo step:
+    // `c.` scaled 2× writes a 2×2 正红 block at (0,2)-(1,3).
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","sprites":{"棒":{"legend":{"c":"正红"},"rows":["c."]}},"ops":[
+            {"type":"sprite","name":"棒","x":0,"y":2,"scale":2},
+            {"type":"pixels","pixels":"3 3 正红"}
+        ]}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("批量已执行 2 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    let drawn_img = image::load_from_memory(&response_png(&drawn))
+        .unwrap()
+        .to_rgba8();
+    for (x, y) in [(0, 2), (1, 2), (0, 3), (1, 3)] {
+        assert_eq!(rgba_at(&drawn_img, x, y), red, "scaled block ({x},{y})");
+    }
+    assert_eq!(rgba_at(&drawn_img, 3, 3), red, "the pixels step");
+    let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), initial_png);
+
+    // A fully clipped placement warns with its 1-based step, an all-skip
+    // template stays quiet (it asked for nothing), and the zero-write part of
+    // the batch keeps the undo count where it was.
+    let warned = process.request(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"none","sprites":{"棒":{"legend":{"c":"正红"},"rows":["c."]},"点":{"rows":[".."]}},"ops":[
+            {"type":"sprite","name":"棒","x":200,"y":200,"scale":2},
+            {"type":"sprite","name":"点","x":6,"y":0},
+            {"type":"pixels","pixels":"6 0 纯黑"}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步（sprite）"), "{text}");
+    assert!(!text.contains("第 2 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+}
+
+/// #65 (T2) / ADR-0001: `sprites` templates are strictly request-scoped and
+/// validated at request level — the next call cannot reference a previous
+/// call's template name, step problems aggregate at their 1-based step numbers
+/// with color candidates, and template definition problems (empty name, ragged
+/// rows, reserved legend keys, illegal colors — referenced or not) reject the
+/// whole request without a step number while the canvas stays untouched.
+#[test]
+fn stdio_sprite_templates_validate_at_request_level_and_never_cross_calls() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let red = [0xFCu8, 0x3D, 0x46, 255];
+
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24","background":"empty","preview":"pixel","sprites":{"心":{"legend":{"a":"正红"},"rows":["a"]}},"ops":[
+            {"type":"sprite","name":"心","x":0,"y":0}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let initial_png = tool_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    assert_eq!(rgba_at(&initial, 0, 0), red, "the initial placement");
+
+    // ADR-0001: the next call carries no `sprites`, so last call's template is
+    // gone — an aggregated step error, not a silent skip.
+    let stale = process.exchange(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[{"type":"sprite","name":"心","x":2,"y":2}]}}),
+    );
+    assert!(tool_failed(&stale), "{stale}");
+    let text = failure_text(&stale);
+    assert!(text.contains("- 第 1 步（sprite）："), "{text}");
+    assert!(text.contains("未定义的模板名"), "{text}");
+    assert!(text.contains("不跨调用"), "{text}");
+
+    // Sprite step problems aggregate at their 1-based step numbers with
+    // candidates, and the whole rejected batch leaves the picture untouched.
+    let rejected = process.exchange(
+        4,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"sprites":{"心":{"legend":{"a":"正红"},"rows":["a"]}},"ops":[
+            {"type":"pixels","pixels":"3 3 纯黑"},
+            {"type":"sprite","name":"ghost","x":0,"y":0},
+            {"type":"sprite","name":"心","x":300,"y":0},
+            {"type":"sprite","name":"心","x":0,"y":0,"legend":{"a":"彩虹"}}
+        ]}}),
+    );
+    assert!(tool_failed(&rejected), "{rejected}");
+    let text = failure_text(&rejected);
+    assert!(
+        text.contains("批量预校验未通过，整批已拒绝，画布与 undo 历史不变："),
+        "{text}"
+    );
+    assert!(text.contains("- 第 2 步（sprite）："), "{text}");
+    assert!(text.contains("未定义的模板名"), "{text}");
+    assert!(text.contains("- 第 3 步（sprite）："), "{text}");
+    assert!(text.contains("坐标超出允许范围"), "{text}");
+    assert!(text.contains("- 第 4 步（sprite）："), "{text}");
+    assert!(text.contains("未知颜色「彩虹」"), "{text}");
+    assert!(text.contains("最接近的候选"), "{text}");
+
+    // Template definition problems reject the whole request before any step
+    // runs — without a step number — even when no step references the template.
+    let empty_name = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24","sprites":{"":{"legend":{"a":"正红"},"rows":["a"]}},"ops":[{"type":"pixels","pixels":"0 0 正红"}]}}),
+    );
+    assert!(tool_failed(&empty_name), "{empty_name}");
+    let text = failure_text(&empty_name);
+    assert!(text.contains("模板名"), "{text}");
+    assert!(text.contains("执行前整批拒绝"), "{text}");
+    assert!(!text.contains("第 1 步"), "{text}");
+
+    let ragged = process.exchange(
+        6,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"sprites":{"坏":{"legend":{"a":"纯黑"},"rows":["a","aa"]}},"ops":[{"type":"pixels","pixels":"3 3 纯黑"}]}}),
+    );
+    assert!(tool_failed(&ragged), "{ragged}");
+    let text = failure_text(&ragged);
+    assert!(text.contains("行宽不一致"), "{text}");
+    assert!(text.contains("模板「坏」"), "{text}");
+    assert!(text.contains("执行前整批拒绝"), "{text}");
+    assert!(!text.contains("第 1 步"), "{text}");
+
+    let reserved = process.exchange(
+        7,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"sprites":{"t":{"legend":{".":"纯黑"},"rows":["a"]}},"ops":[{"type":"pixels","pixels":"3 3 纯黑"}]}}),
+    );
+    assert!(tool_failed(&reserved), "{reserved}");
+    let text = failure_text(&reserved);
+    assert!(text.contains("legend 的键"), "{text}");
+    assert!(!text.contains("第 1 步"), "{text}");
+
+    // An unreferenced template with an illegal color is no silent error: the
+    // request-level rejection carries the usual candidates.
+    let unreferenced = process.exchange(
+        8,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"sprites":{"t":{"legend":{"a":"彩虹"},"rows":["a"]}},"ops":[{"type":"pixels","pixels":"3 3 纯黑"}]}}),
+    );
+    assert!(tool_failed(&unreferenced), "{unreferenced}");
+    let text = failure_text(&unreferenced);
+    assert!(text.contains("未知颜色「彩虹」"), "{text}");
+    assert!(text.contains("最接近的候选"), "{text}");
+    assert!(!text.contains("第 1 步"), "{text}");
+
+    // Every rejection left the canvas untouched.
+    let still = process.request(
+        9,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-sprite","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), initial_png);
+
+    // The docs describe the request-scoped templates, the fixed transform
+    // order and the shared budget.
+    let listed = process.request(10, "tools/list", json!({}));
+    for name in ["create_canvas", "draw_batch"] {
+        let description = tool(&listed, name)["description"]
+            .as_str()
+            .unwrap_or_default();
+        for phrase in [
+            "18 种操作",
+            "sprite",
+            "sprites",
+            "模板",
+            "64",
+            "rotate",
+            "顺时针",
+            "flip_x",
+            "scale",
+            "legend",
+            "不跨调用",
+            "- 清为空格",
+            "不是 H2 白豆",
+            "65536",
+        ] {
+            assert!(
+                description.contains(phrase),
+                "{phrase} missing from {name}: {description}"
+            );
+        }
+    }
+    let docs = tempfile::tempdir().expect("instructions output directory");
+    let mut fresh = Process::spawn(
+        docs.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            docs.path().as_os_str(),
+        ],
+    );
+    let initialized = fresh.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "sprite-doc-test", "version": "1"}
+        }),
+    );
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "sprite",
+        "sprites",
+        "rotate",
+        "顺时针",
+        "不跨调用",
+        "64",
+    ] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+}
+
+/// #66 (T3): `polygon` runs end to end over the protocol layer — `create_canvas`
+/// initial ops stamp the even-odd cell-center fill, `draw_batch` strokes the
+/// closed vertex ring and hollows cells with `-` (空格, never H2) in one undo
+/// step, short / oversized / out-of-range / unknown-color polygons are
+/// aggregated at their 1-based step numbers with candidates and leave the
+/// picture untouched, a fully clipped polygon warns without failing, and the
+/// tool docs list the `polygon` op with its vertex rules.
+#[test]
+fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let black = [0u8, 0, 0, 255];
+    let red = [0xFCu8, 0x3D, 0x46, 255];
+
+    // `create_canvas` initial ops accept `polygon`: the right triangle fills
+    // `####/###./##../#...` over an empty background and the initial picture
+    // is no undo step.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel","ops":[
+            {"type":"polygon","points":[[0,0],[4,0],[0,4]],"color":"纯黑","fill":true}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = response_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    for (x, y) in [
+        (0, 0),
+        (1, 0),
+        (2, 0),
+        (3, 0),
+        (0, 1),
+        (1, 1),
+        (2, 1),
+        (0, 2),
+        (1, 2),
+        (0, 3),
+    ] {
+        assert_eq!(rgba_at(&initial, x, y), black, "fill ({x},{y})");
+    }
+    assert_eq!(rgba_at(&initial, 3, 1)[3], 0, "outside the fill");
+    assert_eq!(
+        rgba_at(&initial, 7, 7)[3],
+        0,
+        "empty background stays empty"
+    );
+
+    // `draw_batch` strokes the closed ring, fills a band and hollows three
+    // cells with `-` — 12 + 24 + 3 written cells in one undo step.
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"polygon","points":[[4,0],[7,0],[7,3],[4,3]],"color":"正红","fill":false},
+            {"type":"polygon","points":[[0,5],[8,5],[8,8],[0,8]],"color":"纯黑","fill":true},
+            {"type":"polygon","points":[[2,6],[5,6],[5,7],[2,7]],"color":"-","fill":true}
+        ]}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("批量已执行 3 步"), "{text}");
+    assert!(text.contains("共绘制 39 个格"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    let drawn_img = image::load_from_memory(&response_png(&drawn))
+        .unwrap()
+        .to_rgba8();
+    // The ring is the hollow 4×4 square outline in 正红 …
+    for (x, y) in [
+        (4, 0),
+        (5, 0),
+        (6, 0),
+        (7, 0),
+        (7, 1),
+        (7, 2),
+        (7, 3),
+        (6, 3),
+        (5, 3),
+        (4, 3),
+        (4, 1),
+        (4, 2),
+    ] {
+        assert_eq!(rgba_at(&drawn_img, x, y), red, "ring ({x},{y})");
+    }
+    assert_eq!(rgba_at(&drawn_img, 5, 1)[3], 0, "the ring stays hollow");
+    // …the band fills rows 5..7 …
+    for x in 0..8 {
+        assert_eq!(rgba_at(&drawn_img, x, 5), black, "band row 5");
+        assert_eq!(rgba_at(&drawn_img, x, 7), black, "band row 7");
+    }
+    for x in [0, 1, 5, 6, 7] {
+        assert_eq!(rgba_at(&drawn_img, x, 6), black, "band row 6");
+    }
+    // …and the `-` step hollows (2..4, 6) to 空格, not an H2 bead.
+    for x in 2..=4 {
+        assert_eq!(rgba_at(&drawn_img, x, 6)[3], 0, "hollowed ({x},6)");
+    }
+
+    // One undo restores the initial triangle exactly.
+    let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), initial_png);
+
+    // Illegal polygons are aggregated at their 1-based step numbers with
+    // candidates and bounds named — and the whole rejected batch leaves the
+    // picture untouched.
+    let mut huge = vec![json!([0, 0]), json!([2, 0]), json!([2, 2])];
+    huge.extend(std::iter::repeat_n(json!([0, 2]), 1022));
+    assert_eq!(huge.len(), 1025);
+    let rejected = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":"1 1 纯黑"},
+            {"type":"polygon","points":[[0,0],[2,0]],"color":"纯黑","fill":true},
+            {"type":"polygon","points":[[0,0],[2,0],[0,2]],"color":"彩虹","fill":true},
+            {"type":"polygon","points":[[300,0],[310,0],[300,10]],"color":"纯黑","fill":true},
+            {"type":"polygon","points": huge, "color":"纯黑","fill":true}
+        ]}}),
+    );
+    assert!(tool_failed(&rejected), "{rejected}");
+    let text = failure_text(&rejected);
+    assert!(text.contains("批量预校验未通过"), "{text}");
+    assert!(text.contains("- 第 2 步（polygon）："), "{text}");
+    assert!(text.contains("至少需要 3 个顶点"), "{text}");
+    assert!(text.contains("- 第 3 步（polygon）："), "{text}");
+    assert!(text.contains("最接近的候选"), "{text}");
+    assert!(text.contains("- 第 4 步（polygon）："), "{text}");
+    assert!(text.contains("坐标超出允许范围"), "{text}");
+    assert!(text.contains("- 第 5 步（polygon）："), "{text}");
+    assert!(text.contains("最多允许 1024 个顶点"), "{text}");
+    let still = process.request(
+        6,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-polygon","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), initial_png);
+
+    // A fully clipped polygon warns with its 1-based step number instead of
+    // failing, and the second step draws normally.
+    let warned = process.request(
+        7,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"polygon","points":[[200,200],[220,200],[200,220]],"color":"纯黑","fill":true},
+            {"type":"pixels","pixels":"7 0 纯黑"}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步（polygon）"), "{text}");
+    assert!(!text.contains("第 2 步"), "{text}");
+
+    // The docs list the eighteen ops with `polygon` and its vertex rules.
+    let listed = process.request(8, "tools/list", json!({}));
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "polygon",
+        "3 到 1024",
+        "奇偶",
+        "- 清为空格",
+        "不是 H2 白豆",
+    ] {
+        assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
+    }
+    let create = tool(&listed, "create_canvas")["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(create.contains("polygon"), "{create}");
+    assert!(create.contains("18 种操作"), "{create}");
+
+    let docs = tempfile::tempdir().expect("instructions output directory");
+    let mut fresh = Process::spawn(
+        docs.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            docs.path().as_os_str(),
+        ],
+    );
+    let initialized = fresh.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "polygon-doc-test", "version": "1"}
+        }),
+    );
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "polygon",
+        "3 到 1024",
+        "奇偶",
+        "闭合",
+        "symmetry",
+    ] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+}
+
+/// #68 (T5): `rounded_rect` runs end to end over the protocol layer —
+/// `create_canvas` initial ops stamp the pixel-circle corner fill, `draw_batch`
+/// hollows cells with `-` (空格, never H2) and strokes the 1-cell outline with a
+/// thick brush in one undo step, out-of-range corners and unknown colors are
+/// aggregated at their 1-based step numbers with candidates and leave the
+/// picture untouched, a fully clipped rounded rect warns without failing, and
+/// the tool docs list the `rounded_rect` op with its radius rules.
+#[test]
+fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let black = [0u8, 0, 0, 255];
+    let red = [0xFCu8, 0x3D, 0x46, 255];
+
+    // `create_canvas` initial ops accept `rounded_rect`: the 8×8 fill with
+    // `radius` 3 keeps `.######.` on the first and last row and a full
+    // `########` in between, and the initial picture is no undo step.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel","ops":[
+            {"type":"rounded_rect","x0":0,"y0":0,"x1":7,"y1":7,"radius":3,"color":"纯黑","fill":true}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = response_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    for (x, y) in [
+        (1, 0),
+        (6, 0),
+        (0, 1),
+        (0, 6),
+        (3, 3),
+        (1, 7),
+        (6, 7),
+        (7, 1),
+    ] {
+        assert_eq!(rgba_at(&initial, x, y), black, "fill ({x},{y})");
+    }
+    for (x, y) in [(0, 0), (7, 0), (0, 7), (7, 7)] {
+        assert_eq!(rgba_at(&initial, x, y)[3], 0, "corner notch ({x},{y})");
+    }
+
+    // `draw_batch` hollows the 4×4 `radius` 2 box (the pixel circle of
+    // diameter 4) with `-` and strokes the plain rounded rect with a 2×2
+    // brush — 12 + 8 written cells in one undo step.
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"rounded_rect","x0":2,"y0":2,"x1":5,"y1":5,"radius":2,"color":"-","fill":true},
+            {"type":"rounded_rect","x0":0,"y0":6,"x1":2,"y1":7,"radius":0,"color":"正红","fill":false,"brush":2}
+        ]}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("批量已执行 2 步"), "{text}");
+    assert!(text.contains("共绘制 20 个格"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    let drawn_img = image::load_from_memory(&response_png(&drawn))
+        .unwrap()
+        .to_rgba8();
+    for (x, y) in [
+        (3, 2),
+        (4, 2),
+        (2, 3),
+        (5, 3),
+        (2, 4),
+        (5, 4),
+        (3, 5),
+        (4, 5),
+    ] {
+        assert_eq!(rgba_at(&drawn_img, x, y)[3], 0, "hollowed ({x},{y})");
+    }
+    assert_eq!(rgba_at(&drawn_img, 2, 2), black, "the corner notch stays");
+    for (x, y) in [(0, 6), (3, 6), (0, 7), (3, 7)] {
+        assert_eq!(rgba_at(&drawn_img, x, y), red, "brush stroke ({x},{y})");
+    }
+
+    // One undo restores the initial fill exactly.
+    let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), initial_png);
+
+    // Out-of-range corners and an unknown color are aggregated at their
+    // 1-based step numbers with candidates and bounds named — and the whole
+    // rejected batch leaves the picture untouched.
+    let rejected = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":"4 4 正红"},
+            {"type":"rounded_rect","x0":300,"y0":0,"x1":310,"y1":10,"radius":2,"color":"纯黑","fill":true},
+            {"type":"rounded_rect","x0":0,"y0":0,"x1":3,"y1":3,"radius":1,"color":"彩虹","fill":true}
+        ]}}),
+    );
+    assert!(tool_failed(&rejected), "{rejected}");
+    let text = failure_text(&rejected);
+    assert!(text.contains("批量预校验未通过"), "{text}");
+    assert!(text.contains("- 第 2 步（rounded_rect）："), "{text}");
+    assert!(text.contains("坐标超出允许范围"), "{text}");
+    assert!(text.contains("- 第 3 步（rounded_rect）："), "{text}");
+    assert!(text.contains("最接近的候选"), "{text}");
+    let still = process.request(
+        6,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-rounded-rect","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), initial_png);
+
+    // A fully clipped rounded rect warns with its 1-based step number instead
+    // of failing, and the second step draws normally.
+    let warned = process.request(
+        7,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"rounded_rect","x0":200,"y0":200,"x1":210,"y1":210,"radius":2,"color":"纯黑","fill":true},
+            {"type":"pixels","pixels":"7 0 纯黑"}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步（rounded_rect）"), "{text}");
+    assert!(!text.contains("第 2 步"), "{text}");
+
+    // The docs list the eighteen ops with `rounded_rect` and its radius rules.
+    let listed = process.request(8, "tools/list", json!({}));
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "rounded_rect",
+        "反序自动归一化",
+        "钳位",
+        "radius 为 0",
+        "- 清为空格",
+        "不是 H2 白豆",
+    ] {
+        assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
+    }
+    let create = tool(&listed, "create_canvas")["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(create.contains("rounded_rect"), "{create}");
+    assert!(create.contains("18 种操作"), "{create}");
+
+    let docs = tempfile::tempdir().expect("instructions output directory");
+    let mut fresh = Process::spawn(
+        docs.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            docs.path().as_os_str(),
+        ],
+    );
+    let initialized = fresh.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "rounded-rect-doc-test", "version": "1"}
+        }),
+    );
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "rounded_rect",
+        "钳位",
+        "radius 为 0",
+        "symmetry",
+    ] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
 }
 
 /// #56 (T1): the server instructions, the five tool descriptions and the
@@ -2773,6 +3802,19 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
         assert!(!copy.contains(name), "{name} still mentioned in: {copy}");
     }
 
+    // #70 (T7): the kept surface stays documented — the symmetric scope and
+    // its sub-operation rules are named, and no out-of-scope drawing ability
+    // (gradient / dither / pixel text) is ever promised.
+    for phrase in ["symmetry", "axis", "center_x", "嵌套不超过 2 层"] {
+        assert!(copy.contains(phrase), "{phrase} missing from: {copy}");
+    }
+    for out_of_scope in ["gradient", "dither", "渐变", "抖动", "像素文字"] {
+        assert!(
+            !copy.contains(out_of_scope),
+            "{out_of_scope} promised in: {copy}"
+        );
+    }
+
     // The batch description still steers one call per multiple strokes.
     let batch = tool(&listed, "draw_batch")["description"]
         .as_str()
@@ -2781,8 +3823,9 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
     assert!(batch.contains("一次"), "{batch}");
 }
 
-/// #41 / #56: every field of every `draw_batch` op still carries a Chinese
-/// `description`, and the eleven kept op wire names stay frozen.
+/// #41 / #56 / #66 (T3) / #68 (T5) / #69 (T6) / #65 (T2) / #70 (T7): every
+/// field of every `draw_batch` op still carries a Chinese `description`, and
+/// the eighteen kept op wire names stay frozen.
 #[test]
 fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let output = tempfile::tempdir().expect("output directory");
@@ -2790,7 +3833,7 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let listed = process.request(2, "tools/list", json!({}));
     let input = &tool(&listed, "draw_batch")["inputSchema"];
     let variants = batch_ops(input);
-    assert_eq!(variants.len(), 11, "{input}");
+    assert_eq!(variants.len(), 18, "{input}");
 
     // The wire names of the op discriminators stay frozen.
     let kept_ops = [
@@ -2802,9 +3845,16 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
         "ellipse",
         "diamond",
         "curve",
+        "grid",
+        "polygon",
+        "rounded_rect",
         "flood_fill",
         "replace_color",
         "copy_region",
+        "mirror",
+        "outline",
+        "sprite",
+        "symmetry",
     ];
     let mut seen = Vec::new();
     for op in &variants {
@@ -2832,6 +3882,32 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
         }
         assert!(fields > 0, "{tag} declared no payload fields");
     }
+    // #67 (T4): the `curve` payload freezes its field set to the sampled-path
+    // contract — points, color, the optional closed-fill flag and the stroke
+    // brush — so a drifted `fill` cannot pass silently.
+    let curve = op_variant(&variants, "curve");
+    let mut curve_fields: Vec<&str> = curve["properties"]
+        .as_object()
+        .expect("curve properties")
+        .keys()
+        .map(String::as_str)
+        .filter(|name| *name != "type")
+        .collect();
+    curve_fields.sort_unstable();
+    assert_eq!(curve_fields, ["brush", "color", "fill", "points"]);
+    // #70 (T7): the `symmetry` payload freezes its field set to the scope
+    // contract — the axis, the two half-integer centers and the recursive
+    // sub-operation list.
+    let symmetry = op_variant(&variants, "symmetry");
+    let mut symmetry_fields: Vec<&str> = symmetry["properties"]
+        .as_object()
+        .expect("symmetry properties")
+        .keys()
+        .map(String::as_str)
+        .filter(|name| *name != "type")
+        .collect();
+    symmetry_fields.sort_unstable();
+    assert_eq!(symmetry_fields, ["axis", "center_x", "center_y", "ops"]);
     seen.sort_unstable();
     let mut expected: Vec<&str> = kept_ops.to_vec();
     expected.sort_unstable();
@@ -2903,7 +3979,16 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     }
 
     for tag in [
-        "pixels", "line", "rect", "triangle", "circle", "ellipse", "diamond", "curve",
+        "pixels",
+        "line",
+        "rect",
+        "triangle",
+        "circle",
+        "ellipse",
+        "diamond",
+        "curve",
+        "polygon",
+        "rounded_rect",
     ] {
         let brush = &op_variant(&variants, tag)["properties"]["brush"];
         assert_eq!(brush["enum"], json!([1, 2, 4, 8]), "{tag}: {brush}");
@@ -2912,6 +3997,14 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     let points = &op_variant(&variants, "curve")["properties"]["points"];
     assert_eq!(points["minItems"], 2, "{points}");
     assert_eq!(points["maxItems"], 1024, "{points}");
+
+    // #67 (T4): `curve.fill` publishes the machine-readable boolean with the
+    // false default spelled out in its Chinese description.
+    let fill = &op_variant(&variants, "curve")["properties"]["fill"];
+    assert_eq!(fill["type"], "boolean", "{fill}");
+    let fill_description = fill["description"].as_str().unwrap_or_default();
+    assert!(has_chinese(fill_description), "{fill}");
+    assert!(fill_description.contains("默认 false"), "{fill}");
 
     let ops = &batch["properties"]["ops"];
     assert_eq!(ops["minItems"], 1, "{ops}");
@@ -3028,9 +4121,184 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert_eq!(copy["additionalProperties"], false, "{copy}");
 
     // #56: `DrawOp` reuses the kept request structs, so the batch payloads
-    // publish the same bounds and the eleven frozen op names — the four
+    // publish the same bounds and the eighteen frozen op names — the four
     // removed op types are gone from the schema entirely.
-    assert_eq!(variants.len(), 11, "{batch}");
+    assert_eq!(variants.len(), 18, "{batch}");
+
+    // #64 (T1): the `grid` payload publishes the signed anchor range, the
+    // `rows` floor and the 1..=8 `scale` enum.
+    let grid = op_variant(&variants, "grid");
+    for name in ["x", "y"] {
+        let field = resolve(grid, &grid["properties"][name]);
+        assert_eq!(field["type"], "integer", "{name}: {field}");
+        assert_eq!(field["minimum"], -128, "{name}: {field}");
+        assert_eq!(field["maximum"], 256, "{name}: {field}");
+    }
+    let grid_rows = resolve(grid, &grid["properties"]["rows"]);
+    assert_eq!(grid_rows["minItems"], 1, "{grid_rows}");
+    let grid_scale = resolve(grid, &grid["properties"]["scale"]);
+    assert_eq!(
+        grid_scale["enum"],
+        json!([1, 2, 3, 4, 5, 6, 7, 8]),
+        "{grid_scale}"
+    );
+
+    // #70 (T7): the `symmetry` payload publishes the `x` / `y` / `both` axis
+    // enum, the numeric half-integer centers and the bounded recursive
+    // sub-operation list (its items ride the same `DrawOp` `$ref`).
+    let symmetry = op_variant(&variants, "symmetry");
+    let axis = resolve(symmetry, &symmetry["properties"]["axis"]);
+    assert_eq!(axis["type"], "string", "{axis}");
+    assert_eq!(axis["enum"], json!(["x", "y", "both"]), "{axis}");
+    for name in ["center_x", "center_y"] {
+        let field = resolve(symmetry, &symmetry["properties"][name]);
+        assert_eq!(field["type"], json!(["number", "null"]), "{name}: {field}");
+        assert!(field["format"] == "double", "{name}: {field}");
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "{name}: {field}"
+        );
+    }
+    let sub_ops = resolve(symmetry, &symmetry["properties"]["ops"]);
+    assert_eq!(sub_ops["minItems"], 1, "{sub_ops}");
+    assert_eq!(sub_ops["maxItems"], 1024, "{sub_ops}");
+    let items = &sub_ops["items"];
+    assert!(items.get("$ref").is_some(), "symmetry.ops items: {items}");
+    assert_eq!(
+        resolve(batch, items)["oneOf"]
+            .as_array()
+            .expect("oneOf")
+            .len(),
+        18
+    );
+
+    // #66 (T3): the `polygon` payload publishes the 3..=1024 vertex bounds and
+    // the signed coordinate range each vertex coordinate declares (the pair
+    // item is a `$ref`, so resolve it against the tool schema).
+    let polygon = op_variant(&variants, "polygon");
+    let polygon_points = &polygon["properties"]["points"];
+    assert_eq!(polygon_points["minItems"], 3, "{polygon_points}");
+    assert_eq!(polygon_points["maxItems"], 1024, "{polygon_points}");
+    let vertex = resolve(batch, &polygon_points["items"]["items"]);
+    assert_eq!(vertex["minimum"], -128, "{vertex}");
+    assert_eq!(vertex["maximum"], 256, "{vertex}");
+
+    // #68 (T5): the `rounded_rect` payload publishes the signed corner range
+    // and the `radius` floor without a maximum — an oversized radius clamps to
+    // half the short side at runtime instead of being rejected.
+    let rounded = op_variant(&variants, "rounded_rect");
+    for name in ["x0", "y0", "x1", "y1"] {
+        let field = resolve(rounded, &rounded["properties"][name]);
+        assert_eq!(field["type"], "integer", "{name}: {field}");
+        assert_eq!(field["minimum"], -128, "{name}: {field}");
+        assert_eq!(field["maximum"], 256, "{name}: {field}");
+    }
+    let radius = resolve(rounded, &rounded["properties"]["radius"]);
+    assert_eq!(radius["type"], "integer", "{radius}");
+    assert_eq!(radius["minimum"], 0, "{radius}");
+    assert!(radius.get("maximum").is_none(), "{radius}");
+
+    // #65 (T2): the `sprite` payload publishes the signed anchor range, the
+    // 1..=8 `scale` enum and the clockwise `rotate` enum 0/90/180/270, and both
+    // request bodies publish the request-scoped `sprites` template map as at
+    // most 64 named templates (`maxProperties: 64`).
+    let sprite = op_variant(&variants, "sprite");
+    for name in ["x", "y"] {
+        let field = resolve(sprite, &sprite["properties"][name]);
+        assert_eq!(field["type"], "integer", "{name}: {field}");
+        assert_eq!(field["minimum"], -128, "{name}: {field}");
+        assert_eq!(field["maximum"], 256, "{name}: {field}");
+    }
+    let sprite_scale = resolve(sprite, &sprite["properties"]["scale"]);
+    assert_eq!(
+        sprite_scale["enum"],
+        json!([1, 2, 3, 4, 5, 6, 7, 8]),
+        "{sprite_scale}"
+    );
+    let rotate = resolve(sprite, &sprite["properties"]["rotate"]);
+    assert_eq!(rotate["type"], "integer", "{rotate}");
+    assert_eq!(rotate["enum"], json!([0, 90, 180, 270]), "{rotate}");
+    for name in [
+        "name", "x", "y", "scale", "rotate", "flip_x", "flip_y", "legend",
+    ] {
+        let field = resolve(sprite, &sprite["properties"][name]);
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "sprite.{name}: {field}"
+        );
+    }
+    assert_eq!(sprite["additionalProperties"], false, "{sprite}");
+    for name in ["create_canvas", "draw_batch"] {
+        let input = &tool(&listed, name)["inputSchema"];
+        let sprites = resolve(input, &input["properties"]["sprites"]);
+        assert_eq!(sprites["maxProperties"], json!(64), "{name}: {sprites}");
+        assert!(
+            has_chinese(sprites["description"].as_str().unwrap_or_default()),
+            "{name}: {sprites}"
+        );
+    }
+
+    // #69 (T6): the `mirror` payload publishes the `horizontal` / `vertical`
+    // axis enum and keeps the half-integer `center`, `skip_empty` and the four
+    // region coordinates optional; `outline` publishes the 4|8 `connectivity`
+    // enum and keeps its `color` / `background` / region fields strict.
+    let mirror = op_variant(&variants, "mirror");
+    let axis = resolve(mirror, &mirror["properties"]["axis"]);
+    assert_eq!(axis["type"], "string", "{axis}");
+    assert_eq!(axis["enum"], json!(["horizontal", "vertical"]), "{axis}");
+    let center = resolve(mirror, &mirror["properties"]["center"]);
+    assert_eq!(center["type"], json!(["number", "null"]), "{center}");
+    for name in ["x0", "y0", "x1", "y1", "center", "skip_empty"] {
+        let field = resolve(mirror, &mirror["properties"][name]);
+        assert!(
+            mirror["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item != name),
+            "{name} must stay optional: {mirror}"
+        );
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "{name}: {field}"
+        );
+    }
+    assert_eq!(mirror["additionalProperties"], false, "{mirror}");
+    let outline = op_variant(&variants, "outline");
+    let connectivity = resolve(outline, &outline["properties"]["connectivity"]);
+    assert_eq!(connectivity["type"], "integer", "{connectivity}");
+    assert_eq!(connectivity["enum"], json!([4, 8]), "{connectivity}");
+    let outline_color = resolve(outline, &outline["properties"]["color"]);
+    let outline_color_description = outline_color["description"].as_str().unwrap_or_default();
+    assert!(
+        outline_color_description.contains("清为空格"),
+        "{outline_color}"
+    );
+    assert!(
+        outline_color_description.contains("不是 H2 白豆"),
+        "{outline_color}"
+    );
+    let background = resolve(outline, &outline["properties"]["background"]);
+    assert!(
+        has_chinese(background["description"].as_str().unwrap_or_default()),
+        "{background}"
+    );
+    for name in ["x0", "y0", "x1", "y1", "background"] {
+        let field = resolve(outline, &outline["properties"][name]);
+        assert!(
+            outline["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item != name),
+            "{name} must stay optional: {outline}"
+        );
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "{name}: {field}"
+        );
+    }
+    assert_eq!(outline["additionalProperties"], false, "{outline}");
 
     // `deny_unknown_fields` stays `additionalProperties: false` everywhere.
     assert_eq!(create["additionalProperties"], false, "{create}");
@@ -3577,6 +4845,167 @@ fn stdio_curve_point_cap_rejects_paths_over_1024_points() {
     let undone = process.request(8, "tools/call", json!({"name":"undo","arguments":{}}));
     assert_eq!(response_png(&undone), blank);
     let empty = process.exchange(9, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #54 / #67 (T4): `curve` `fill: true` closes the sampled path and fills the
+/// loop through both entry points — the fill ignores `brush`, `-` clears to
+/// 空格 (never H2) and each batch records one undo step. The expected petal
+/// `#####` / `.###.` is the hand-derived literal art the rasterizer tests
+/// lock.
+#[test]
+fn stdio_curve_fill_closes_the_loop_ignores_the_brush_and_undoes() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let black = [0u8, 0, 0, 255];
+    let red = [0xFCu8, 0x3D, 0x46, 255];
+    let petal = [
+        (0, 0),
+        (1, 0),
+        (2, 0),
+        (3, 0),
+        (4, 0),
+        (1, 1),
+        (2, 1),
+        (3, 1),
+    ];
+
+    // `create_canvas` initial ops accept the closed fill: the petal fills over
+    // an empty background and the initial picture is no undo step.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel","ops":[
+            {"type":"curve","points":[[0,0],[2,2],[4,0]],"color":"纯黑","fill":true}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = response_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    for (x, y) in petal {
+        assert_eq!(rgba_at(&initial, x, y), black, "fill ({x},{y})");
+    }
+    assert_eq!(rgba_at(&initial, 0, 1)[3], 0, "outside the fill");
+    assert_eq!(
+        rgba_at(&initial, 7, 7)[3],
+        0,
+        "empty background stays empty"
+    );
+
+    // `draw_batch` fills the same loop in 正红 with `brush: 8` — the fill
+    // ignores the brush, so exactly the same eight cells come back filled.
+    let thick = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"curve","points":[[0,0],[2,2],[4,0]],"color":"正红","fill":true,"brush":8}
+        ]}}),
+    );
+    assert_ne!(thick["isError"], true, "{thick}");
+    let text = thick["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("批量已执行 1 步"), "{text}");
+    assert!(text.contains("共绘制 8 个格"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    let thick_png = response_png(&thick);
+    let thick_img = image::load_from_memory(&thick_png).unwrap().to_rgba8();
+    for (x, y) in petal {
+        assert_eq!(rgba_at(&thick_img, x, y), red, "thick fill ({x},{y})");
+    }
+    assert_eq!(rgba_at(&thick_img, 0, 1)[3], 0, "brush leaked outside");
+
+    // `color: "-"` clears the loop to 空格 — never an H2 bead.
+    let cleared = process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"curve","points":[[0,0],[2,2],[4,0]],"color":"-","fill":true}
+        ]}}),
+    );
+    assert_ne!(cleared["isError"], true, "{cleared}");
+    let cleared_img = image::load_from_memory(&response_png(&cleared))
+        .unwrap()
+        .to_rgba8();
+    for (x, y) in petal {
+        assert_eq!(rgba_at(&cleared_img, x, y)[3], 0, "cleared ({x},{y})");
+    }
+
+    // One undo per batch: the red loop comes back, then the initial petal, and
+    // the history ends there.
+    let undone = process.request(5, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), thick_png);
+    let undone = process.request(6, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), initial_png);
+    let empty = process.exchange(7, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #54 / #67 (T4): a closed fill with fewer than 3 path points is aggregated
+/// at its 1-based step number and rejects the whole batch without touching the
+/// canvas or its undo history, while a legal fill that clips down to zero
+/// cells warns (non-blocking) with its step number, draws nothing and keeps
+/// the batch atomic — one undo step for the whole batch.
+#[test]
+fn stdio_curve_fill_rejects_short_paths_with_step_numbers_and_warns_when_fully_clipped() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let black = [0u8, 0, 0, 255];
+
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let blank_png = response_png(&created);
+
+    // Two path points cannot close a fill: the whole batch is rejected at the
+    // step number with the closed-fill minimum named.
+    let rejected = process.exchange(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":"0 0 纯黑"},
+            {"type":"curve","points":[[0,0],[4,4]],"color":"纯黑","fill":true}
+        ]}}),
+    );
+    assert!(tool_failed(&rejected), "{rejected}");
+    let text = failure_text(&rejected);
+    assert!(text.contains("批量预校验未通过"), "{text}");
+    assert!(text.contains("- 第 2 步（curve）："), "{text}");
+    assert!(text.contains("闭合填充"), "{text}");
+    assert!(text.contains("3 个路径点"), "{text}");
+    let still = process.request(
+        4,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-curve","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), blank_png);
+
+    // A legal fill that clips down to zero cells warns with its 1-based step
+    // number, the second step draws normally and the batch is one undo step.
+    let warned = process.request(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"curve","points":[[200,200],[210,200],[205,210]],"color":"纯黑","fill":true},
+            {"type":"pixels","pixels":"7 7 纯黑"}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步（curve）"), "{text}");
+    assert!(!text.contains("第 2 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    let warned_img = image::load_from_memory(&response_png(&warned))
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(rgba_at(&warned_img, 7, 7), black, "the second step drew");
+    let undone = process.request(6, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), blank_png);
+    let empty = process.exchange(7, "tools/call", json!({"name":"undo","arguments":{}}));
     assert!(tool_failed(&empty), "{empty}");
 }
 
@@ -4705,4 +6134,304 @@ fn explicit_output_dir_lands_exports_without_touching_the_working_directory() {
         0,
         "the working directory stays untouched"
     );
+}
+
+/// #70 (T7): the end-to-end closing composition over the protocol layer — one
+/// `create_canvas` (with `sprites` and initial ops) and one `draw_batch`
+/// together use all eight new primitives and the request-scoped templates
+/// (`grid`, `sprite`, `symmetry`, `polygon`, `rounded_rect`, `mirror`,
+/// `outline`, `curve` closed fill + `sprites`), and the hand-derived grid lands
+/// cell for cell — including the mirrored curve fill overwriting the earlier
+/// ring cells. Unknown fields are rejected at the op and the nested sub-op
+/// layer, twelve bad steps still report only the first ten numbered lines, a
+/// fully clipped `symmetry` child warns in the nested wording, and the whole
+/// batch is exactly one undo step that restores the `create_canvas` picture.
+#[test]
+fn stdio_symmetry_and_every_new_primitive_compose_end_to_end() {
+    fn assert_grid(image: &image::RgbaImage, rows: &[&str; 8]) {
+        for (y, row) in rows.iter().enumerate() {
+            for (x, mark) in row.chars().enumerate() {
+                let expected = match mark {
+                    'K' => [0u8, 0, 0, 255],
+                    'R' => [0xFCu8, 0x3D, 0x46, 255],
+                    '.' => [0u8, 0, 0, 0],
+                    other => panic!("unexpected grid mark {other}"),
+                };
+                assert_eq!(
+                    rgba_at(image, x as u32, y as u32),
+                    expected,
+                    "cell ({x}, {y}) of row {y}: {row}"
+                );
+            }
+        }
+    }
+
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    // One-call build: a character matrix, a placed template and a symmetric
+    // bead — on an empty canvas, so 空格 stays transparent.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{
+            "width":8,"height":8,"palette":"24","background":"empty","preview":"pixel",
+            "sprites":{"点":{"legend":{"b":"正红"},"rows":["b"]}},
+            "ops":[
+                {"type":"grid","x":0,"y":0,"legend":{"a":"纯黑"},"rows":["a.",".a"]},
+                {"type":"sprite","name":"点","x":2,"y":0},
+                {"type":"symmetry","axis":"x","ops":[{"type":"pixels","pixels":"0 2 正红"}]}
+            ]
+        }}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = tool_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    // Hand-derived rows: `K . R . . . . .` / `. K . . . . . .` /
+    // `R . . . . . . R` / five empty rows — (0,2)'s mirror at cx2 = 7 is (7,2).
+    assert_grid(
+        &initial,
+        &[
+            "K.R.....", ".K......", "R......R", "........", "........", "........", "........",
+            "........",
+        ],
+    );
+
+    // The batch composes the remaining primitives over that picture: a filled
+    // square polygon, a radius-0 rounded rect (= rect), a mirror copy of it,
+    // a one-cell ring around the two blocks and — inside a `symmetry` scope —
+    // a closed curve fill whose writes land on both sides.
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"polygon","points":[[4,4],[6,4],[6,6],[4,6]],"color":"纯黑","fill":true},
+            {"type":"rounded_rect","x0":0,"y0":4,"x1":1,"y1":5,"radius":0,"color":"正红","fill":true},
+            {"type":"mirror","axis":"horizontal","center":3.5,"x0":0,"y0":4,"x1":1,"y1":5},
+            {"type":"outline","color":"纯黑","connectivity":4,"x0":3,"y0":3,"x1":7,"y1":6},
+            {"type":"symmetry","axis":"x","ops":[
+                {"type":"curve","points":[[0,7],[1,5],[3,7]],"fill":true,"color":"正红"}
+            ]}
+        ]}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    // 5 top-level steps plus the `symmetry` child: 6 executed steps, one undo.
+    assert!(text.contains("批量已执行 6 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    assert!(!text.contains("非阻塞警告"), "{text}");
+    let final_grid = image::load_from_memory(&response_png(&drawn))
+        .unwrap()
+        .to_rgba8();
+    // Hand-derived rows over the initial picture:
+    // `....KKKK` — the ring row above the blocks;
+    // `RR.KKKRR` — rounded rect + ring column + polygon + mirrored rect;
+    // `RRR.KRRR` — the curve fill (cols 0-2) plus its mirror (cols 5-7) over
+    //              the earlier ring row, with the ring at (4,6) surviving;
+    // `RRRRRRRR` — the closing edge plus its mirror.
+    assert_grid(
+        &final_grid,
+        &[
+            "K.R.....", ".K......", "R......R", "....KKKK", "RR.KKKRR", "RR.KKKRR", "RRR.KRRR",
+            "RRRRRRRR",
+        ],
+    );
+
+    // One undo step restores the whole `create_canvas` picture.
+    let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), initial_png);
+    let kept = process.request(
+        5,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-compose","output":"pixel"}}),
+    );
+    let kept_png = tool_png(&kept);
+
+    // Unknown fields are rejected at both layers — in a sub-operation and in
+    // the `symmetry` payload itself — and neither touches the picture.
+    let mut id = 6u64;
+    for payload in [
+        json!({"type":"symmetry","axis":"x","ops":[
+            {"type":"pixels","pixels":"0 0 纯黑","colour":"红"}
+        ]}),
+        json!({"type":"symmetry","axis":"x","ops":[
+            {"type":"pixels","pixels":"0 0 纯黑"}
+        ],"flip":true}),
+    ] {
+        let response = process.exchange(
+            id,
+            "tools/call",
+            json!({"name":"draw_batch","arguments":{"ops":[payload]}}),
+        );
+        id += 1;
+        assert!(tool_failed(&response), "{response}");
+        assert!(
+            failure_text(&response).contains("unknown field"),
+            "{}",
+            failure_text(&response)
+        );
+    }
+
+    // Twelve bad steps aggregate to the first ten numbered lines and name the
+    // total; the picture stays as it was.
+    let bad_rect = || json!({"type":"rect","x0":0,"y0":0,"x1":0,"y1":0,"color":"彩虹","fill":true});
+    let flooded = process.exchange(
+        id,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":vec![bad_rect(); 12]}}),
+    );
+    id += 1;
+    assert!(tool_failed(&flooded), "{flooded}");
+    let text = failure_text(&flooded);
+    assert!(text.contains("- 第 10 步（rect）："), "{text}");
+    assert!(!text.contains("- 第 11 步"), "{text}");
+    assert!(
+        text.contains("（共 12 条错误，仅显示前 10 条。）"),
+        "{text}"
+    );
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-compose-2","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(tool_png(&still), kept_png);
+
+    // A fully clipped `symmetry` child warns in the nested wording and the
+    // scope itself stays the stamped family.
+    let warned = process.request(
+        id,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"symmetry","axis":"x","ops":[
+                {"type":"grid","x":200,"y":200,"legend":{"a":"纯黑"},"rows":["a"]}
+            ]}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(
+        text.contains(
+            "- 第 1 步（symmetry）：子操作第 1 步（grid）参数合法，但裁剪后没有格子落入画布，该子操作未写入任何格子。"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "- 第 1 步（symmetry）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。"
+        ),
+        "{text}"
+    );
+}
+
+/// #70 (T7): the documentation closing pass — the `create_canvas` /
+/// `draw_batch` descriptions and the server instructions all document the
+/// complete kept op surface: the eight new primitives and the request-scoped
+/// `sprites` templates, with the `symmetry` scope's axis, half-integer
+/// centers, nesting cap and expanded step counting spelled out next to the
+/// honest 18-op count, and no out-of-scope drawing ability ever promised.
+#[test]
+fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    let initialized = process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "closing-doc-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let listed = process.request(2, "tools/list", json!({}));
+
+    for name in ["create_canvas", "draw_batch"] {
+        let description = tool(&listed, name)["description"]
+            .as_str()
+            .unwrap_or_default();
+        // The eight new primitives and the request-scoped templates.
+        for phrase in [
+            "grid",
+            "sprite",
+            "sprites",
+            "polygon",
+            "rounded_rect",
+            "curve",
+            "mirror",
+            "outline",
+            "symmetry",
+        ] {
+            assert!(
+                description.contains(phrase),
+                "{phrase} missing from {name}: {description}"
+            );
+        }
+        // The `symmetry` scope contract: axis, half-integer centers, nesting
+        // cap and expanded step counting.
+        for phrase in [
+            "18 种操作",
+            "axis",
+            "center_x",
+            "center_y",
+            "0.5",
+            "嵌套不超过 2 层",
+            "1024 步",
+            "- 清为空格（不是 H2 白豆）",
+        ] {
+            assert!(
+                description.contains(phrase),
+                "{phrase} missing from {name}: {description}"
+            );
+        }
+    }
+
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in [
+        "grid",
+        "sprite",
+        "sprites",
+        "polygon",
+        "rounded_rect",
+        "curve",
+        "mirror",
+        "outline",
+        "symmetry",
+        "18 种操作",
+        "axis",
+        "center_x",
+        "四向对称",
+        "嵌套不超过 2 层",
+    ] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+
+    // The spec's out-of-scope abilities are never promised anywhere.
+    let mut copy = instructions.to_string();
+    for name in ["create_canvas", "draw_batch"] {
+        copy.push('\n');
+        copy.push_str(
+            tool(&listed, name)["description"]
+                .as_str()
+                .unwrap_or_default(),
+        );
+    }
+    for out_of_scope in ["gradient", "dither", "渐变", "抖动", "像素文字"] {
+        assert!(
+            !copy.contains(out_of_scope),
+            "{out_of_scope} promised in: {copy}"
+        );
+    }
 }

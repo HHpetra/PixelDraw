@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Cursor;
 use std::num::NonZeroU8;
 
@@ -13,6 +13,11 @@ pub const SCALE: u32 = 8;
 /// Same order of magnitude as the old radius cap of 256 (`diameter = 2×radius + 1`).
 /// The pixel diamond's bounding-box sides clamp to the same scale.
 pub const MAX_AXIS: u32 = 512;
+/// Maximum vertices of one polygon. The `polygon` op's `points` publishes the
+/// same bound as its schema `maxItems` (with `minItems` 3 mirrored by
+/// [`Canvas::paint_polygon`]'s rejection), so the runtime contract and the
+/// wire schema cannot drift apart.
+pub const MAX_POLYGON_POINTS: usize = 1024;
 /// Smallest geometry coordinate the drawing contract accepts: the bounded
 /// signed cell range is `-MAX_SIZE..=2 * MAX_SIZE`, so a coordinate may sit a
 /// whole canvas to the left of or above the origin.
@@ -165,6 +170,40 @@ pub struct RegionOutcome {
     pub dest_clipped_empty: bool,
 }
 
+/// Result of [`Canvas::mirror_region`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorOutcome {
+    /// Cells whose bead code changed. Zero when the mirror would not change any
+    /// cell: nothing is written then and no undo step is recorded.
+    pub written: usize,
+    /// Normalized inclusive source bounds: the whole canvas half when no region
+    /// was given, otherwise the normalized region rectangle.
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    /// True when every mirrored target cell fell outside the canvas: nothing is
+    /// written, and the batch reports a non-blocking warning. This is the only
+    /// warning trigger — a mirror that clips partially or changes nothing stays
+    /// quiet.
+    pub dest_clipped_empty: bool,
+}
+
+/// Result of [`Canvas::outline_region`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutlineOutcome {
+    /// Cells rewritten to the outline color. Zero when `color` and `background`
+    /// resolve to one target or when no ring cell exists: nothing is written
+    /// then and no undo step is recorded.
+    pub written: usize,
+    /// Normalized inclusive scan bounds: the whole canvas when no region was
+    /// given, otherwise the normalized region rectangle.
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
 /// Maximum number of undo snapshots kept per canvas.
 ///
 /// A one-way history for accidental strokes in one conversation round: pushing
@@ -184,6 +223,16 @@ pub struct ReplaceOutcome {
     pub y0: u32,
     pub x1: u32,
     pub y1: u32,
+}
+
+/// Result of [`Canvas::paint_grid`] and [`Canvas::paint_sprite`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridOutcome {
+    /// Distinct canvas cells written; blocks clipped away are not counted.
+    pub written: usize,
+    /// Non-skip marks the matrix asked for (the `.` skips excluded), before
+    /// clipping. Zero means the matrix asked for nothing at all.
+    pub requested: usize,
 }
 
 /// Maximum number of cells one [`Canvas::inspect`] region read-back may cover.
@@ -299,6 +348,39 @@ struct Snapshot {
     cells: Vec<Cell>,
 }
 
+/// The mirror map of one open `symmetry` (对称绘制作用域) scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymmetryAxis {
+    /// `(gx, gy)` mirrors to `(cx2 - gx, gy)`.
+    X,
+    /// `(gx, gy)` mirrors to `(gx, cy2 - gy)`.
+    Y,
+    /// Both directions at once: the four quadrant positions.
+    Both,
+}
+
+/// One open `symmetry` scope: its mirror map plus the writes captured since
+/// the last [`Canvas::sync_symmetry`].
+///
+/// While the scope is open every cell write is recorded in every open frame —
+/// including a repaint of the bead already in the cell and a clear to 空格 —
+/// and the sync writes each recorded value to its symmetric position(s), so
+/// any child operation gets the symmetric semantics for free. Nested scopes
+/// stack: an inner scope's mirror writes are ordinary writes that the outer
+/// frame captures in turn.
+#[derive(Debug, Clone)]
+struct SymmetryFrame {
+    axis: SymmetryAxis,
+    /// The doubled axis position: `round(center_x * 2)`.
+    cx2: i32,
+    /// The doubled axis position: `round(center_y * 2)`.
+    cy2: i32,
+    /// Captured writes in write order: `(gx, gy, value)`.
+    writes: Vec<(i32, i32, Cell)>,
+    /// Every distinct cell this scope wrote, children and mirror syncs alike.
+    touched: BTreeSet<(i32, i32)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Canvas {
     width: u32,
@@ -319,6 +401,10 @@ pub struct Canvas {
     pending_batch: Option<Snapshot>,
     /// Whether this batch changed any cell.
     batch_wrote: bool,
+    /// The stack of open `symmetry` scopes, innermost last. Always empty
+    /// outside one `symmetry` op — the scope lives in the call, never in the
+    /// canvas state (ADR-0001).
+    symmetry: Vec<SymmetryFrame>,
 }
 
 /// Read-only snapshot of the current frame, without undo history or batch state.
@@ -420,6 +506,7 @@ impl Canvas {
             undo: VecDeque::new(),
             pending_batch: None,
             batch_wrote: false,
+            symmetry: Vec::new(),
         })
     }
 
@@ -456,6 +543,7 @@ impl Canvas {
             undo: VecDeque::new(),
             pending_batch: None,
             batch_wrote: false,
+            symmetry: Vec::new(),
         })
     }
 
@@ -520,7 +608,7 @@ impl Canvas {
     /// Resolve one tool color that may be `-` for an empty cell (空格).
     ///
     /// Everything else goes through [`Self::resolve_cell`]; the trimmed `-` is
-    /// the empty-cell spelling shared by the seven geometry primitives and the
+    /// the empty-cell spelling shared by the nine geometry primitives and the
     /// `pixels`, `flood_fill` and `replace_color` operations, never an H2 white
     /// bead.
     fn resolve_optional_cell(&self, input: &str) -> Result<Cell, CanvasError> {
@@ -727,6 +815,7 @@ impl Canvas {
             self.push_undo_step(snapshot);
         }
         self.batch_wrote = false;
+        self.symmetry.clear();
     }
 
     /// Abort an atomic multi-op drawing step started by [`Canvas::begin_batch`].
@@ -745,6 +834,7 @@ impl Canvas {
         };
         self.cells = snapshot.cells;
         self.batch_wrote = false;
+        self.symmetry.clear();
     }
 
     /// Restore the previous canvas state. Returns remaining undo steps.
@@ -813,10 +903,60 @@ impl Canvas {
     ///
     /// Every stamp and fill write funnels through here, so occupancy, the
     /// canonical bead code and the bead's RGB are written together and cannot
-    /// drift apart. `None` is an empty cell.
+    /// drift apart. `None` is an empty cell. The write is also recorded in
+    /// every open `symmetry` scope, whatever the old value was.
     fn write_cell(&mut self, index: usize, cell: Cell) {
         self.cells[index] = cell;
         self.batch_wrote = true;
+        self.capture_write(index, cell);
+    }
+
+    /// Record one write in every open `symmetry` frame.
+    ///
+    /// A write counts even when the cell already held the same bead and when
+    /// it clears the cell to 空格: the scope mirrors what its children wrote,
+    /// not what happened to change.
+    fn capture_write(&mut self, index: usize, cell: Cell) {
+        if self.symmetry.is_empty() {
+            return;
+        }
+        let width = self.width as usize;
+        let x = (index % width) as i32;
+        let y = (index / width) as i32;
+        // A nested `both` scope can replay its children into a capture log that
+        // grows without bound. Past twice the canvas area, collapse the log to
+        // the last write of every cell: only those can decide the final
+        // picture, so the replay result cannot change.
+        let write_limit = 2 * self.cells.len();
+        for frame in &mut self.symmetry {
+            frame.writes.push((x, y, cell));
+            frame.touched.insert((x, y));
+            if frame.writes.len() > write_limit {
+                compact_symmetry_writes(&mut frame.writes);
+            }
+        }
+    }
+
+    /// Record the cells a whole-grid swap rewrites in every open `symmetry`
+    /// frame. The transplant and mirror copies count a write only when the
+    /// bead actually changes — their zero-change contract — so the capture
+    /// follows the same rule.
+    fn capture_grid_diff(&mut self, next: &[Cell]) {
+        if self.symmetry.is_empty() {
+            return;
+        }
+        let writes: Vec<(usize, Cell)> = self
+            .cells
+            .iter()
+            .zip(next)
+            .enumerate()
+            .filter_map(|(index, (&current, &updated))| {
+                (updated != current).then_some((index, updated))
+            })
+            .collect();
+        for (index, cell) in writes {
+            self.capture_write(index, cell);
+        }
     }
 
     /// Stamp a brush-sized square with top-left at `(x, y)`, clipping at the edges.
@@ -982,6 +1122,56 @@ impl Canvas {
         Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
+    /// Rounded rectangle over the inclusive corner box `(x0, y0)-(x1, y1)`
+    /// (reversed corners normalize) with corner `radius` in cells.
+    ///
+    /// `radius` clamps to `min(w, h) / 2` — an oversized value never fails —
+    /// and `radius == 0` paints the plain [`Self::paint_rect`], cell for cell.
+    /// A positive radius cuts each corner with the pixel circle of diameter
+    /// `2 * radius` (the cell-center rule shared with [`Self::paint_circle`]),
+    /// so the fill is strictly symmetric left-right and up-down, and
+    /// `fill: false` takes that fill's 1-cell outline (see
+    /// [`shapes::rounded_rect_fill_points_clipped`] /
+    /// [`shapes::rounded_rect_stroke_points_clipped`]). Both corners must sit
+    /// inside `COORD_MIN..=COORD_MAX`; the footprint clips at every canvas
+    /// edge. `-` clears the covered cells to 空格 (not an H2 bead), like every
+    /// shape color. The fill ignores `brush` like every filled shape; the
+    /// stroke stamps the same down-right `N×N` footprint as the other strokes.
+    ///
+    /// Stamp semantics like [`Self::paint`]: one call that stamps at least one
+    /// cell records one undo step even when the picture does not change, and a
+    /// footprint that clips down to zero cells records no step.
+    #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
+    pub fn paint_rounded_rect(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        radius: u32,
+        color: &str,
+        fill: bool,
+        brush: BrushSize,
+    ) -> Result<usize, CanvasError> {
+        require_geometry_coord(x0, y0)?;
+        require_geometry_coord(x1, y1)?;
+        let cell = self.resolve_optional_cell(color)?;
+        let points = if fill {
+            shapes::rounded_rect_fill_points_clipped(x0, y0, x1, y1, radius, self.fill_clip())
+        } else {
+            shapes::rounded_rect_stroke_points_clipped(
+                x0,
+                y0,
+                x1,
+                y1,
+                radius,
+                self.stroke_clip(brush),
+            )
+        };
+        let brush = if fill { BrushSize::One } else { brush };
+        Ok(self.stamp_points(&points, cell, brush.size()))
+    }
+
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn paint_triangle(
         &mut self,
@@ -1006,6 +1196,55 @@ impl Canvas {
         };
         let brush = if fill { BrushSize::One } else { brush };
         Ok(self.stamp_points(&points, cell, brush.size()))
+    }
+
+    /// Arbitrary polygon over `points`, closed from the last vertex back to the
+    /// first. `fill: true` stamps the even-odd cell-center fill, `fill: false`
+    /// the closed vertex-to-vertex Bresenham stroke (see
+    /// [`shapes::polygon_fill_points_clipped`] /
+    /// [`shapes::polygon_stroke_points_clipped`]).
+    ///
+    /// The polygon takes 3..=[`MAX_POLYGON_POINTS`] vertices, each inside
+    /// `COORD_MIN..=COORD_MAX`; anything else rejects the whole call before a
+    /// single bead moves. `-` clears the covered cells to 空格 (not an H2
+    /// bead), like every shape color. The fill ignores `brush` like every
+    /// filled shape; the stroke stamps the same down-right `N×N` footprint as
+    /// the other strokes.
+    ///
+    /// Stamp semantics like [`Self::paint`]: one call that stamps at least one
+    /// cell records one undo step even when the picture does not change, and a
+    /// footprint that clips down to zero cells records no step.
+    pub fn paint_polygon(
+        &mut self,
+        points: &[(i32, i32)],
+        color: &str,
+        fill: bool,
+        brush: BrushSize,
+    ) -> Result<usize, CanvasError> {
+        if points.len() < 3 {
+            return Err(CanvasError::InvalidOp {
+                message: "多边形至少需要 3 个顶点。".into(),
+            });
+        }
+        if points.len() > MAX_POLYGON_POINTS {
+            return Err(CanvasError::InvalidOp {
+                message: format!(
+                    "多边形最多允许 {MAX_POLYGON_POINTS} 个顶点，当前 {} 个。",
+                    points.len()
+                ),
+            });
+        }
+        for &(x, y) in points {
+            require_geometry_coord(x, y)?;
+        }
+        let cell = self.resolve_optional_cell(color)?;
+        let raster = if fill {
+            shapes::polygon_fill_points_clipped(points, self.fill_clip())
+        } else {
+            shapes::polygon_stroke_points_clipped(points, self.stroke_clip(brush))
+        };
+        let brush = if fill { BrushSize::One } else { brush };
+        Ok(self.stamp_points(&raster, cell, brush.size()))
     }
 
     /// Pixel circle anchored at the top-left `(x, y)` of a `diameter`×`diameter` box.
@@ -1127,20 +1366,266 @@ impl Canvas {
             require_geometry_coord(x, y)?;
         }
         let cell = self.resolve_optional_cell(color)?;
-        let raster: Vec<(i32, i32)> = match points.len() {
-            2 => shapes::line_points(points[0].0, points[0].1, points[1].0, points[1].1),
-            3 => shapes::quadratic_bezier_points(
-                points[0].0,
-                points[0].1,
-                points[1].0,
-                points[1].1,
-                points[2].0,
-                points[2].1,
-            ),
-            4 => shapes::cubic_bezier_points(points[0], points[1], points[2], points[3]),
-            _ => shapes::catmull_rom_points(points),
-        };
+        let raster = shapes::curve_path_points(points);
         Ok(self.stamp_points(&raster, cell, brush.size()))
+    }
+
+    /// Closed fill of a smooth curve: the same sampled polyline as
+    /// [`Self::paint_curve`], closed head-to-tail and filled like
+    /// [`Self::paint_polygon`] — the even-odd cell-center fill of the sampled
+    /// loop plus every cell of the closed sampled outline (the polyline cells
+    /// and the closing edge's Bresenham cells), so a thin petal or tip never
+    /// drops out.
+    ///
+    /// A closed fill takes at least 3 path points; one or two points reject
+    /// the whole call before a single bead moves. Like every filled shape the
+    /// brush is ignored (the fill stamps 1×1) and `-` clears the covered cells
+    /// to 空格 (not an H2 bead). Stamp semantics like [`Self::paint`]: one
+    /// call that stamps at least one cell records one undo step even when the
+    /// picture does not change, and a footprint that clips down to zero cells
+    /// records no step.
+    pub fn paint_curve_fill(
+        &mut self,
+        points: &[(i32, i32)],
+        color: &str,
+        _brush: BrushSize,
+    ) -> Result<usize, CanvasError> {
+        if points.len() < 3 {
+            return Err(CanvasError::InvalidOp {
+                message: "曲线闭合填充至少需要 3 个路径点。".into(),
+            });
+        }
+        for &(x, y) in points {
+            require_geometry_coord(x, y)?;
+        }
+        let cell = self.resolve_optional_cell(color)?;
+        let raster = shapes::curve_fill_points_clipped(points, self.fill_clip());
+        Ok(self.stamp_points(&raster, cell, 1))
+    }
+
+    /// Stamp one `grid` character matrix with `(x, y)` as its top-left anchor.
+    ///
+    /// The structural parse ([`shapes::parse_grid_legend`] /
+    /// [`shapes::parse_grid_rows`]) strips every ASCII whitespace character
+    /// before columns are counted (rows may group columns visually), keeps the
+    /// column count uniform, maps `.` to a skip (never overwriting the cell it
+    /// lands on), `-` to 空格 (never an H2 white bead) and every other
+    /// character through the legend to its locked-palette bead. The matrix is
+    /// flipped left-right (`flip_x`) and top-down (`flip_y`) first, then each
+    /// surviving mark expands into a `scale × scale` solid block anchored at
+    /// `(x, y)`; anything past the canvas edges clips away.
+    ///
+    /// Stamp semantics like [`Self::paint`]: a cell that already holds the same
+    /// bead still counts as written, so a grid landing on at least one cell
+    /// records one undo step even when the picture does not change. A matrix
+    /// whose marks are all `.` asked for nothing (`requested == 0`); one whose
+    /// marks all clipped away wrote nothing (`written == 0`) — the batch
+    /// warning channel distinguishes the two.
+    #[allow(clippy::too_many_arguments)] // Parameters mirror the drawing tool parameters.
+    pub fn paint_grid(
+        &mut self,
+        x: i32,
+        y: i32,
+        legend: &BTreeMap<String, String>,
+        rows: &[String],
+        scale: u32,
+        flip_x: bool,
+        flip_y: bool,
+    ) -> Result<GridOutcome, CanvasError> {
+        require_geometry_coord(x, y)?;
+        if !(1..=8).contains(&scale) {
+            return Err(CanvasError::InvalidOp {
+                message: format!("grid 的 scale 必须是 1 到 8 的整数，当前 {scale}。"),
+            });
+        }
+        let legend = shapes::parse_grid_legend(legend)
+            .map_err(|message| CanvasError::InvalidOp { message })?;
+        let mut beads = BTreeMap::new();
+        for (&key, value) in &legend {
+            beads.insert(key, self.resolve_optional_cell(value)?);
+        }
+        let marks = shapes::parse_grid_rows(rows, &legend)
+            .map_err(|message| CanvasError::InvalidOp { message })?;
+        let marks = Self::transform_grid_marks(marks, 0, flip_x, flip_y);
+        Ok(self.stamp_grid_marks(x, y, &marks, &beads, scale))
+    }
+
+    /// Stamp one named template from the caller's request-scoped `sprites`
+    /// dictionary with `(x, y)` as the placement's top-left anchor.
+    ///
+    /// ADR-0001: the dictionary is a parameter of the call, never canvas state,
+    /// so a template cannot outlive the `create_canvas` / `draw_batch` request
+    /// that defined it — the next call must pass its templates again. The
+    /// template's `rows` parse exactly like `grid`
+    /// ([`shapes::parse_grid_legend`] / [`shapes::parse_grid_rows`]), and the
+    /// op-side `legend` merges over the template's table (the op side wins per
+    /// key, every other character keeps the template mapping).
+    ///
+    /// The transform order is fixed and published on the wire: `rotate`
+    /// clockwise in quarter turns first, then `flip_x` / `flip_y` over the
+    /// rotated matrix, then the `scale × scale` expansion anchored at `(x, y)`
+    /// with everything past the canvas edges clipped away.
+    ///
+    /// Stamp semantics like [`Self::paint_grid`]: requested/written counts, one
+    /// undo step for cells actually reached and no snapshot when nothing can
+    /// reach the canvas.
+    #[allow(clippy::too_many_arguments)] // Parameters mirror the drawing tool parameters.
+    pub fn paint_sprite(
+        &mut self,
+        sprites: &BTreeMap<String, shapes::SpriteDef>,
+        name: &str,
+        x: i32,
+        y: i32,
+        scale: u32,
+        rotate: u32,
+        flip_x: bool,
+        flip_y: bool,
+        legend: &BTreeMap<String, String>,
+    ) -> Result<GridOutcome, CanvasError> {
+        require_geometry_coord(x, y)?;
+        if !(1..=8).contains(&scale) {
+            return Err(CanvasError::InvalidOp {
+                message: format!("sprite 的 scale 必须是 1 到 8 的整数，当前 {scale}。"),
+            });
+        }
+        if !matches!(rotate, 0 | 90 | 180 | 270) {
+            return Err(CanvasError::InvalidOp {
+                message: format!(
+                    "sprite 的 rotate 只能是 0、90、180、270（顺时针），当前 {rotate}。"
+                ),
+            });
+        }
+        let template = sprites
+            .get(name)
+            .ok_or_else(|| CanvasError::InvalidOp {
+                message: format!(
+                    "sprite 引用了未定义的模板名「{name}」。sprites 模板只在当次 create_canvas / draw_batch 调用内有效，不跨调用保留；请在本次请求的 sprites 中定义。"
+                ),
+            })?;
+        let mut merged = template.legend.clone();
+        for (key, value) in legend {
+            merged.insert(key.clone(), value.clone());
+        }
+        let legend = shapes::parse_grid_legend(&merged)
+            .map_err(|message| CanvasError::InvalidOp { message })?;
+        let mut beads = BTreeMap::new();
+        for (&key, value) in &legend {
+            beads.insert(key, self.resolve_optional_cell(value)?);
+        }
+        let marks = shapes::parse_grid_rows(&template.rows, &legend)
+            .map_err(|message| CanvasError::InvalidOp { message })?;
+        let marks = Self::transform_grid_marks(marks, rotate, flip_x, flip_y);
+        Ok(self.stamp_grid_marks(x, y, &marks, &beads, scale))
+    }
+
+    /// The fixed `sprite` transform: `rotate` clockwise in quarter turns first
+    /// (90 maps `(r, c)` to `(c, h-1-r)`, 270 to `(w-1-c, r)`), then `flip_x` /
+    /// `flip_y` over the rotated matrix. The `scale` expansion is not part of
+    /// this step — it happens in [`Self::stamp_grid_marks`].
+    fn transform_grid_marks(
+        marks: Vec<Vec<shapes::GridMark>>,
+        rotate: u32,
+        flip_x: bool,
+        flip_y: bool,
+    ) -> Vec<Vec<shapes::GridMark>> {
+        let height = marks.len();
+        let width = marks.first().map_or(0, Vec::len);
+        let mut out = match rotate {
+            90 => {
+                let mut out = vec![vec![shapes::GridMark::Skip; height]; width];
+                for (row, columns) in marks.iter().enumerate() {
+                    for (column, &mark) in columns.iter().enumerate() {
+                        out[column][height - 1 - row] = mark;
+                    }
+                }
+                out
+            }
+            180 => {
+                let mut out = vec![vec![shapes::GridMark::Skip; width]; height];
+                for (row, columns) in marks.iter().enumerate() {
+                    for (column, &mark) in columns.iter().enumerate() {
+                        out[height - 1 - row][width - 1 - column] = mark;
+                    }
+                }
+                out
+            }
+            270 => {
+                let mut out = vec![vec![shapes::GridMark::Skip; height]; width];
+                for (row, columns) in marks.iter().enumerate() {
+                    for (column, &mark) in columns.iter().enumerate() {
+                        out[width - 1 - column][row] = mark;
+                    }
+                }
+                out
+            }
+            _ => marks,
+        };
+        if flip_x {
+            for row in &mut out {
+                row.reverse();
+            }
+        }
+        if flip_y {
+            out.reverse();
+        }
+        out
+    }
+
+    /// Stamp one parsed, already-transformed mark matrix with `(x, y)` as its
+    /// top-left anchor, each mark expanding into a `scale × scale` solid block
+    /// clipped at the canvas edges. Shared by [`Self::paint_grid`] and
+    /// [`Self::paint_sprite`].
+    fn stamp_grid_marks(
+        &mut self,
+        x: i32,
+        y: i32,
+        marks: &[Vec<shapes::GridMark>],
+        beads: &BTreeMap<char, Cell>,
+        scale: u32,
+    ) -> GridOutcome {
+        // Count the marks that asked for a write and hit-test their blocks
+        // first: a matrix that cannot reach the canvas returns without taking a
+        // snapshot, so it records no step and cannot evict the oldest one when
+        // the history is full.
+        let mut requested = 0usize;
+        let mut hits_canvas = false;
+        for (row, columns) in marks.iter().enumerate() {
+            for (col, mark) in columns.iter().enumerate() {
+                if matches!(mark, shapes::GridMark::Skip) {
+                    continue;
+                }
+                requested += 1;
+                let px = x + (col as i32) * (scale as i32);
+                let py = y + (row as i32) * (scale as i32);
+                hits_canvas |= self.block_hits_canvas(px, py, scale);
+            }
+        }
+        if !hits_canvas {
+            return GridOutcome {
+                written: 0,
+                requested,
+            };
+        }
+        let snapshot = self.undo_snapshot();
+        let mut touched = vec![false; self.cells.len()];
+        let mut written = 0usize;
+        for (row, columns) in marks.iter().enumerate() {
+            for (col, mark) in columns.iter().enumerate() {
+                let cell = match mark {
+                    shapes::GridMark::Skip => continue,
+                    shapes::GridMark::Clear => None,
+                    shapes::GridMark::Paint(key) => beads[key],
+                };
+                let px = x + (col as i32) * (scale as i32);
+                let py = y + (row as i32) * (scale as i32);
+                written += self.stamp_block(px, py, cell, scale, &mut touched);
+            }
+        }
+        debug_assert!(written > 0, "hit test and stamp_block disagreed");
+        if written > 0 {
+            self.commit_undo(snapshot);
+        }
+        GridOutcome { written, requested }
     }
 
     /// 4-connected flood fill replacing the seed bead code (or empty cells).
@@ -1480,10 +1965,426 @@ impl Canvas {
         let snapshot = self.undo_snapshot();
         // The whole grid changes at once: copy the planned cells over instead of
         // resolving bead codes back into colors cell by cell.
+        self.capture_grid_diff(&next);
         self.cells = next;
         self.commit_undo(snapshot);
         self.batch_wrote = true;
         Ok(outcome)
+    }
+
+    /// Mirror-copy one source area onto the far side of an axis, keeping the
+    /// source (GLOSSARY wording: 镜像复制 — never an in-place flip).
+    ///
+    /// `axis` is `horizontal` (mirror along the vertical axis: `x` maps) or
+    /// `vertical` (mirror along the horizontal axis: `y` maps), ignoring
+    /// surrounding whitespace and case. `center` is the axis position on the
+    /// mirrored coordinate line: a finite multiple of `0.5` (such as `15.0` or
+    /// `15.5`) inside `0.0..=(width - 1)` for `horizontal` and
+    /// `0.0..=(height - 1)` for `vertical`; omitted it defaults to the
+    /// geometric center `(width - 1) / 2.0` / `(height - 1) / 2.0`, which lines
+    /// up for odd and even canvas sizes alike. With `center2 = round(center * 2)`
+    /// a source cell `(sx, sy)` lands on `(center2 - sx, sy)` (`horizontal`) or
+    /// `(sx, center2 - sy)` (`vertical`); targets outside the canvas clip away.
+    ///
+    /// The four region coordinates are all-or-none — omitted they select the
+    /// left half (`sx <= floor(center)`, `horizontal`) or the upper half
+    /// (`sy <= floor(center)`, `vertical`) — reversed endpoints normalize like
+    /// the transplant tools, and an endpoint outside the canvas rejects the
+    /// call. `skip_empty` decides what the source's empty cells (空格) do at the
+    /// target: `true` leaves whatever the target held under them, `false` covers
+    /// the mirrored block cell for cell. The source block is read completely
+    /// before a single target is written, so overlapping source and target never
+    /// sample this call's own writes. A mirror whose target rectangle misses the
+    /// canvas entirely reports [`MirrorOutcome::dest_clipped_empty`]; a mirror
+    /// whose result matches the pre-call grid cell for cell writes nothing and
+    /// records no undo step.
+    #[allow(clippy::too_many_arguments)] // Parameters mirror the drawing tool parameters.
+    pub fn mirror_region(
+        &mut self,
+        axis: &str,
+        x0: Option<u32>,
+        y0: Option<u32>,
+        x1: Option<u32>,
+        y1: Option<u32>,
+        center: Option<f64>,
+        skip_empty: bool,
+    ) -> Result<MirrorOutcome, CanvasError> {
+        let horizontal = match axis.trim().to_ascii_lowercase().as_str() {
+            "horizontal" => true,
+            "vertical" => false,
+            _ => {
+                return Err(CanvasError::InvalidOp {
+                    message: format!(
+                        "axis 只能是 horizontal 或 vertical（沿垂直中轴左右镜像复制 / 沿水平中轴上下镜像复制，忽略首尾空白、大小写不敏感），当前为「{axis}」。"
+                    ),
+                });
+            }
+        };
+        // The axis runs along one coordinate line of the canvas: `x` for the
+        // vertical axis (horizontal mirroring), `y` for the horizontal one.
+        let extent = if horizontal {
+            self.width - 1
+        } else {
+            self.height - 1
+        };
+        let default_center = f64::from(extent) / 2.0;
+        let center = center.unwrap_or(default_center);
+        // A legal center is a finite multiple of 0.5 (`15.0`, `15.5`), so its
+        // doubled value is an integer.
+        let doubled = center * 2.0;
+        if !center.is_finite() || doubled != doubled.round() {
+            return Err(CanvasError::InvalidOp {
+                message: format!(
+                    "center 必须是有限数值且为 0.5 的整数倍（如 15.0 或 15.5），当前为 {center}。"
+                ),
+            });
+        }
+        if !(0.0..=f64::from(extent)).contains(&center) {
+            let axis_name = if horizontal { "horizontal" } else { "vertical" };
+            return Err(CanvasError::InvalidOp {
+                message: format!(
+                    "center 超出画布范围：axis 为 {axis_name} 时 center 必须在 0.0..={extent} 之间，当前为 {center}。"
+                ),
+            });
+        }
+        let center2 = i64::from(doubled.round() as i32);
+        let floor_center = center.floor() as u32;
+        let (sx0, sy0, sx1, sy1) = match (x0, y0, x1, y1) {
+            (None, None, None, None) => {
+                if horizontal {
+                    (0, 0, floor_center, self.height - 1)
+                } else {
+                    (0, 0, self.width - 1, floor_center)
+                }
+            }
+            (Some(x0), Some(y0), Some(x1), Some(y1)) => {
+                self.require_point(x0, y0)?;
+                self.require_point(x1, y1)?;
+                let (left, top, right, bottom) =
+                    shapes::rect_bounds(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+                (left as u32, top as u32, right as u32, bottom as u32)
+            }
+            _ => {
+                return Err(CanvasError::InvalidOp {
+                    message: "区域坐标 x0/y0/x1/y1 必须 4 个全给或全省略，省略时 horizontal 取 sx <= floor(center) 的左半画布为源、vertical 取 sy <= floor(center) 的上半画布为源；当前只给了一部分。"
+                        .into(),
+                });
+            }
+        };
+        // Phase 1 reads every source cell from the pre-call grid and plans the
+        // target writes; only then are the writes applied, so source and target
+        // may overlap freely (the snapshot-then-blit transplant pattern).
+        let width = self.width;
+        let height = self.height;
+        let mut writes: Vec<(usize, Cell)> = Vec::new();
+        let mut dest_clipped_empty = true;
+        for y in sy0..=sy1 {
+            for x in sx0..=sx1 {
+                let (tx, ty) = if horizontal {
+                    (center2 - i64::from(x), i64::from(y))
+                } else {
+                    (i64::from(x), center2 - i64::from(y))
+                };
+                if tx < 0 || ty < 0 || tx >= i64::from(width) || ty >= i64::from(height) {
+                    continue;
+                }
+                dest_clipped_empty = false;
+                let source = self.cells[(y * width + x) as usize];
+                if skip_empty && source.is_none() {
+                    continue;
+                }
+                writes.push(((ty as u32 * width + tx as u32) as usize, source));
+            }
+        }
+        let outcome = MirrorOutcome {
+            written: 0,
+            x0: sx0,
+            y0: sy0,
+            x1: sx1,
+            y1: sy1,
+            dest_clipped_empty,
+        };
+        let mut next = self.cells.clone();
+        let mut written = 0;
+        for (index, source) in writes {
+            next[index] = source;
+            if next[index] != self.cells[index] {
+                written += 1;
+            }
+        }
+        if written == 0 {
+            // The result matches the pre-call grid cell for cell: nothing is
+            // written and no undo step is recorded.
+            return Ok(MirrorOutcome { written, ..outcome });
+        }
+        let snapshot = self.undo_snapshot();
+        self.capture_grid_diff(&next);
+        self.cells = next;
+        self.commit_undo(snapshot);
+        self.batch_wrote = true;
+        Ok(MirrorOutcome { written, ..outcome })
+    }
+
+    /// Wrap the subject with a one-cell automatic outline ring.
+    ///
+    /// The scan covers the whole canvas or the one inclusive region (the four
+    /// coordinates are all-or-none, reversed endpoints normalize like the
+    /// transplant tools, an endpoint outside the canvas rejects the call).
+    /// Every scan cell is judged against the **pre-call** grid: a cell that
+    /// equals `background` and touches at least one neighbour that does not —
+    /// the subject — is rewritten to `color`. `connectivity` picks the
+    /// neighbourhood (`4` = orthogonal, the default; `8` = including the
+    /// diagonals) and neighbours may sit outside the scan region; only the
+    /// canvas border bounds them.
+    ///
+    /// Both phases read the pre-call grid and the writes happen only after the
+    /// whole ring is collected, so the result is exactly one cell wide and can
+    /// never cascade. `color` may be `-` to clear the ring cells to empty
+    /// (空格, never an H2 bead); a `color` and `background` resolving to one
+    /// target, or a ring of zero cells, writes nothing and records no undo
+    /// step — the accounting follows [`Canvas::replace_color`], not the
+    /// stamping primitives.
+    ///
+    /// [`Canvas::replace_color`]: Self::replace_color
+    #[allow(clippy::too_many_arguments)] // Parameters mirror the drawing tool parameters.
+    pub fn outline_region(
+        &mut self,
+        color: &str,
+        connectivity: Option<u32>,
+        background: Option<&str>,
+        x0: Option<u32>,
+        y0: Option<u32>,
+        x1: Option<u32>,
+        y1: Option<u32>,
+    ) -> Result<OutlineOutcome, CanvasError> {
+        let offsets: &[(i64, i64)] = match connectivity.unwrap_or(4) {
+            4 => &[(0, -1), (-1, 0), (1, 0), (0, 1)],
+            8 => &[
+                (0, -1),
+                (-1, 0),
+                (1, 0),
+                (0, 1),
+                (-1, -1),
+                (1, -1),
+                (-1, 1),
+                (1, 1),
+            ],
+            other => {
+                return Err(CanvasError::InvalidOp {
+                    message: format!(
+                        "connectivity 只能是 4 或 8（4 为上下左右邻域、8 含对角邻域，默认 4），当前为 {other}。"
+                    ),
+                });
+            }
+        };
+        let target = self.resolve_optional_cell(color)?;
+        let backdrop = self.resolve_optional_cell(background.unwrap_or("-"))?;
+        let (sx0, sy0, sx1, sy1) = match (x0, y0, x1, y1) {
+            (None, None, None, None) => (0, 0, self.width - 1, self.height - 1),
+            (Some(x0), Some(y0), Some(x1), Some(y1)) => {
+                self.require_point(x0, y0)?;
+                self.require_point(x1, y1)?;
+                let (left, top, right, bottom) =
+                    shapes::rect_bounds(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+                (left as u32, top as u32, right as u32, bottom as u32)
+            }
+            _ => {
+                return Err(CanvasError::InvalidOp {
+                    message: "区域坐标 x0/y0/x1/y1 必须 4 个全给或全省略，省略时扫描整张图纸；当前只给了一部分。"
+                        .into(),
+                });
+            }
+        };
+        let outcome = OutlineOutcome {
+            written: 0,
+            x0: sx0,
+            y0: sy0,
+            x1: sx1,
+            y1: sy1,
+        };
+        // `color` and `background` resolving to one target cannot rewrite a
+        // single cell — report the quiet zero-change outcome right away.
+        if target == backdrop {
+            return Ok(outcome);
+        }
+        // Phase 1 reads only the pre-call grid and collects the whole ring
+        // before anything is written, so a written ring cell can never seed
+        // another one and the outline stays exactly one cell wide.
+        let width = self.width;
+        let height = self.height;
+        let mut ring = Vec::new();
+        for y in sy0..=sy1 {
+            for x in sx0..=sx1 {
+                let index = (y * width + x) as usize;
+                if self.cells[index] != backdrop {
+                    continue;
+                }
+                let touches_subject = offsets.iter().any(|(dx, dy)| {
+                    let nx = i64::from(x) + dx;
+                    let ny = i64::from(y) + dy;
+                    (0..i64::from(width)).contains(&nx)
+                        && (0..i64::from(height)).contains(&ny)
+                        && self.cells[(ny as u32 * width + nx as u32) as usize] != backdrop
+                });
+                if touches_subject {
+                    ring.push(index);
+                }
+            }
+        }
+        if ring.is_empty() {
+            return Ok(outcome);
+        }
+        let written = ring.len();
+        let snapshot = self.undo_snapshot();
+        for index in ring {
+            self.write_cell(index, target);
+        }
+        self.commit_undo(snapshot);
+        Ok(OutlineOutcome { written, ..outcome })
+    }
+
+    /// Open one `symmetry` (对称绘制作用域) scope on this canvas.
+    ///
+    /// GLOSSARY wording: every cell the scoped sub-operations write is also
+    /// written to its symmetric position(s) by [`Canvas::sync_symmetry`], so a
+    /// drawing only ever paints half (or one quadrant) of a symmetric picture.
+    /// `axis` takes `x` (mirror left-right along the vertical axis), `y`
+    /// (mirror top-bottom along the horizontal axis) or `both` (all four
+    /// quadrants), ignoring surrounding whitespace and case. `center_x` /
+    /// `center_y` are the axis positions, each a finite multiple of `0.5`
+    /// inside `0.0..=(width - 1)` / `0.0..=(height - 1)`; omitted they default
+    /// to the geometric center `(width - 1) / 2.0` / `(height - 1) / 2.0`,
+    /// which lines up for odd and even canvas sizes alike. With
+    /// `cx2 = round(center_x * 2)` a written cell `(gx, gy)` lands on
+    /// `(cx2 - gx, gy)` (`x`), `(gx, cy2 - gy)` (`y`) or both plus the far
+    /// corner (`both`); targets outside the canvas clip away, and a cell on
+    /// the axis line is written exactly once. An illegal axis or center
+    /// rejects the scope before a single write is captured.
+    ///
+    /// ADR-0001: the scope lives in the call — it carries every parameter and
+    /// sub-operation with it and stores no drawing state on the canvas.
+    pub fn begin_symmetry(
+        &mut self,
+        axis: &str,
+        center_x: Option<f64>,
+        center_y: Option<f64>,
+    ) -> Result<(), CanvasError> {
+        let axis = match axis.trim().to_ascii_lowercase().as_str() {
+            "x" => SymmetryAxis::X,
+            "y" => SymmetryAxis::Y,
+            "both" => SymmetryAxis::Both,
+            _ => {
+                return Err(CanvasError::InvalidOp {
+                    message: format!(
+                        "axis 只能是 x、y 或 both（x 沿垂直中轴左右对称、y 沿水平中轴上下对称、both 同时两个方向四向对称，忽略首尾空白、大小写不敏感），当前为「{axis}」。"
+                    ),
+                });
+            }
+        };
+        let cx2 = Self::symmetry_center2(center_x, self.width - 1, "center_x")?;
+        let cy2 = Self::symmetry_center2(center_y, self.height - 1, "center_y")?;
+        self.symmetry.push(SymmetryFrame {
+            axis,
+            cx2,
+            cy2,
+            writes: Vec::new(),
+            touched: BTreeSet::new(),
+        });
+        Ok(())
+    }
+
+    /// One doubled axis position of a `symmetry` scope: a finite multiple of
+    /// `0.5` (`15.0`, `15.5`) inside `0.0..=extent`, defaulting to the
+    /// geometric center — the same rule the `mirror` op publishes.
+    fn symmetry_center2(center: Option<f64>, extent: u32, name: &str) -> Result<i32, CanvasError> {
+        let center = center.unwrap_or(f64::from(extent) / 2.0);
+        let doubled = center * 2.0;
+        if !center.is_finite() || doubled != doubled.round() {
+            return Err(CanvasError::InvalidOp {
+                message: format!(
+                    "{name} 必须是有限数值且为 0.5 的整数倍（如 15.0 或 15.5），当前为 {center}。"
+                ),
+            });
+        }
+        if !(0.0..=f64::from(extent)).contains(&center) {
+            return Err(CanvasError::InvalidOp {
+                message: format!(
+                    "{name} 超出画布范围：必须在 0.0..={extent} 之间，当前为 {center}。"
+                ),
+            });
+        }
+        Ok(doubled.round() as i32)
+    }
+
+    /// Mirror every write captured since the last sync of the innermost
+    /// `symmetry` scope onto its symmetric position(s).
+    ///
+    /// The captured writes replay in write order, so a later write wins at
+    /// overlapping targets exactly like the children's own writes. Each write
+    /// replays its **whole** orbit — the source cell included, not only the
+    /// mirror targets — because one child can write both ends of the same orbit
+    /// (two `pixels` landing left and right of the axis, or a `grid` painting
+    /// both sides): the last write then wins on every cell of the orbit and the
+    /// result stays symmetric. A target equal to its source (the axis line
+    /// cell) is de-duplicated, so that cell is still written only once per
+    /// replay, and targets outside the canvas clip away. The mirror writes are
+    /// ordinary writes: a nested outer scope captures them in turn.
+    pub fn sync_symmetry(&mut self) {
+        let Some(mut frame) = self.symmetry.pop() else {
+            return;
+        };
+        let width = self.width as i32;
+        let height = self.height as i32;
+        let writes = std::mem::take(&mut frame.writes);
+        for (x, y, cell) in writes {
+            // The full symmetric orbit, source cell first. At most four cells,
+            // so both the orbit and its clipped/deduplicated targets live on
+            // the stack — no per-write heap allocation.
+            let mut orbit = [(0i32, 0i32); 4];
+            let orbit_len = match frame.axis {
+                SymmetryAxis::X => {
+                    orbit[0] = (x, y);
+                    orbit[1] = (frame.cx2 - x, y);
+                    2
+                }
+                SymmetryAxis::Y => {
+                    orbit[0] = (x, y);
+                    orbit[1] = (x, frame.cy2 - y);
+                    2
+                }
+                SymmetryAxis::Both => {
+                    orbit[0] = (x, y);
+                    orbit[1] = (frame.cx2 - x, y);
+                    orbit[2] = (x, frame.cy2 - y);
+                    orbit[3] = (frame.cx2 - x, frame.cy2 - y);
+                    4
+                }
+            };
+            let mut targets = [(0i32, 0i32); 4];
+            let mut target_len = 0;
+            for &(tx, ty) in &orbit[..orbit_len] {
+                if tx < 0 || ty < 0 || tx >= width || ty >= height {
+                    continue;
+                }
+                if targets[..target_len].contains(&(tx, ty)) {
+                    continue;
+                }
+                targets[target_len] = (tx, ty);
+                target_len += 1;
+            }
+            for &(tx, ty) in &targets[..target_len] {
+                frame.touched.insert((tx, ty));
+                let index = (ty as u32 * self.width + tx as u32) as usize;
+                self.write_cell(index, cell);
+            }
+        }
+        self.symmetry.push(frame);
+    }
+
+    /// Close the innermost `symmetry` scope and return the number of distinct
+    /// cells it wrote — the children's writes and the mirrored ones together.
+    pub fn end_symmetry(&mut self) -> usize {
+        self.symmetry.pop().map_or(0, |frame| frame.touched.len())
     }
 
     fn require_point(&self, x: u32, y: u32) -> Result<(), CanvasError> {
@@ -1505,6 +2406,26 @@ impl Canvas {
     pub fn encode_png_8x(&self) -> Result<Vec<u8>, image::ImageError> {
         encode_png_8x_from(self.width, self.height, |index| self.rgb_at(index))
     }
+}
+
+/// Collapse one `symmetry` frame's capture log to the last write of every cell,
+/// preserving the relative order of those last writes.
+///
+/// The capture keeps every write in order so the mirror replay can honour
+/// last-write-wins. A nested `both` scope can multiply that log without bound,
+/// so past twice the canvas area it is compacted. Dropping every earlier write
+/// of a cell cannot change the replayed picture: only the last value written to
+/// a cell decides it, and the surviving writes keep their mutual order.
+fn compact_symmetry_writes(writes: &mut Vec<(i32, i32, Cell)>) {
+    let mut seen = BTreeSet::new();
+    let mut kept = Vec::with_capacity(writes.len());
+    for &(x, y, cell) in writes.iter().rev() {
+        if seen.insert((x, y)) {
+            kept.push((x, y, cell));
+        }
+    }
+    kept.reverse();
+    *writes = kept;
 }
 
 /// Render one frame at [`SCALE`] with nearest-neighbor scaling.
@@ -2802,6 +3723,105 @@ mod tests {
         );
     }
 
+    /// #67 (T4): a closed curve fill needs at least 3 path points — one or two
+    /// points reject the call, name the closed-fill minimum and write nothing —
+    /// while three points stamp the hand-derived petal `#####` / `.###.` (the
+    /// same literal art the rasterizer tests lock) in one undo step.
+    #[test]
+    fn paint_curve_fill_rejects_under_three_path_points() {
+        let mut canvas = Canvas::new(5, 2, PaletteMode::Colors24).unwrap();
+        for points in [&[(0, 0)][..], &[(0, 0), (4, 0)][..]] {
+            let err = canvas
+                .paint_curve_fill(points, "纯黑", BrushSize::One)
+                .unwrap_err();
+            assert!(matches!(&err, CanvasError::InvalidOp { .. }));
+            let text = err.to_string();
+            assert!(text.contains("闭合填充"), "{text}");
+            assert!(text.contains("3 个路径点"), "{text}");
+        }
+        assert_eq!(canvas.undo_len(), 0);
+        assert!(canvas.codes().iter().all(|code| *code == Some("H2")));
+
+        let written = canvas
+            .paint_curve_fill(&[(0, 0), (2, 2), (4, 0)], "纯黑", BrushSize::One)
+            .unwrap();
+        assert_eq!(written, 8);
+        assert_eq!(canvas.undo_len(), 1);
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+            ]
+        );
+    }
+
+    /// #67 (T4): `color: "-"` clears the filled cells to 空格 (never an H2
+    /// bead) and the fill ignores `brush` like every filled shape — brush 8
+    /// stamps exactly the same eight petal cells as brush 1. Each fill is one
+    /// undo step like every stamp.
+    #[test]
+    fn paint_curve_fill_dash_clears_to_empty_and_ignores_the_brush() {
+        let petal = [(0, 0), (2, 2), (4, 0)];
+        let filled = [
+            Some("H7"),
+            Some("H7"),
+            Some("H7"),
+            Some("H7"),
+            Some("H7"),
+            Some("H2"),
+            Some("H7"),
+            Some("H7"),
+            Some("H7"),
+            Some("H2"),
+        ];
+
+        let mut thick = Canvas::new(5, 2, PaletteMode::Colors24).unwrap();
+        assert_eq!(
+            thick
+                .paint_curve_fill(&petal, "纯黑", BrushSize::Eight)
+                .unwrap(),
+            8
+        );
+        assert_eq!(thick.codes(), filled);
+        assert_eq!(thick.undo_len(), 1);
+
+        let mut cleared = Canvas::new(5, 2, PaletteMode::Colors24).unwrap();
+        cleared
+            .paint_rect(0, 0, 4, 1, "纯黑", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(
+            cleared
+                .paint_curve_fill(&petal, "-", BrushSize::Eight)
+                .unwrap(),
+            8
+        );
+        assert_eq!(
+            cleared.codes(),
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+            ]
+        );
+        assert_eq!(cleared.undo_len(), 2);
+    }
+
     #[test]
     fn brush_parse_only_allows_1_2_4_8() {
         assert_eq!(BrushSize::parse(None).unwrap(), BrushSize::One);
@@ -3352,6 +4372,368 @@ mod tests {
             .paint_circle(0, 0, MAX_AXIS, "纯黑", true, BrushSize::One)
             .unwrap();
         assert_eq!(filled, 0);
+        assert_eq!(canvas.undo_len(), before);
+    }
+
+    /// #66 (T3): `paint_polygon` stamps the even-odd cell-center fill and the
+    /// closed vertex stroke of `shapes::polygon_*` onto the canvas, one call is
+    /// one undo step, and the cells read back as the same literal art the
+    /// rasterizer tests lock.
+    #[test]
+    fn paint_polygon_fills_and_strokes_the_locked_shapes() {
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        let written = canvas
+            .paint_polygon(&[(0, 0), (4, 0), (0, 4)], "纯黑", true, BrushSize::Two)
+            .unwrap();
+        assert_eq!(written, 10);
+        assert_eq!(canvas.undo_len(), 1);
+        // The fill ignores `brush`: exactly the ten triangle cells, everything
+        // else keeps its H2 background bead.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H2"),
+                Some("H7"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+            ]
+        );
+
+        let mut ring = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        let stroked = ring
+            .paint_polygon(
+                &[(0, 0), (2, 0), (2, 2), (0, 2)],
+                "纯黑",
+                false,
+                BrushSize::One,
+            )
+            .unwrap();
+        assert_eq!(stroked, 8);
+        assert_eq!(
+            ring.codes(),
+            [
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+            ]
+        );
+    }
+
+    /// #66 (T3): `color: "-"` clears the covered cells to 空格 in both modes
+    /// (never an H2 bead), and a thick stroke brush stamps the same down-right
+    /// `N×N` footprint every other stroke uses.
+    #[test]
+    fn paint_polygon_dash_clears_to_empty_and_brush_strokes_down_right() {
+        let mut cleared = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        cleared
+            .paint_rect(0, 0, 3, 3, "纯黑", true, BrushSize::One)
+            .unwrap();
+        let written = cleared
+            .paint_polygon(&[(0, 0), (4, 0), (0, 4)], "-", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(written, 10);
+        assert_eq!(
+            cleared.codes(),
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                Some("H7"),
+                Some("H7"),
+                None,
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+            ]
+        );
+
+        let mut thick = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        thick
+            .paint_polygon(&[(0, 0), (1, 1), (0, 2)], "纯黑", false, BrushSize::Two)
+            .unwrap();
+        // Stroke cells (0,0), (0,1), (1,1), (0,2) each stamp 2×2 down-right.
+        assert_eq!(
+            thick.codes(),
+            [
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H2"),
+            ]
+        );
+    }
+
+    /// #68 (T5): `paint_rounded_rect` stamps the rounded-rectangle fill and
+    /// its one-cell outline; `color: "-"` clears to 空格 in both modes (never
+    /// an H2 bead), fills ignore `brush`, and a thick stroke stamps the same
+    /// down-right `N×N` footprint every other stroke uses.
+    #[test]
+    fn paint_rounded_rect_rounds_corners_and_hollows_with_dash() {
+        let mut canvas = Canvas::new(10, 10, PaletteMode::Colors24).unwrap();
+        // The 10×10 fill with `radius` 4 covers 88 cells and leaves the four
+        // corner notches empty; the fill ignores `brush`.
+        let written = canvas
+            .paint_rounded_rect(0, 0, 9, 9, 4, "纯黑", true, BrushSize::Two)
+            .unwrap();
+        assert_eq!(written, 88);
+        assert_eq!(canvas.undo_len(), 1);
+        for &(x, y) in &[
+            (0, 0),
+            (1, 0),
+            (8, 0),
+            (9, 0),
+            (0, 9),
+            (1, 9),
+            (8, 9),
+            (9, 9),
+            (0, 1),
+            (9, 1),
+            (0, 8),
+            (9, 8),
+        ] {
+            assert_eq!(
+                canvas.code_at((y * 10 + x) as usize),
+                Some("H2"),
+                "notch ({x},{y}) kept its bead"
+            );
+        }
+        for &(x, y) in &[(2, 0), (1, 1), (0, 2), (5, 5), (7, 9)] {
+            assert_eq!(
+                canvas.code_at((y * 10 + x) as usize),
+                Some("H7"),
+                "fill ({x},{y})"
+            );
+        }
+
+        // `-` hollows the 2×2 box to 空格, not back to H2.
+        let written = canvas
+            .paint_rounded_rect(4, 4, 5, 5, 1, "-", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(written, 4);
+        for &(x, y) in &[(4, 4), (5, 4), (4, 5), (5, 5)] {
+            assert_eq!(
+                canvas.code_at((y * 10 + x) as usize),
+                None,
+                "hollow ({x},{y})"
+            );
+        }
+
+        // A thick stroke stamps the down-right footprint: the 2×2 outline
+        // points cover the 3×3 block at the top-left and clip at the edges.
+        let mut thick = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        let written = thick
+            .paint_rounded_rect(0, 0, 1, 1, 0, "纯黑", false, BrushSize::Two)
+            .unwrap();
+        assert_eq!(written, 9);
+        assert_eq!(
+            thick.codes(),
+            [
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+            ]
+        );
+    }
+
+    /// #68 (T5): `radius` 0 paints the plain `rect`, cell for cell, in both
+    /// modes and with any brush (reversed corners normalize the same way), and
+    /// the stamp semantics match the other shapes: one call that stamps at
+    /// least one cell records one undo step even when the picture does not
+    /// change, a fully clipped footprint records none, and out-of-range
+    /// coordinates / unknown colors reject before anything is written.
+    #[test]
+    fn paint_rounded_rect_radius_zero_matches_paint_rect_and_keeps_stamp_undo_rules() {
+        for fill in [true, false] {
+            for brush in [BrushSize::One, BrushSize::Four] {
+                let mut rect = Canvas::new(6, 5, PaletteMode::Colors24).unwrap();
+                rect.paint_rect(1, 0, 4, 3, "正红", fill, brush).unwrap();
+                let mut rounded = Canvas::new(6, 5, PaletteMode::Colors24).unwrap();
+                rounded
+                    .paint_rounded_rect(4, 3, 1, 0, 0, "正红", fill, brush)
+                    .unwrap();
+                assert_eq!(
+                    rounded.codes(),
+                    rect.codes(),
+                    "radius 0 must match rect (fill={fill})"
+                );
+                assert_eq!(rounded.undo_len(), rect.undo_len());
+            }
+        }
+
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        assert_eq!(
+            canvas
+                .paint_rounded_rect(200, 200, 210, 210, 2, "纯黑", true, BrushSize::One)
+                .unwrap(),
+            0
+        );
+        assert_eq!(canvas.undo_len(), 0, "a fully clipped call records no step");
+        // `radius` 1 keeps every cell of a 4×4 box: the smallest pixel circle
+        // is a square, so its quadrants cut nothing.
+        assert_eq!(
+            canvas
+                .paint_rounded_rect(0, 0, 3, 3, 1, "纯黑", true, BrushSize::One)
+                .unwrap(),
+            16
+        );
+        assert_eq!(canvas.undo_len(), 1);
+        // Restamping the same beads still counts as one stamp step.
+        canvas
+            .paint_rounded_rect(0, 0, 3, 3, 1, "纯黑", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(canvas.undo_len(), 2);
+
+        let err = canvas
+            .paint_rounded_rect(300, 0, 310, 10, 2, "纯黑", true, BrushSize::One)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("坐标超出允许范围"), "{err}");
+        let err = canvas
+            .paint_rounded_rect(0, 0, 3, 3, 1, "彩虹", true, BrushSize::One)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("最接近的候选"), "{err}");
+        assert_eq!(canvas.undo_len(), 2, "the rejected calls recorded nothing");
+    }
+
+    /// #66 (T3): the vertex contract is enforced at the canvas seam — 3 and
+    /// 1024 vertices draw, 2 and 1025 are rejected by name, a coordinate
+    /// outside `-128..=256` and an unknown color reject the whole call before
+    /// anything is written, and the duplicate-vertex spelling of the same
+    /// square is accepted.
+    #[test]
+    fn paint_polygon_rejects_short_and_oversized_vertex_lists_and_bad_inputs() {
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        let err = canvas
+            .paint_polygon(&[(0, 0), (2, 0)], "纯黑", true, BrushSize::One)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("至少需要 3 个顶点"), "{err}");
+
+        let mut oversized = vec![(0, 0), (2, 0), (2, 2)];
+        oversized.extend(std::iter::repeat_n((0, 2), 1022));
+        assert_eq!(oversized.len(), 1025);
+        let err = canvas
+            .paint_polygon(&oversized, "纯黑", true, BrushSize::One)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("最多允许"), "{err}");
+        assert!(err.contains("1024"), "{err}");
+
+        let mut maximal = vec![(0, 0), (2, 0), (2, 2)];
+        maximal.extend(std::iter::repeat_n((0, 2), 1021));
+        assert_eq!(maximal.len(), MAX_POLYGON_POINTS);
+        assert_eq!(
+            canvas
+                .paint_polygon(&maximal, "纯黑", true, BrushSize::One)
+                .unwrap(),
+            4
+        );
+        assert!(
+            canvas
+                .paint_polygon(&[(0, 0), (2, 0)], "纯黑", true, BrushSize::One)
+                .is_err()
+        );
+
+        for bad in [[(300, 0), (310, 0), (300, 10)], [(-129, 0), (0, 0), (0, 1)]] {
+            let err = canvas
+                .paint_polygon(&bad, "纯黑", true, BrushSize::One)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("坐标超出允许范围"), "{err}");
+        }
+        let err = canvas
+            .paint_polygon(&[(0, 0), (2, 0), (0, 2)], "彩虹", true, BrushSize::One)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("未知颜色"), "{err}");
+        // Every rejection happened before a single bead moved: the canvas is
+        // still the maximal square and history is untouched.
+        assert_eq!(
+            canvas
+                .codes()
+                .iter()
+                .filter(|cell| **cell == Some("H7"))
+                .count(),
+            4
+        );
+        assert_eq!(canvas.undo_len(), 1);
+    }
+
+    /// #66 (T3): a polygon whose footprint clips down to zero canvas cells
+    /// records no undo step — legal coordinates, nothing to stamp.
+    #[test]
+    fn fully_clipped_polygon_records_no_undo() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        let before = canvas.undo_len();
+        for fill in [true, false] {
+            let written = canvas
+                .paint_polygon(
+                    &[(200, 200), (210, 200), (200, 210)],
+                    "纯黑",
+                    fill,
+                    BrushSize::Eight,
+                )
+                .unwrap();
+            assert_eq!(written, 0, "fill={fill}");
+        }
         assert_eq!(canvas.undo_len(), before);
     }
 
@@ -5100,5 +6482,1961 @@ mod tests {
             .inspect(Some(0), Some(0), Some(31), Some(31))
             .unwrap();
         assert_eq!(report.region.as_ref().unwrap().cells.len(), 1024);
+    }
+
+    /// #64 (T1): `grid` stamps its character matrix with `(x, y)` as the
+    /// top-left anchor — every legend character writes its canonical bead and
+    /// the requested/written counts cover exactly the non-skip marks.
+    #[test]
+    fn grid_stamps_legend_cells_at_the_top_left_anchor() {
+        let mut canvas = Canvas::new_empty(3, 2, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([
+            ("a".to_string(), "正红".to_string()),
+            ("b".to_string(), "纯黑".to_string()),
+        ]);
+        let outcome = canvas
+            .paint_grid(
+                0,
+                0,
+                &legend,
+                &["ab".to_string(), "ba".to_string()],
+                1,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(outcome.written, 4);
+        assert_eq!(outcome.requested, 4);
+        // 3 columns per canvas row: the 2×2 matrix fills (0,0)-(1,1) and the
+        // third column of both rows stays empty.
+        assert_eq!(
+            canvas.codes(),
+            [Some("F2"), Some("H7"), None, Some("H7"), Some("F2"), None]
+        );
+
+        // The anchor moves the whole matrix: one cell at (2, 1) lands exactly
+        // there and nowhere else.
+        let outcome = canvas
+            .paint_grid(2, 1, &legend, &["a".to_string()], 1, false, false)
+            .unwrap();
+        assert_eq!(outcome.written, 1);
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("H7"),
+                None,
+                Some("H7"),
+                Some("F2"),
+                Some("F2")
+            ]
+        );
+    }
+
+    /// #64 (T1): `.` never overwrites the cell it lands on and `-` clears its
+    /// cell to 空格 — never an H2 white bead — while a legend character
+    /// overwrites whatever was there.
+    #[test]
+    fn grid_dot_keeps_the_existing_cell_and_dash_clears_to_empty() {
+        let mut canvas = Canvas::new(3, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(
+                &[stamp(0, 0, "纯黑"), stamp(1, 0, "纯黑"), stamp(2, 0, "H2")],
+                BrushSize::One,
+            )
+            .unwrap();
+        let legend = BTreeMap::from([("a".to_string(), "正红".to_string())]);
+        let outcome = canvas
+            .paint_grid(0, 0, &legend, &[".-a".to_string()], 1, false, false)
+            .unwrap();
+        // `.` is a skip, so only the `-` and the `a` mark count as requested.
+        assert_eq!(outcome.requested, 2);
+        assert_eq!(outcome.written, 2);
+        assert_eq!(canvas.codes(), [Some("H7"), None, Some("F2")]);
+        assert_ne!(canvas.codes()[1], Some("H2"), "`-` must clear to 空格");
+    }
+
+    /// #64 (T1): ASCII whitespace inside a row is visual grouping only — it is
+    /// stripped before columns are counted, so `a b` and `ab` are the same
+    /// two-column row and a tab joins the two as well.
+    #[test]
+    fn grid_rows_ignore_ascii_whitespace_when_grouping_columns() {
+        let mut canvas = Canvas::new_empty(3, 2, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([
+            ("a".to_string(), "正红".to_string()),
+            ("b".to_string(), "纯黑".to_string()),
+        ]);
+        let outcome = canvas
+            .paint_grid(
+                1,
+                0,
+                &legend,
+                &["a b".to_string(), "\ta b".to_string()],
+                1,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(outcome.written, 4);
+        assert_eq!(
+            canvas.codes(),
+            [None, Some("F2"), Some("H7"), None, Some("F2"), Some("H7")]
+        );
+    }
+
+    /// #64 (T1): row-matrix errors name their 1-based positions — a ragged or
+    /// empty row reports its own column count next to the first row's, an
+    /// unknown character reports its 1-based row and column and the character —
+    /// and a rejected grid leaves every cell untouched.
+    #[test]
+    fn grid_row_errors_name_their_positions() {
+        let mut canvas = Canvas::new_empty(2, 2, PaletteMode::Colors221).unwrap();
+        let before = canvas.codes();
+        let legend = BTreeMap::from([
+            ("a".to_string(), "纯黑".to_string()),
+            ("b".to_string(), "纯黑".to_string()),
+        ]);
+
+        let err = canvas
+            .paint_grid(
+                0,
+                0,
+                &legend,
+                &["ab".to_string(), "a".to_string()],
+                1,
+                false,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("第 2 行"), "{err}");
+        assert!(err.contains("1 列"), "{err}");
+        assert!(err.contains("2 列"), "{err}");
+
+        let err = canvas
+            .paint_grid(
+                0,
+                0,
+                &legend,
+                &["ab".to_string(), "  ".to_string()],
+                1,
+                false,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("第 2 行"), "{err}");
+        assert!(err.contains("0 列"), "{err}");
+        assert!(err.contains("2 列"), "{err}");
+
+        let err = canvas
+            .paint_grid(0, 0, &legend, &[], 1, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rows"), "{err}");
+
+        let err = canvas
+            .paint_grid(
+                0,
+                0,
+                &legend,
+                &["ab".to_string(), "bz".to_string()],
+                1,
+                false,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("第 2 行"), "{err}");
+        assert!(err.contains("第 2 列"), "{err}");
+        assert!(err.contains('z'), "{err}");
+
+        assert_eq!(canvas.codes(), before, "a rejected grid writes nothing");
+    }
+
+    /// #64 (T1): legend keys must be exactly one character and may never
+    /// redefine `.`, `-` or whitespace; a legend value must resolve against the
+    /// locked palette (or be `-` for 空格), and an unknown value reports the
+    /// closest locked-palette candidates without touching the canvas.
+    #[test]
+    fn grid_legend_keys_and_values_are_validated() {
+        let mut canvas = Canvas::new_empty(1, 1, PaletteMode::Colors221).unwrap();
+        let rows = ["a".to_string()];
+
+        for key in ["ab", "", ".", "-", " "] {
+            let legend = BTreeMap::from([(key.to_string(), "纯黑".to_string())]);
+            let err = canvas
+                .paint_grid(0, 0, &legend, &rows, 1, false, false)
+                .unwrap_err()
+                .to_string();
+            if key == "ab" || key.is_empty() {
+                assert!(err.contains("单个字符"), "{key}: {err}");
+            } else {
+                assert!(err.contains("不得重定义"), "{key}: {err}");
+            }
+        }
+
+        let legend = BTreeMap::from([("a".to_string(), "彩虹".to_string())]);
+        let err = canvas
+            .paint_grid(0, 0, &legend, &rows, 1, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("未知颜色"), "{err}");
+        assert!(err.contains("最接近的候选"), "{err}");
+        assert!(err.contains('('), "{err}");
+        assert_eq!(canvas.codes(), [None], "a rejected grid writes nothing");
+
+        // A legend value of `-` is 空格: it clears the cell instead of dropping
+        // an H2 white bead into it.
+        let mut canvas = Canvas::new(1, 1, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([("a".to_string(), "-".to_string())]);
+        let outcome = canvas
+            .paint_grid(0, 0, &legend, &rows, 1, false, false)
+            .unwrap();
+        assert_eq!(outcome.written, 1);
+        assert_eq!(canvas.codes(), [None]);
+    }
+
+    /// #64 (T1): `flip_x` / `flip_y` mirror the matrix before `scale` expands
+    /// every surviving mark into its solid block anchored at `(x, y)`.
+    #[test]
+    fn grid_flips_the_matrix_and_expands_each_cell_by_scale() {
+        let mut canvas = Canvas::new_empty(4, 4, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([
+            ("a".to_string(), "纯黑".to_string()),
+            ("b".to_string(), "正红".to_string()),
+        ]);
+        // `ab` flipped left-right becomes `ba`, then each cell grows into a
+        // 2×2 block: 正红 owns (0,0)-(1,1), 纯黑 (2,0)-(3,1).
+        canvas
+            .paint_grid(0, 0, &legend, &["ab".to_string()], 2, true, false)
+            .unwrap();
+        // `a`/`b` flipped top-down becomes `b`/`a` at (0,2) and (0,3).
+        canvas
+            .paint_grid(
+                0,
+                2,
+                &legend,
+                &["a".to_string(), "b".to_string()],
+                1,
+                false,
+                true,
+            )
+            .unwrap();
+        // Both flips at once: the 2×2 matrix lands on (2,2)-(3,3) diagonally
+        // mirrored.
+        canvas
+            .paint_grid(
+                2,
+                2,
+                &legend,
+                &["ab".to_string(), "ba".to_string()],
+                1,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("F2"),
+                Some("H7"),
+                Some("H7"),
+                Some("F2"),
+                Some("F2"),
+                Some("H7"),
+                Some("H7"),
+                Some("F2"),
+                None,
+                Some("H7"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                Some("F2"),
+                Some("H7"),
+            ]
+        );
+    }
+
+    /// #64 (T1): blocks past the canvas edges clip down to the visible part —
+    /// negative anchors and bottom-right overflow alike — while an anchor
+    /// outside the bounded coordinate range rejects the whole call instead.
+    #[test]
+    fn grid_clips_to_the_canvas_and_rejects_out_of_range_anchors() {
+        let mut canvas = Canvas::new_empty(2, 2, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([("a".to_string(), "纯黑".to_string())]);
+        let rows = ["aa".to_string(), "aa".to_string()];
+        // A negative anchor clips the top-left part away: only (0,0) lands.
+        let outcome = canvas
+            .paint_grid(-1, -1, &legend, &rows, 1, false, false)
+            .unwrap();
+        assert_eq!(outcome.requested, 4);
+        assert_eq!(outcome.written, 1);
+        // Bottom-right overflow clips the same way: only (1,1) lands.
+        let outcome = canvas
+            .paint_grid(1, 1, &legend, &rows, 1, false, false)
+            .unwrap();
+        assert_eq!(outcome.requested, 4);
+        assert_eq!(outcome.written, 1);
+        assert_eq!(canvas.codes(), [Some("H7"), None, None, Some("H7")]);
+
+        for (x, y) in [(-129, 0), (257, 0), (0, -129), (0, 257)] {
+            let err = canvas
+                .paint_grid(x, y, &legend, &["a".to_string()], 1, false, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("坐标超出允许范围"), "({x}, {y}): {err}");
+        }
+    }
+
+    /// #64 (T1): `scale` is an integer of 1..=8 — outside that the call is
+    /// rejected — and a legal scale expands each mark into a solid block.
+    #[test]
+    fn grid_scale_must_be_between_one_and_eight() {
+        let mut canvas = Canvas::new_empty(8, 8, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([("a".to_string(), "纯黑".to_string())]);
+        for scale in [0, 9, 100] {
+            let err = canvas
+                .paint_grid(0, 0, &legend, &["a".to_string()], scale, false, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("1 到 8"), "scale {scale}: {err}");
+        }
+        let outcome = canvas
+            .paint_grid(0, 0, &legend, &["a".to_string()], 8, false, false)
+            .unwrap();
+        assert_eq!(outcome.written, 64);
+    }
+
+    /// #64 (T1): stamp semantics — a grid that writes at least one cell records
+    /// exactly one undo step that restores the previous cells, while a matrix
+    /// of all `.` (nothing was asked for) or one clipped down to zero cells
+    /// writes nothing and records no step at all.
+    #[test]
+    fn grid_records_one_undo_step_only_for_cells_it_writes() {
+        let mut canvas = Canvas::new_empty(2, 2, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([("a".to_string(), "纯黑".to_string())]);
+
+        let outcome = canvas
+            .paint_grid(0, 0, &legend, &[".".to_string()], 1, false, false)
+            .unwrap();
+        assert_eq!((outcome.written, outcome.requested), (0, 0));
+        let outcome = canvas
+            .paint_grid(200, 200, &legend, &["a".to_string()], 1, false, false)
+            .unwrap();
+        assert_eq!((outcome.written, outcome.requested), (0, 1));
+        assert_eq!(canvas.undo_len(), 0);
+
+        canvas
+            .paint_grid(0, 0, &legend, &["a".to_string()], 1, false, false)
+            .unwrap();
+        assert_eq!(canvas.undo_len(), 1);
+        assert_eq!(canvas.codes(), [Some("H7"), None, None, None]);
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.codes(), [None, None, None, None]);
+    }
+
+    /// One `sprites` template: a `grid` legend + rows pair under a name.
+    fn sprite_def(legend: &[(&str, &str)], rows: &[&str]) -> shapes::SpriteDef {
+        shapes::SpriteDef {
+            legend: legend
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            rows: rows.iter().map(|row| row.to_string()).collect(),
+        }
+    }
+
+    /// #65 (T2): `sprite` stamps a named template from the caller's dictionary
+    /// with `(x, y)` as the placement's top-left anchor, and one call may place
+    /// the same template several times at different anchors. Marks outside the
+    /// canvas clip away while still counting as requested.
+    #[test]
+    fn sprite_stamps_the_named_template_at_the_anchor() {
+        let sprites = BTreeMap::from([(
+            "ab".to_string(),
+            sprite_def(&[("a", "正红"), ("b", "纯黑")], &["ab"]),
+        )]);
+        let mut canvas = Canvas::new_empty(4, 2, PaletteMode::Colors221).unwrap();
+        let outcome = canvas
+            .paint_sprite(&sprites, "ab", 0, 0, 1, 0, false, false, &BTreeMap::new())
+            .unwrap();
+        assert_eq!((outcome.written, outcome.requested), (2, 2));
+        // Hand-derived 4×2 rows: `F2 H7 · ·` / `· · · ·`.
+        assert_eq!(
+            canvas.codes(),
+            [Some("F2"), Some("H7"), None, None, None, None, None, None]
+        );
+
+        // The same template again at (3, 1): the first column lands on the
+        // last cell and the second column clips away.
+        let outcome = canvas
+            .paint_sprite(&sprites, "ab", 3, 1, 1, 0, false, false, &BTreeMap::new())
+            .unwrap();
+        assert_eq!((outcome.written, outcome.requested), (1, 2));
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("F2")
+            ]
+        );
+    }
+
+    /// #65 (T2): `rotate` turns the matrix clockwise in quarter turns — 0
+    /// keeps `ab/cd`, 90 yields `ca/db`, 180 yields `dc/ba` and 270 yields
+    /// `bd/ac` (hand-derived from the (r, c) → (c, h-1-r) quarter-turn).
+    #[test]
+    fn sprite_rotates_clockwise_in_quarter_turns() {
+        let sprites = BTreeMap::from([(
+            "q".to_string(),
+            sprite_def(
+                &[("a", "正红"), ("b", "纯黑"), ("c", "明黄"), ("d", "湖蓝")],
+                &["ab", "cd"],
+            ),
+        )]);
+        let red = Some("F2");
+        let black = Some("H7");
+        let yellow = Some("A4");
+        let blue = Some("C4");
+        for (rotate, expected) in [
+            (0, [red, black, yellow, blue]),
+            (90, [yellow, red, blue, black]),
+            (180, [blue, yellow, black, red]),
+            (270, [black, blue, red, yellow]),
+        ] {
+            let mut canvas = Canvas::new_empty(2, 2, PaletteMode::Colors221).unwrap();
+            let outcome = canvas
+                .paint_sprite(
+                    &sprites,
+                    "q",
+                    0,
+                    0,
+                    1,
+                    rotate,
+                    false,
+                    false,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            assert_eq!(
+                (outcome.written, outcome.requested),
+                (4, 4),
+                "rotate {rotate}"
+            );
+            assert_eq!(canvas.codes(), expected, "rotate {rotate}");
+        }
+    }
+
+    /// #65 (T2): the transform order is fixed — rotate (clockwise) first, then
+    /// flip_x / flip_y over the rotated matrix, and the scale expansion last.
+    /// `rotate: 90` + `flip_x` of `ab/cd` is the rotated `ca/db` flipped to
+    /// `ac/bd`; flipping first would have produced `db/ca` instead.
+    #[test]
+    fn sprite_applies_flips_after_rotation_and_scale_last() {
+        let sprites = BTreeMap::from([(
+            "q".to_string(),
+            sprite_def(
+                &[("a", "正红"), ("b", "纯黑"), ("c", "明黄"), ("d", "湖蓝")],
+                &["ab", "cd"],
+            ),
+        )]);
+        let mut canvas = Canvas::new_empty(4, 4, PaletteMode::Colors221).unwrap();
+        let outcome = canvas
+            .paint_sprite(&sprites, "q", 0, 0, 2, 90, true, false, &BTreeMap::new())
+            .unwrap();
+        // `requested` counts the matrix's non-skip marks (4), `written` the
+        // scaled cells they cover (4 marks × 2×2).
+        assert_eq!((outcome.written, outcome.requested), (16, 4));
+        // Hand-derived rows of the scaled result (`ac` / `bd`, each cell a 2×2
+        // block): F2 F2 A4 A4 / F2 F2 A4 A4 / H7 H7 C4 C4 / H7 H7 C4 C4.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("F2"),
+                Some("A4"),
+                Some("A4"),
+                Some("F2"),
+                Some("F2"),
+                Some("A4"),
+                Some("A4"),
+                Some("H7"),
+                Some("H7"),
+                Some("C4"),
+                Some("C4"),
+                Some("H7"),
+                Some("H7"),
+                Some("C4"),
+                Some("C4"),
+            ]
+        );
+
+        // flip_x + flip_y without a rotation: `ab/cd` → `ba/dc` → `dc/ba`.
+        let mut canvas = Canvas::new_empty(2, 2, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint_sprite(&sprites, "q", 0, 0, 1, 0, true, true, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [Some("C4"), Some("A4"), Some("H7"), Some("F2")]
+        );
+    }
+
+    /// #65 (T2): the op-side `legend` override merges over the template's table
+    /// (op side wins per key, every other character keeps the template
+    /// mapping), `-` clears to 空格, and redefining `.` / `-` / whitespace or
+    /// a multi-character key is rejected without touching the canvas.
+    #[test]
+    fn sprite_legend_override_recolors_only_named_characters() {
+        let sprites = BTreeMap::from([(
+            "ab".to_string(),
+            sprite_def(&[("a", "纯黑"), ("b", "正红")], &["ab"]),
+        )]);
+        let mut canvas = Canvas::new_empty(2, 1, PaletteMode::Colors221).unwrap();
+        let outcome = canvas
+            .paint_sprite(
+                &sprites,
+                "ab",
+                0,
+                0,
+                1,
+                0,
+                false,
+                false,
+                &BTreeMap::from([("a".to_string(), "明黄".to_string())]),
+            )
+            .unwrap();
+        assert_eq!((outcome.written, outcome.requested), (2, 2));
+        // Only `a` is overridden; `b` keeps the template's 正红.
+        assert_eq!(canvas.codes(), [Some("A4"), Some("F2")]);
+
+        // An override of `-` clears its cell to 空格 (never an H2 bead).
+        canvas
+            .paint_sprite(
+                &sprites,
+                "ab",
+                0,
+                0,
+                1,
+                0,
+                false,
+                false,
+                &BTreeMap::from([("a".to_string(), "-".to_string())]),
+            )
+            .unwrap();
+        assert_eq!(canvas.codes(), [None, Some("F2")]);
+
+        let before = canvas.codes();
+        for bad in [".", "-", " ", "ab"] {
+            let err = canvas
+                .paint_sprite(
+                    &sprites,
+                    "ab",
+                    0,
+                    0,
+                    1,
+                    0,
+                    false,
+                    false,
+                    &BTreeMap::from([(bad.to_string(), "纯黑".to_string())]),
+                )
+                .unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("legend 的键"), "override {bad}: {text}");
+            assert_eq!(canvas.codes(), before, "override {bad}");
+        }
+    }
+
+    /// #65 (T2) / ADR-0001: templates are request-scoped state — the canvas
+    /// keeps no template dictionary, so a name placed from one call's `sprites`
+    /// is undefined on the next call unless that call passes it again.
+    #[test]
+    fn sprite_rejects_undefined_names_and_keeps_no_template_state_across_calls() {
+        let sprites = BTreeMap::from([("a".to_string(), sprite_def(&[("a", "纯黑")], &["a"]))]);
+        let mut canvas = Canvas::new_empty(1, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint_sprite(&sprites, "a", 0, 0, 1, 0, false, false, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(canvas.codes(), [Some("H7")]);
+
+        // The next call carries no dictionary: last call's template is gone.
+        let err = canvas
+            .paint_sprite(
+                &BTreeMap::new(),
+                "a",
+                0,
+                0,
+                1,
+                0,
+                false,
+                false,
+                &BTreeMap::new(),
+            )
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("未定义的模板名"), "{text}");
+        assert!(text.contains("不跨调用"), "{text}");
+        // An empty name can never match a template either.
+        let err = canvas
+            .paint_sprite(&sprites, "", 0, 0, 1, 0, false, false, &BTreeMap::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("未定义的模板名"), "{err}");
+        assert_eq!(canvas.codes(), [Some("H7")]);
+    }
+
+    /// #69 (T6): `mirror` mirror-copies the source area onto the far side of the
+    /// axis and keeps the source. With the region omitted and
+    /// `axis: "horizontal"` the source is the left half (`sx <= floor(center)`)
+    /// and the default center is the geometric one `(width - 1) / 2.0`, so the
+    /// copy lands on the right axis partner.
+    #[test]
+    fn mirror_copies_the_left_half_onto_the_right_at_the_default_center() {
+        // 5-wide (odd): center = (5-1)/2 = 2.0, center2 = 4, so the source
+        // columns 0..=2 map x -> 4-x (0->4, 1->3, 2->2). Hand-derived row 0:
+        // F2 A4 · A4 F2, row 1 untouched.
+        let mut canvas = Canvas::new_empty(5, 2, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(1, 0, "明黄")], BrushSize::One)
+            .unwrap();
+        let before = canvas.undo_len();
+        let outcome = canvas
+            .mirror_region("horizontal", None, None, None, None, None, true)
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("A4"),
+                None,
+                Some("A4"),
+                Some("F2"),
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
+        );
+        assert_eq!(outcome.written, 2);
+        assert!(!outcome.dest_clipped_empty);
+        assert_eq!(canvas.undo_len(), before + 1);
+    }
+
+    /// #69 (T6): the omitted-region default centers line up for odd and even
+    /// canvas sizes alike — `vertical` mirrors the upper half (`sy <=
+    /// floor(center)`) downward and `horizontal` the left half rightward, each
+    /// around `(size - 1) / 2.0`. All expectations are hand-derived from the
+    /// `center2 = round(center * 2)` mapping.
+    #[test]
+    fn mirror_default_centers_align_for_odd_and_even_sizes() {
+        // Even height 6: center = 2.5, center2 = 5, source rows 0..=2 map
+        // y -> 5-y (0->5, 2->3). Column 0 holds F2 at row 0, column 1 H7 at
+        // row 2.
+        let mut canvas = Canvas::new_empty(2, 6, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(1, 2, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas
+            .mirror_region("VERTICAL", None, None, None, None, None, true)
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                None,
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                Some("H7"),
+                None,
+                None,
+                Some("F2"),
+                None,
+            ]
+        );
+
+        // Odd height 5: center = 2.0, center2 = 4, source rows 0..=2 map
+        // y -> 4-y (0->4, 2->2 onto itself).
+        let mut canvas = Canvas::new_empty(1, 5, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红")], BrushSize::One)
+            .unwrap();
+        canvas
+            .mirror_region("vertical", None, None, None, None, None, true)
+            .unwrap();
+        assert_eq!(canvas.codes(), [Some("F2"), None, None, None, Some("F2")]);
+
+        // Even width 6: center = 2.5, center2 = 5, source columns 0..=2 map
+        // x -> 5-x (0->5, 2->3); the trailing whitespace of the axis name is
+        // ignored as well.
+        let mut canvas = Canvas::new_empty(6, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(2, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas
+            .mirror_region("  horizontal  ", None, None, None, None, None, true)
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [Some("F2"), None, Some("H7"), Some("H7"), None, Some("F2")]
+        );
+    }
+
+    /// #69 (T6): a custom `.0` / `.5` center and an explicit source region (the
+    /// four coordinates given in reverse still normalize) drive the mirror, and
+    /// targets outside the canvas clip away — a fully clipped target is the
+    /// `dest_clipped_empty` warning case and writes nothing.
+    #[test]
+    fn mirror_takes_custom_half_integer_centers_and_explicit_regions() {
+        // center 3.5 on width 8: center2 = 7, region (1,0)-(0,0) normalizes to
+        // columns 0..=1 and maps x -> 7-x (0->7, 1->6).
+        let mut canvas = Canvas::new_empty(8, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(1, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let outcome = canvas
+            .mirror_region(
+                "horizontal",
+                Some(1),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(3.5),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                Some("H7"),
+                Some("F2")
+            ]
+        );
+        assert_eq!((outcome.x0, outcome.x1), (0, 1));
+        assert_eq!(outcome.written, 2);
+
+        // center 2.0: center2 = 4, columns 4..=5 map to 0 and -1 (clipped).
+        let mut canvas = Canvas::new_empty(8, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(4, 0, "纯黑"), stamp(5, 0, "正红")], BrushSize::One)
+            .unwrap();
+        let before = canvas.undo_len();
+        let outcome = canvas
+            .mirror_region(
+                "horizontal",
+                Some(4),
+                Some(0),
+                Some(5),
+                Some(0),
+                Some(2.0),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                Some("F2"),
+                None,
+                None
+            ]
+        );
+        assert_eq!(outcome.written, 1);
+        assert!(!outcome.dest_clipped_empty);
+        assert_eq!(canvas.undo_len(), before + 1);
+
+        // center 0.0: center2 = 0, column 5 maps to -5 — every target clips out.
+        let outcome = canvas
+            .mirror_region(
+                "horizontal",
+                Some(5),
+                Some(0),
+                Some(5),
+                Some(0),
+                Some(0.0),
+                true,
+            )
+            .unwrap();
+        assert!(outcome.dest_clipped_empty);
+        assert_eq!(outcome.written, 0);
+        assert_eq!(canvas.undo_len(), before + 1);
+    }
+
+    /// #69 (T6): `skip_empty` decides what the source's empty cells (空格) do at
+    /// the target, and a source overlapping its own target never samples this
+    /// call's own writes (the snapshot-then-blit transplant pattern).
+    #[test]
+    fn mirror_skip_empty_and_overlapping_regions_never_pollute() {
+        // Default region on width 4: center 1.5, center2 = 3, columns 0..=1 map
+        // to 3 and 2. With `skip_empty` the empty source column 0 leaves the
+        // target's A4 in place.
+        let mut canvas = Canvas::new_empty(4, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(1, 0, "纯黑"),
+                    stamp(2, 0, "明黄"),
+                    stamp(3, 0, "明黄"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let outcome = canvas
+            .mirror_region("horizontal", None, None, None, None, None, true)
+            .unwrap();
+        assert_eq!(canvas.codes(), [None, Some("H7"), Some("H7"), Some("A4")]);
+        assert_eq!(outcome.written, 1);
+
+        // Whole-row source overlapping its own target, center 1.5 (center2 = 3,
+        // mapping x -> 3-x). The pre-call row F2 · H7 · is read as a snapshot:
+        // `skip_empty: false` covers the reversed block cell for cell (empty
+        // cells included), `skip_empty: true` only moves the beads.
+        let mut canvas = Canvas::new_empty(4, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(2, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let outcome = canvas
+            .mirror_region(
+                "horizontal",
+                Some(0),
+                Some(0),
+                Some(3),
+                Some(0),
+                Some(1.5),
+                false,
+            )
+            .unwrap();
+        assert_eq!(canvas.codes(), [None, Some("H7"), None, Some("F2")]);
+        assert_eq!(outcome.written, 4);
+
+        let mut canvas = Canvas::new_empty(4, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(2, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let outcome = canvas
+            .mirror_region(
+                "horizontal",
+                Some(0),
+                Some(0),
+                Some(3),
+                Some(0),
+                Some(1.5),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [Some("F2"), Some("H7"), Some("H7"), Some("F2")]
+        );
+        assert_eq!(outcome.written, 2);
+    }
+
+    /// #69 (T6): an illegal axis, a center that is not a finite 0.5-multiple or
+    /// leaves the canvas, a partial region and an endpoint outside the canvas
+    /// each reject the whole call — the canvas and the undo history stay as
+    /// they were.
+    #[test]
+    fn mirror_rejects_illegal_axis_center_and_region_arguments() {
+        let mut canvas = Canvas::new_empty(6, 2, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes();
+        let undo = canvas.undo_len();
+
+        for axis in ["diagonal", "", "x", "左右"] {
+            let err = canvas
+                .mirror_region(axis, None, None, None, None, None, true)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("axis 只能是 horizontal 或 vertical"),
+                "{axis}: {err}"
+            );
+        }
+        for center in [0.25, f64::NAN, f64::INFINITY, -1.0] {
+            let err = canvas
+                .mirror_region("horizontal", None, None, None, None, Some(center), true)
+                .unwrap_err()
+                .to_string();
+            if center == -1.0 {
+                assert!(err.contains("center 超出画布范围"), "{center}: {err}");
+            } else {
+                assert!(err.contains("0.5 的整数倍"), "{center}: {err}");
+            }
+        }
+        // The range follows the axis: horizontal reads the width, vertical the
+        // height (here 6 wide but only 2 high).
+        let err = canvas
+            .mirror_region("horizontal", None, None, None, None, Some(6.0), true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("center 超出画布范围"), "{err}");
+        let err = canvas
+            .mirror_region("vertical", None, None, None, None, Some(2.0), true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("center 超出画布范围"), "{err}");
+
+        let err = canvas
+            .mirror_region("horizontal", Some(0), None, None, None, None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("必须 4 个全给或全省略"), "{err}");
+        let err = canvas
+            .mirror_region("horizontal", Some(6), Some(0), Some(6), Some(0), None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("坐标越界"), "{err}");
+
+        assert_eq!(canvas.codes(), before);
+        assert_eq!(canvas.undo_len(), undo);
+    }
+
+    /// #69 (T6): a mirror whose result matches the pre-call grid cell for cell
+    /// writes nothing and records no undo step — the accounting follows
+    /// `copy_region`, not the stamping primitives.
+    #[test]
+    fn mirror_records_no_undo_step_when_the_result_is_unchanged() {
+        // Already symmetric about center 2.0: F2 A4 · A4 F2 mirrors onto itself.
+        let mut canvas = Canvas::new_empty(5, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(0, 0, "正红"),
+                    stamp(1, 0, "明黄"),
+                    stamp(3, 0, "明黄"),
+                    stamp(4, 0, "正红"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let before = canvas.codes();
+        let undo = canvas.undo_len();
+        for skip_empty in [true, false] {
+            let outcome = canvas
+                .mirror_region("horizontal", None, None, None, None, None, skip_empty)
+                .unwrap();
+            assert_eq!(outcome.written, 0, "skip_empty={skip_empty}");
+            assert!(!outcome.dest_clipped_empty);
+        }
+        assert_eq!(canvas.codes(), before);
+        assert_eq!(canvas.undo_len(), undo);
+    }
+
+    /// #69 (T6): `outline` wraps the subject with a one-cell ring over the
+    /// cells that equal `background` and touch a non-`background` neighbour.
+    /// With the default `connectivity: 4` and the default `background` (`-`,
+    /// the empty cell) a 2×2 subject grows its orthogonal ring only — the
+    /// diagonal corners stay empty and nothing cascades.
+    #[test]
+    fn outline_wraps_the_subject_with_a_one_cell_4_connected_ring() {
+        // Pre-call grid (`.` = empty, F = subject):
+        //   . . . . .
+        //   . F F . .
+        //   . F F . .
+        //   . . . . .
+        //   . . . . .
+        let mut canvas = Canvas::new_empty(5, 5, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(1, 1, "正红"),
+                    stamp(2, 1, "正红"),
+                    stamp(1, 2, "正红"),
+                    stamp(2, 2, "正红"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let before = canvas.undo_len();
+        let outcome = canvas
+            .outline_region("纯黑", None, None, None, None, None, None)
+            .unwrap();
+        // Hand-derived result (`H` = ring): the eight orthogonal neighbours of
+        // the 2×2 block and nothing else — (0,0), (3,0), (0,3), (3,3) are two
+        // cells away and stay empty.
+        assert_eq!(
+            canvas.codes(),
+            [
+                None,
+                Some("H7"),
+                Some("H7"),
+                None,
+                None,
+                Some("H7"),
+                Some("F2"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                Some("H7"),
+                Some("F2"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                None,
+                Some("H7"),
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+        assert_eq!(outcome.written, 8);
+        assert_eq!(canvas.undo_len(), before + 1);
+    }
+
+    /// #69 (T6): `connectivity: 8` rings the diagonal cells too, so the same
+    /// 2×2 subject grows a strictly larger ring than the 4-connected default.
+    #[test]
+    fn outline_eight_connectivity_also_rings_the_diagonal_cells() {
+        // Same pre-call grid as the 4-connected ring test; the four diagonal
+        // corners (0,0), (3,0), (0,3), (3,3) join the ring now.
+        let mut canvas = Canvas::new_empty(5, 5, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(1, 1, "正红"),
+                    stamp(2, 1, "正红"),
+                    stamp(1, 2, "正红"),
+                    stamp(2, 2, "正红"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let outcome = canvas
+            .outline_region("纯黑", Some(8), None, None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                // y=0
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                None,
+                // y=1
+                Some("H7"),
+                Some("F2"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                // y=2
+                Some("H7"),
+                Some("F2"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                // y=3
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                None,
+                // y=4
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+        assert_eq!(outcome.written, 12);
+    }
+
+    /// #69 (T6): `background` names the "outside" target — a white canvas sends
+    /// `H2`, and only the `H2` cells touching the subject are rewritten — while
+    /// the optional region limits where cells may be rewritten. Neighbours are
+    /// read from the whole pre-call grid, so a subject outside the region still
+    /// rings the cells inside it.
+    #[test]
+    fn outline_takes_the_background_target_and_the_scan_region() {
+        // White 5×5 canvas, subject at (2,2); scan only columns 0..=1. The
+        // in-region cell (1,2) touches the out-of-region subject and becomes the
+        // ring; (1,1) and (1,3) touch only white cells and stay white.
+        let mut canvas = Canvas::new(5, 5, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(2, 2, "正红")], BrushSize::One)
+            .unwrap();
+        let outcome = canvas
+            .outline_region("纯黑", None, Some("H2"), Some(0), Some(0), Some(1), Some(4))
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                // y=0
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                // y=1
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                // y=2
+                Some("H2"),
+                Some("H7"),
+                Some("F2"),
+                Some("H2"),
+                Some("H2"),
+                // y=3
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                // y=4
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+            ]
+        );
+        assert_eq!(outcome.written, 1);
+    }
+
+    /// #69 (T6): `color: "-"` clears the ring cells to empty (空格, never an H2
+    /// bead), `color` and `background` resolving to one target rewrite nothing,
+    /// and every zero-change outline records no undo step.
+    #[test]
+    fn outline_dash_clears_the_ring_and_zero_change_records_no_undo() {
+        // White canvas + 2×2 subject: the eight `H2` ring cells become empty.
+        let mut canvas = Canvas::new(5, 5, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(1, 1, "正红"),
+                    stamp(2, 1, "正红"),
+                    stamp(1, 2, "正红"),
+                    stamp(2, 2, "正红"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let before = canvas.undo_len();
+        let outcome = canvas
+            .outline_region("-", None, Some("H2"), None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                // y=0: the ring cleared (1,0) and (2,0)
+                Some("H2"),
+                None,
+                None,
+                Some("H2"),
+                Some("H2"),
+                // y=1: (0,1) and (3,1) cleared, the subject stays
+                None,
+                Some("F2"),
+                Some("F2"),
+                None,
+                Some("H2"),
+                // y=2
+                None,
+                Some("F2"),
+                Some("F2"),
+                None,
+                Some("H2"),
+                // y=3: (1,3) and (2,3) cleared
+                Some("H2"),
+                None,
+                None,
+                Some("H2"),
+                Some("H2"),
+                // y=4
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+            ]
+        );
+        assert_eq!(outcome.written, 8);
+        assert_eq!(canvas.undo_len(), before + 1);
+
+        // `color` and `background` resolving to one target rewrite nothing.
+        let mut canvas = Canvas::new(5, 5, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(2, 2, "正红")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes();
+        let undo = canvas.undo_len();
+        let outcome = canvas
+            .outline_region("H2", None, Some("H2"), None, None, None, None)
+            .unwrap();
+        assert_eq!(outcome.written, 0);
+        assert_eq!(canvas.codes(), before);
+        assert_eq!(canvas.undo_len(), undo);
+
+        // The default background is the empty cell: a canvas without empty cells
+        // has no ring candidates at all.
+        let outcome = canvas
+            .outline_region("纯黑", None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(outcome.written, 0);
+        assert_eq!(canvas.codes(), before);
+        assert_eq!(canvas.undo_len(), undo);
+    }
+
+    /// #69 (T6): an illegal `connectivity`, a partial region, an endpoint
+    /// outside the canvas and an unknown color (with its closest locked-palette
+    /// candidates) each reject the whole call — the canvas and the undo history
+    /// stay as they were.
+    #[test]
+    fn outline_rejects_illegal_connectivity_region_and_colors() {
+        let mut canvas = Canvas::new_empty(4, 4, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes();
+        let undo = canvas.undo_len();
+
+        for connectivity in [0, 1, 5, 7, 9] {
+            let err = canvas
+                .outline_region("纯黑", Some(connectivity), None, None, None, None, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("connectivity 只能是 4 或 8"),
+                "{connectivity}: {err}"
+            );
+        }
+        let err = canvas
+            .outline_region("纯黑", None, None, Some(0), Some(0), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("必须 4 个全给或全省略"), "{err}");
+        assert!(err.contains("扫描整张图纸"), "{err}");
+        let err = canvas
+            .outline_region("纯黑", None, None, Some(0), Some(0), Some(4), Some(0))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("坐标越界"), "{err}");
+        for color in ["彩虹", "蓝"] {
+            let err = canvas
+                .outline_region(color, None, None, None, None, None, None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("未知颜色"), "{color}: {err}");
+            assert!(err.contains("最接近的候选"), "{color}: {err}");
+        }
+        let err = canvas
+            .outline_region("纯黑", None, Some("彩虹"), None, None, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("未知颜色"), "{err}");
+        assert!(err.contains("最接近的候选"), "{err}");
+
+        assert_eq!(canvas.codes(), before);
+        assert_eq!(canvas.undo_len(), undo);
+    }
+
+    /// #70 (T7): one `symmetry` scope mirrors every cell its children write —
+    /// including a clear to 空格 and a repaint of the bead already there — onto
+    /// the axis partner(s): `x` maps `(gx, gy)` to `(cx2 - gx, gy)`, `y` to
+    /// `(gx, cy2 - gy)` and `both` to all four quadrant positions. Hand-derived
+    /// rows on odd and even canvases, with the default centers and explicit
+    /// half-integer ones alike.
+    #[test]
+    fn symmetry_mirrors_every_written_cell_on_each_axis() {
+        // Odd 5×3: the default centers are (width-1)/2 = 2.0 (cx2 = 4) and
+        // (height-1)/2 = 1.0 (cy2 = 2).
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑"), stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 4);
+        // Hand-derived rows: `H7 · · · H7` / `· F2 · F2 ·` / `· · · · ·`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                Some("F2"),
+                None,
+                Some("F2"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry(" Y ", None, None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑"), stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 3);
+        // Hand-derived rows: `H7 · · · ·` / `· F2 · · ·` / `H7 · · · ·` — the
+        // bead on the horizontal axis line (1,1) is written once.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("F2"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("both", None, None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑"), stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 6);
+        // Hand-derived rows: `H7 · · · H7` / `· F2 · F2 ·` / `H7 · · · H7`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                Some("F2"),
+                None,
+                Some("F2"),
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+            ]
+        );
+
+        // Even 4×2: the default centers are 1.5 (cx2 = 3) and 0.5 (cy2 = 1).
+        let mut canvas = Canvas::new_empty(4, 2, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("BOTH", None, None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 4);
+        // Hand-derived rows: `H7 · · H7` / `H7 · · H7`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                Some("H7"),
+                Some("H7"),
+                None,
+                None,
+                Some("H7"),
+            ]
+        );
+
+        // Explicit 1.5 center on the odd width: cx2 = 3, so (0, 0) lands on
+        // (3, 0) instead of the default (4, 0).
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", Some(1.5), None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 2);
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+
+        // A clear to 空格 mirrors like any other write.
+        let mut canvas = Canvas::new(4, 1, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas.paint(&[stamp(0, 0, "-")], BrushSize::One).unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        // Hand-derived row: `· H2 H2 ·`.
+        assert_eq!(canvas.codes(), [None, Some("H2"), Some("H2"), None]);
+    }
+
+    /// #70 (T7): the capture records every write, not only the ones that change
+    /// a bead — repainting the bead already sitting in a cell still mirrors it —
+    /// and a cell on the axis of symmetry is written exactly once.
+    #[test]
+    fn symmetry_records_same_value_writes_and_writes_the_axis_cell_once() {
+        let mut canvas = Canvas::new_empty(4, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        // The same bead again: no cell changes, yet the write still mirrors.
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 2);
+        // Hand-derived row: `H7 · · H7`.
+        assert_eq!(canvas.codes(), [Some("H7"), None, None, Some("H7")]);
+
+        // On a 3×3 canvas both default axes run through (1, 1): one write, one
+        // cell, no duplicates and no conflicting rewrites.
+        let mut canvas = Canvas::new_empty(3, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("both", None, None).unwrap();
+        canvas
+            .paint(&[stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 1);
+        assert_eq!(
+            canvas.codes(),
+            [None, None, None, None, Some("F2"), None, None, None, None]
+        );
+    }
+
+    /// #54 review: one child can write both ends of the same symmetric orbit
+    /// with different colors (two `pixels` landings, or one `grid` row). Every
+    /// captured write replays its whole orbit — source cell included — so the
+    /// last write wins on every cell of the orbit and the result stays
+    /// symmetric instead of swapping the two colors across the axis.
+    #[test]
+    fn symmetry_replays_a_whole_orbit_so_one_child_stays_symmetric() {
+        // axis=x, center 3.5 (cx2 = 7): the orbit of (3, 0) is {(3, 0), (4, 0)}.
+        let mut canvas = Canvas::new_empty(8, 1, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", Some(3.5), None).unwrap();
+        canvas
+            .paint(&[stamp(3, 0, "正红"), stamp(4, 0, "湖蓝")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        // Hand-derived row: the left landing F2 then the right landing C4, so
+        // the last write wins on both sides.
+        assert_eq!(
+            canvas.codes(),
+            [None, None, None, Some("C4"), Some("C4"), None, None, None]
+        );
+
+        // The same through one `grid` child on the same orbit.
+        let mut canvas = Canvas::new_empty(8, 1, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", Some(3.5), None).unwrap();
+        canvas
+            .paint_grid(
+                3,
+                0,
+                &BTreeMap::from([
+                    ("a".to_string(), "正红".to_string()),
+                    ("b".to_string(), "湖蓝".to_string()),
+                ]),
+                &[String::from("ab")],
+                1,
+                false,
+                false,
+            )
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        assert_eq!(
+            canvas.codes(),
+            [None, None, None, Some("C4"), Some("C4"), None, None, None]
+        );
+
+        // axis=both on a 6×6 canvas with centers 2.5 / 2.5 (cx2 = cy2 = 5):
+        // (1, 1) and (4, 4) share the orbit {(1,1), (4,1), (1,4), (4,4)}, and
+        // the second landing's color wins on all four cells.
+        let mut canvas = Canvas::new_empty(6, 6, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("both", Some(2.5), Some(2.5)).unwrap();
+        canvas
+            .paint(&[stamp(1, 1, "正红"), stamp(4, 4, "湖蓝")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        let codes = canvas.codes();
+        for (x, y) in [(1, 1), (4, 1), (1, 4), (4, 4)] {
+            assert_eq!(
+                codes[(y * 6 + x) as usize],
+                Some("C4"),
+                "orbit cell ({x}, {y})"
+            );
+        }
+    }
+
+    /// #54 review: an inner scope's orbit replay and the enclosing scope's
+    /// mirror both keep one orbit symmetric when the child writes both of its
+    /// ends — the inner last-write-wins picture is what the outer scope mirrors.
+    #[test]
+    fn symmetry_nested_scopes_keep_each_orbit_symmetric() {
+        // Outer x center 3.5 (cx2 = 7), inner x center 1.5 (cx2 = 3). The child
+        // writes (0, 0) F2 then (3, 0) C4; inner orbit {0, 3} ends C4, and the
+        // outer mirror copies that to {7, 4}.
+        let mut canvas = Canvas::new_empty(8, 1, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", Some(3.5), None).unwrap();
+        canvas.begin_symmetry("x", Some(1.5), None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(3, 0, "湖蓝")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        let codes = canvas.codes();
+        for x in [0, 3, 4, 7] {
+            assert_eq!(codes[x as usize], Some("C4"), "cell {x}");
+        }
+        assert_eq!(codes[1], None);
+        assert_eq!(codes[2], None);
+        assert_eq!(codes[5], None);
+        assert_eq!(codes[6], None);
+    }
+
+    /// #54 review: past twice the canvas area the capture log compacts to the
+    /// last write of every cell. The replayed picture is unchanged — only the
+    /// last value of (0, 0) can matter — so both orbit cells keep it.
+    #[test]
+    fn symmetry_compacts_a_long_capture_log_without_changing_the_picture() {
+        // 4×4 = 16 cells, so the log compacts once it passes 32 entries.
+        let mut canvas = Canvas::new_empty(4, 4, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        let mut updates = Vec::new();
+        for index in 0..40 {
+            let color = if index % 2 == 0 { "正红" } else { "湖蓝" };
+            updates.push(stamp(0, 0, color));
+        }
+        canvas.paint(&updates, BrushSize::One).unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        let codes = canvas.codes();
+        // The last update is C4 and the default center 1.5 maps 0 to 3.
+        assert_eq!(codes[0], Some("C4"));
+        assert_eq!(codes[3], Some("C4"));
+    }
+
+    /// #54 review: compaction drops every write except the last one per cell,
+    /// and the surviving writes keep their relative order so last-write-wins is
+    /// unchanged.
+    #[test]
+    fn symmetry_compaction_keeps_the_last_write_of_each_cell_in_order() {
+        let red = cell_from_index(0);
+        let blue = cell_from_index(1);
+        let mut writes = vec![
+            (0, 0, red),
+            (1, 0, blue),
+            (0, 0, blue),
+            (2, 0, red),
+            (1, 0, red),
+            (2, 0, blue),
+        ];
+        compact_symmetry_writes(&mut writes);
+        assert_eq!(writes, vec![(0, 0, blue), (1, 0, red), (2, 0, blue)]);
+    }
+
+    /// #70 (T7): `grid` and `sprite` inherit the symmetric semantics without
+    /// any per-primitive work: every mark the child matrix writes (and its
+    /// mirror) lands, `.` skips never write and therefore never mirror.
+    #[test]
+    fn symmetry_mirrors_grid_and_sprite_writes() {
+        let sprites = BTreeMap::from([("点".to_string(), sprite_def(&[("a", "纯黑")], &["a"]))]);
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint_grid(
+                0,
+                0,
+                &BTreeMap::from([("a".to_string(), "正红".to_string())]),
+                &[String::from("a.")],
+                1,
+                false,
+                false,
+            )
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas
+            .paint_sprite(&sprites, "点", 0, 1, 1, 0, false, false, &BTreeMap::new())
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 4);
+        // Hand-derived rows: `F2 · · · F2` / `H7 · · · H7` / `· · · · ·`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                None,
+                None,
+                None,
+                Some("F2"),
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+    }
+
+    /// #70 (T7): `polygon`, `rounded_rect` and `curve` closed fill inherit the
+    /// symmetric semantics too. The polygon and the radius-0 rounded rect carry
+    /// hand-derived footprints; the curve fill is checked against the spec rule
+    /// "the scope writes the child's footprint plus its mirror" using a second
+    /// run of the same child outside the scope as the reference footprint and
+    /// the hand-computed `cx2 - gx` mapping for the mirror half.
+    #[test]
+    fn symmetry_mirrors_polygon_rounded_rect_and_curve_fill_writes() {
+        // polygon: even-odd cell-center fill of the square (0,0)-(2,2) covers
+        // exactly the 2×2 cells (0..1, 0..1); the mirror lands at x 3..4.
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint_polygon(
+                &[(0, 0), (2, 0), (2, 2), (0, 2)],
+                "正红",
+                true,
+                BrushSize::One,
+            )
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 8);
+        // Hand-derived rows: `F2 F2 · F2 F2` / `F2 F2 · F2 F2` / `· · · · ·`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("F2"),
+                None,
+                Some("F2"),
+                Some("F2"),
+                Some("F2"),
+                Some("F2"),
+                None,
+                Some("F2"),
+                Some("F2"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+
+        // rounded_rect with radius 0 paints the plain filled rect cell for cell.
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint_rounded_rect(0, 0, 1, 1, 0, "纯黑", true, BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 8);
+        // Hand-derived rows: `H7 H7 · H7 H7` / `H7 H7 · H7 H7` / `· · · · ·`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                Some("H7"),
+                None,
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                None,
+                Some("H7"),
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+
+        // curve closed fill: the scope's result must be exactly the child's own
+        // footprint plus its hand-computed x-mirror at cx2 = 4.
+        let points = [(0, 0), (3, 1), (0, 2)];
+        let mut reference = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        reference
+            .paint_curve_fill(&points, "明黄", BrushSize::One)
+            .unwrap();
+        let footprint: Vec<(i32, i32)> = reference
+            .codes()
+            .iter()
+            .enumerate()
+            .filter(|(_, code)| code.is_some())
+            .map(|(index, _)| ((index % 5) as i32, (index / 5) as i32))
+            .collect();
+        assert!(!footprint.is_empty(), "the reference fill must cover cells");
+
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint_curve_fill(&points, "明黄", BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        let codes = canvas.codes();
+        for y in 0..3 {
+            for x in 0..5 {
+                let mirrored = footprint
+                    .iter()
+                    .any(|&(fx, fy)| (fx, fy) == (x, y) || (4 - fx, fy) == (x, y));
+                assert_eq!(
+                    codes[(y * 5 + x) as usize],
+                    if mirrored { Some("A4") } else { None },
+                    "cell ({x}, {y}) of the symmetric curve fill"
+                );
+            }
+        }
+    }
+
+    /// #70 (T7): `mirror` and `outline` compose with the scope like every other
+    /// child — the outline even sees the synced symmetric subject of the
+    /// earlier children, because the scope syncs after each child.
+    #[test]
+    fn symmetry_mirrors_mirror_and_outline_writes() {
+        // `mirror` copies (0, 0) to (3, 0) at center 1.5; the scope mirrors
+        // that write back to (1, 0).
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas
+            .mirror_region(
+                "horizontal",
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(1.5),
+                true,
+            )
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 4);
+        // Hand-derived rows: `F2 F2 · F2 F2` / `· · · · ·` / `· · · · ·`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("F2"),
+                None,
+                Some("F2"),
+                Some("F2"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+
+        // The outline runs after the grid child synced, so it rings the whole
+        // symmetric subject and its own ring cells mirror onto themselves.
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint_grid(
+                0,
+                1,
+                &BTreeMap::from([("a".to_string(), "正红".to_string())]),
+                &[String::from("a")],
+                1,
+                false,
+                false,
+            )
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas
+            .outline_region("纯黑", None, None, None, None, None, None)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 8);
+        // Hand-derived rows: `H7 · · · H7` / `F2 H7 · H7 F2` / `H7 · · · H7` —
+        // the two beads stay red and each ring cell sits on a bead's outer
+        // neighbour.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                Some("H7"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+            ]
+        );
+    }
+
+    /// #70 (T7): nested scopes compose their mirror maps — an inner `y` scope's
+    /// mirror writes are themselves mirrored by the outer `x` scope, so one
+    /// bead lands in all four quadrants.
+    #[test]
+    fn symmetry_scopes_nest_and_compose_their_mirror_maps() {
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas.begin_symmetry("y", None, None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 2);
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 4);
+        // Hand-derived rows: `H7 · · · H7` / `· · · · ·` / `H7 · · · H7`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+            ]
+        );
+    }
+
+    /// #70 (T7): an illegal axis or center rejects the scope before a single
+    /// write can be captured — the canvas stays untouched and later writes are
+    /// not mirrored by a half-open scope.
+    #[test]
+    fn symmetry_rejects_illegal_axes_and_centers() {
+        let mut canvas = Canvas::new_empty(4, 3, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes();
+
+        for axis in ["z", "", "horizontal", "xx"] {
+            let err = canvas
+                .begin_symmetry(axis, None, None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("axis 只能是 x、y 或 both"), "{axis}: {err}");
+        }
+        let err = canvas
+            .begin_symmetry("x", Some(0.25), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("center_x 必须是有限数值且为 0.5 的整数倍"),
+            "{err}"
+        );
+        let err = canvas
+            .begin_symmetry("y", None, Some(f64::NAN))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("center_y 必须是有限数值且为 0.5 的整数倍"),
+            "{err}"
+        );
+        let err = canvas
+            .begin_symmetry("x", Some(3.5), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("center_x 超出画布范围"), "{err}");
+        assert!(err.contains("0.0..=3"), "{err}");
+        let err = canvas
+            .begin_symmetry("x", None, Some(-0.5))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("center_y 超出画布范围"), "{err}");
+
+        // A rejected scope leaves nothing open: the next write is not mirrored.
+        canvas
+            .paint(&[stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 0);
+        let mut expected = before.to_vec();
+        expected[5] = Some("F2");
+        assert_eq!(canvas.codes(), expected);
     }
 }
