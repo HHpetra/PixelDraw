@@ -2,8 +2,9 @@ use rmcp::schemars;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-use crate::canvas::{COORD_MAX, COORD_MIN, MAX_POLYGON_POINTS, MAX_SIZE, PixelUpdate};
-use crate::shapes::grid_columns;
+use crate::canvas::{COORD_MAX, COORD_MIN, CanvasError, MAX_POLYGON_POINTS, MAX_SIZE, PixelUpdate};
+use crate::palette::{self, PaletteMode};
+use crate::shapes::{self, SpriteDef, grid_columns};
 
 pub(crate) const MAX_PIXEL_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_STAMPS: usize = 65_536;
@@ -24,7 +25,12 @@ pub(crate) const MAX_GRID_CELLS: usize = 16_384;
 /// Whole-batch `grid` budget: the non-skip marks of every `grid` in one
 /// `create_canvas` / `draw_batch` call sum to at most this many. A new layer of
 /// its own alongside the `pixels` byte / stamp budgets — the messages never mix.
+/// `sprite` placements share this budget, each counted at its template's
+/// non-skip total before `scale` expansion.
 pub(crate) const MAX_BATCH_GRID_UNITS: usize = 65_536;
+/// Upper bound on the request-scoped `sprites` template map of one
+/// `create_canvas` / `draw_batch` call (published as `maxProperties`).
+pub(crate) const MAX_SPRITES: usize = 64;
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -113,6 +119,10 @@ pub(crate) struct CreateCanvasRequest {
         extend("minItems" = 1, "maxItems" = MAX_BATCH_OPS)
     )]
     pub(crate) ops: Option<Vec<DrawOp>>,
+    /// 请求级 sprite 模板字典：模板名（非空、按原样精确匹配）→ {legend, rows}，最多 64 个。模板与 grid 共用字符解析规则（空白剔除、等宽校验、. 跳过、- 清为空格，不是 H2 白豆）；只在本次 create_canvas 调用内有效，不写入画布状态、不跨调用保留（ADR-0001），用 sprite op 摆放；未被引用的模板同样校验格式与颜色
+    #[serde(default)]
+    #[schemars(extend("maxProperties" = MAX_SPRITES))]
+    pub(crate) sprites: Option<BTreeMap<String, SpriteDef>>,
     /// 预览模式：pixel（8 倍 PNG）、grid（1px 网格线与 0 基坐标标注 PNG）或 none（只返回文本、不编码 PNG）。带 ops 时省略默认 pixel；未传 ops 且省略时只返回文本。
     #[serde(default)]
     #[schemars(with = "String", extend("enum" = ["pixel", "grid", "none"]))]
@@ -471,6 +481,40 @@ pub(crate) struct GridRequest {
     pub(crate) flip_y: bool,
 }
 
+/// The `sprite` payload of the `draw_batch` `sprite` op: place one named
+/// template from the request-scoped `sprites` dictionary (the op wraps this
+/// very struct). The template never outlives the call that defined it — the
+/// canvas stores no template state (ADR-0001).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SpriteRequest {
+    /// 模板名：必须与本次请求 sprites 中定义的某个模板名完全一致（按原样精确匹配）。模板只在当次 create_canvas / draw_batch 调用内有效，不写入画布状态、不跨调用保留
+    pub(crate) name: String,
+    /// 左上角 X（经变换、放大后摆放矩形的左上角）。几何坐标为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x: i32,
+    /// 左上角 Y。同 x 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y: i32,
+    /// 逐格放大倍数 1..=8，默认 1。变换顺序固定：先 rotate，再 flip_x/flip_y，最后 scale 以 (x, y) 为左上角把变换后的每格铺成 scale×scale 实心方块，越出画布的部分裁剪
+    #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [1, 2, 3, 4, 5, 6, 7, 8]))]
+    pub(crate) scale: Option<u32>,
+    /// 顺时针旋转角度：0（默认）、90、180、270 之一。变换顺序固定：先 rotate，再 flip_x/flip_y，最后 scale
+    #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [0, 90, 180, 270]))]
+    pub(crate) rotate: Option<u32>,
+    /// 左右翻转，默认 false；作用于旋转后的矩阵，在 rotate 之后、scale 之前生效
+    #[serde(default)]
+    pub(crate) flip_x: bool,
+    /// 上下翻转，默认 false；作用于旋转后的矩阵，与 flip_x 一同在 rotate 之后、scale 之前生效
+    #[serde(default)]
+    pub(crate) flip_y: bool,
+    /// 局部图例覆盖：与模板 legend 按同名键合并、op 侧优先，未覆盖的字符沿用模板映射。键必须恰好是单个字符，不得重定义 .（跳过）、- 或空白字符；值为规范化色号（当前色表的中文名或 MARD 色号）或 -（- 清为空格，不是 H2 白豆）
+    #[serde(default)]
+    pub(crate) legend: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PolygonRequest {
@@ -685,6 +729,8 @@ pub(crate) enum DrawOp {
     Curve(DrawCurveRequest),
     /// 字符点阵（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到规范化色号或 -；. 跳过不覆盖已有格子、- 清为空格（不是 H2 白豆）；先 flip_x/flip_y 翻转点阵，再以 (x, y) 为左上角按 scale×scale 实心方块展开写入并裁剪
     Grid(GridRequest),
+    /// 摆放 sprite 模板：name 引用本次请求 sprites 里定义的模板（模板只在当次调用内有效、不跨调用保留），以 (x, y) 为左上角写入。变换顺序固定：先 rotate（顺时针 0/90/180/270），再 flip_x/flip_y（作用于旋转后的矩阵），最后按 scale（1..=8）逐格铺成实心方块并裁剪；legend 为局部图例覆盖（与模板同名键合并、op 侧优先），. 跳过不覆盖、- 清为空格（不是 H2 白豆）
+    Sprite(SpriteRequest),
     /// 任意多边形：points 为 [x, y] 顶点列（3 到 1024 个，末点到首点自动闭合）；fill=true 按格心奇偶规则填充内部，fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边（描边可用 brush）
     Polygon(PolygonRequest),
     /// 圆角矩形：对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius；radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，超过短边一半自动钳位到短边一半（不报错）；大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）
@@ -711,6 +757,10 @@ pub(crate) struct DrawBatchRequest {
     // the runtime cap in `server.rs` (locked in `mod tests`).
     #[schemars(extend("minItems" = 1, "maxItems" = MAX_BATCH_OPS))]
     pub(crate) ops: Vec<DrawOp>,
+    /// 请求级 sprite 模板字典：模板名（非空、按原样精确匹配）→ {legend, rows}，最多 64 个。模板与 grid 共用字符解析规则（空白剔除、等宽校验、. 跳过、- 清为空格，不是 H2 白豆）；只在本次 draw_batch 调用内有效，不写入画布状态、不跨调用保留（ADR-0001），用 sprite op 摆放；未被引用的模板同样校验格式与颜色
+    #[serde(default)]
+    #[schemars(extend("maxProperties" = MAX_SPRITES))]
+    pub(crate) sprites: Option<BTreeMap<String, SpriteDef>>,
     /// 预览模式：pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。
     #[serde(default)]
     #[schemars(with = "String", extend("enum" = ["pixel", "grid", "none"]))]
@@ -822,8 +872,20 @@ pub(crate) enum BatchGridBudget {
         /// Widest stripped row of that `grid`, standing in for its column count.
         cols: usize,
     },
-    /// The non-skip marks of every `grid` in the batch exceed
-    /// [`MAX_BATCH_GRID_UNITS`].
+    /// One `sprites` template covers more than [`MAX_GRID_CELLS`] cells before
+    /// expansion and before any `sprite` placement scales it.
+    SingleTemplate {
+        /// Name of the oversized template.
+        name: String,
+        /// Row count of that template.
+        rows: usize,
+        /// Widest stripped row of that template, standing in for its column count.
+        cols: usize,
+    },
+    /// The non-skip marks of every `grid` and every `sprite` placement in the
+    /// batch exceed [`MAX_BATCH_GRID_UNITS`] — the two share one total, each
+    /// placement counted at its template's non-skip marks before `scale`
+    /// expansion.
     Units(usize),
 }
 
@@ -834,21 +896,31 @@ impl BatchGridBudget {
                 "grid 预算超限：单个 grid 展开前（行数×列数）不能超过 {MAX_GRID_CELLS} 格，第 {step} 步当前 {rows} 行 × {cols} 列 = {} 格。执行前整批拒绝，画布与 undo 历史不变。",
                 rows * cols
             ),
+            Self::SingleTemplate { name, rows, cols } => format!(
+                "grid 预算超限：单个 sprite 模板展开前（行数×列数）不能超过 {MAX_GRID_CELLS} 格，模板「{name}」当前 {rows} 行 × {cols} 列 = {} 格。执行前整批拒绝，画布与 undo 历史不变。",
+                rows * cols
+            ),
             Self::Units(total) => format!(
-                "grid 预算超限：单批所有 grid 的非跳过单元（非 `.` 字符）总数不能超过 {MAX_BATCH_GRID_UNITS}，当前 {total} 个。执行前整批拒绝，画布与 undo 历史不变。"
+                "grid 预算超限：单批所有 grid 与 sprite 摆放的非跳过单元（非 `.` 字符）总数不能超过 {MAX_BATCH_GRID_UNITS}，当前 {total} 个（每次 sprite 摆放按模板的非跳过单元数计，展开前、不含 scale 放大）。执行前整批拒绝，画布与 undo 历史不变。"
             ),
         }
     }
 }
 
-/// `draw_batch` pre-execution pass over its `grid` ops: enforce the per-grid
-/// expansion cap ([`MAX_GRID_CELLS`] covered cells before `scale` expansion)
-/// and the batch's non-skip total ([`MAX_BATCH_GRID_UNITS`]) before the first
-/// op runs. Rows are measured after the same ASCII-whitespace strip the parser
-/// applies: `.` marks count as covered cells against the per-grid cap and as
-/// skips against the batch total. A ragged matrix is counted at its widest row,
-/// so the budget can never undercount a matrix the parser rejects anyway.
-pub(crate) fn check_grid_budget(ops: &[DrawOp]) -> Result<(), BatchGridBudget> {
+/// `draw_batch` pre-execution pass over its `grid` and `sprite` ops plus the
+/// request's `sprites` templates: enforce the per-matrix expansion cap
+/// ([`MAX_GRID_CELLS`] covered cells before `scale` expansion — one `grid`, or
+/// one template regardless of how often it is placed) and the batch's shared
+/// non-skip total ([`MAX_BATCH_GRID_UNITS`]) before the first op runs. Rows are
+/// measured after the same ASCII-whitespace strip the parser applies: `.`
+/// marks count as covered cells against the per-matrix cap and as skips against
+/// the batch total, and one `sprite` placement counts its template's non-skip
+/// marks before `scale` expansion. A ragged matrix is counted at its widest
+/// row, so the budget can never undercount a matrix the parser rejects anyway.
+pub(crate) fn check_grid_budget(
+    ops: &[DrawOp],
+    sprites: &BTreeMap<String, SpriteDef>,
+) -> Result<(), BatchGridBudget> {
     // Pass 1: each `grid` alone must fit the expansion cap, reported in step
     // order.
     for (index, op) in ops.iter().enumerate() {
@@ -869,18 +941,107 @@ pub(crate) fn check_grid_budget(ops: &[DrawOp]) -> Result<(), BatchGridBudget> {
             });
         }
     }
-    // Pass 2: the non-skip marks of all `grid` ops together must fit the batch
-    // cap, short-circuiting on the op that crosses it.
+    // Pass 1b: every template — referenced or not — must fit the same
+    // expansion cap under its own name.
+    for (name, template) in sprites {
+        let cols = template
+            .rows
+            .iter()
+            .map(|row| grid_columns(row).len())
+            .max()
+            .unwrap_or(0);
+        let cells = template.rows.len().saturating_mul(cols);
+        if cells > MAX_GRID_CELLS {
+            return Err(BatchGridBudget::SingleTemplate {
+                name: name.clone(),
+                rows: template.rows.len(),
+                cols,
+            });
+        }
+    }
+    // Pass 2: the non-skip marks of all `grid` ops and all `sprite` placements
+    // together must fit the shared batch cap, short-circuiting on the op that
+    // crosses it. A placement of an undefined template contributes nothing here
+    // — its step is rejected by the aggregated pre-validation anyway.
     let mut units = 0usize;
     for op in ops {
-        let DrawOp::Grid(GridRequest { rows, .. }) = op else {
-            continue;
-        };
-        for row in rows {
-            units += grid_columns(row).iter().filter(|ch| **ch != '.').count();
+        match op {
+            DrawOp::Grid(GridRequest { rows, .. }) => {
+                for row in rows {
+                    units += grid_columns(row).iter().filter(|ch| **ch != '.').count();
+                }
+            }
+            DrawOp::Sprite(SpriteRequest { name, .. }) => {
+                if let Some(template) = sprites.get(name) {
+                    for row in &template.rows {
+                        units += grid_columns(row).iter().filter(|ch| **ch != '.').count();
+                    }
+                }
+            }
+            _ => continue,
         }
         if units > MAX_BATCH_GRID_UNITS {
             return Err(BatchGridBudget::Units(units));
+        }
+    }
+    Ok(())
+}
+
+/// Request-level validation of the `sprites` template dictionary, shared by
+/// `draw_batch` and `create_canvas`'s initial-`ops` path. It runs before any
+/// canvas work over every definition — referenced by a `sprite` step or not —
+/// so no malformed template survives as a silent error, and its answers are
+/// single request-level rejections like the budget ones (no step numbers).
+///
+/// `mode` is the locked palette the legend values must resolve against;
+/// both entry points hand it over whenever `sprites` is set, and an empty
+/// dictionary needs no palette at all.
+pub(crate) fn check_sprites(
+    sprites: &BTreeMap<String, SpriteDef>,
+    mode: Option<PaletteMode>,
+) -> Result<(), String> {
+    if sprites.is_empty() {
+        return Ok(());
+    }
+    let mode = mode.ok_or_else(|| {
+        "sprites 模板需要当前锁定色表才能校验，但调用方没有提供色表模式。".to_string()
+    })?;
+    if sprites.len() > MAX_SPRITES {
+        return Err(format!(
+            "sprites 模板不能超过 {MAX_SPRITES} 个，当前 {} 个。执行前整批拒绝，画布与 undo 历史不变。",
+            sprites.len()
+        ));
+    }
+    for (name, template) in sprites {
+        if name.trim().is_empty() {
+            return Err(
+                "sprites 模板名不能为空（也不能全为空白）。执行前整批拒绝，画布与 undo 历史不变。"
+                    .into(),
+            );
+        }
+        let legend = shapes::parse_grid_legend(&template.legend).map_err(|message| {
+            format!(
+                "sprites 模板「{name}」的 legend 非法：{message}执行前整批拒绝，画布与 undo 历史不变。"
+            )
+        })?;
+        shapes::parse_grid_rows(&template.rows, &legend).map_err(|message| {
+            format!(
+                "sprites 模板「{name}」的 rows 非法：{message}执行前整批拒绝，画布与 undo 历史不变。"
+            )
+        })?;
+        for value in template.legend.values() {
+            if value.trim() == "-" {
+                continue;
+            }
+            if palette::resolve_index(mode, value).is_none() {
+                let unknown = CanvasError::UnknownColor {
+                    color: value.clone(),
+                    mode,
+                };
+                return Err(format!(
+                    "sprites 模板「{name}」的 legend 颜色非法：{unknown}执行前整批拒绝，画布与 undo 历史不变。"
+                ));
+            }
         }
     }
     Ok(())
@@ -1383,8 +1544,8 @@ mod tests {
 
         // 128×128 = 16,384 covered cells is the per-grid cap; one column more
         // is rejected naming its step and its size.
-        assert!(check_grid_budget(&[grid(matrix(128, 128, 'a'))]).is_ok());
-        let err = check_grid_budget(&[grid(matrix(128, 129, 'a'))]).unwrap_err();
+        assert!(check_grid_budget(&[grid(matrix(128, 128, 'a'))], &BTreeMap::new()).is_ok());
+        let err = check_grid_budget(&[grid(matrix(128, 129, 'a'))], &BTreeMap::new()).unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -1405,8 +1566,9 @@ mod tests {
         // Four full 128×128 grids sum to exactly 65,536 non-skip marks; the
         // fifth crosses the batch cap.
         let full = || grid(matrix(128, 128, 'a'));
-        assert!(check_grid_budget(&[full(), full(), full(), full()]).is_ok());
-        let err = check_grid_budget(&[full(), full(), full(), full(), full()]).unwrap_err();
+        assert!(check_grid_budget(&[full(), full(), full(), full()], &BTreeMap::new()).is_ok());
+        let err = check_grid_budget(&[full(), full(), full(), full(), full()], &BTreeMap::new())
+            .unwrap_err();
         assert!(
             matches!(&err, BatchGridBudget::Units(total) if *total == MAX_BATCH_GRID_UNITS + 16_384),
             "{err:?}"
@@ -1423,7 +1585,197 @@ mod tests {
             rows[0] = "a".repeat(128);
             grid(rows)
         };
-        assert!(check_grid_budget(&[dotted(), dotted(), dotted(), dotted(), dotted()]).is_ok());
+        assert!(
+            check_grid_budget(
+                &[dotted(), dotted(), dotted(), dotted(), dotted()],
+                &BTreeMap::new()
+            )
+            .is_ok()
+        );
+    }
+
+    /// #65 (T2): every `sprites` template definition is validated at request
+    /// level — referenced by a `sprite` step or not — so no malformed template
+    /// survives as a silent error. Each rejection is one request-level message
+    /// (like the budget ones: no step numbers) naming the template, and an
+    /// illegal color carries the usual locked-palette candidates.
+    #[test]
+    fn sprite_template_definitions_are_validated_at_request_level() {
+        fn template(legend: &[(&str, &str)], rows: &[&str]) -> SpriteDef {
+            SpriteDef {
+                legend: legend
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+                rows: rows.iter().map(|row| row.to_string()).collect(),
+            }
+        }
+        fn named(name: &str, def: SpriteDef) -> BTreeMap<String, SpriteDef> {
+            BTreeMap::from([(name.to_string(), def)])
+        }
+        let mode = Some(PaletteMode::Colors24);
+
+        // A legal template passes (including a `-` legend value), and an empty
+        // dictionary needs no palette at all.
+        assert!(
+            check_sprites(
+                &named("t", template(&[("a", "纯黑"), ("b", "-")], &["ab", "ba"])),
+                mode
+            )
+            .is_ok()
+        );
+        assert!(check_sprites(&BTreeMap::new(), None).is_ok());
+
+        // Empty and whitespace-only template names are rejected.
+        for name in ["", "   "] {
+            let err =
+                check_sprites(&named(name, template(&[("a", "纯黑")], &["a"])), mode).unwrap_err();
+            assert!(err.contains("模板名"), "{err}");
+            assert!(err.contains("执行前整批拒绝"), "{err}");
+            assert!(!err.contains("第 1 步"), "{err}");
+        }
+
+        // The whole dictionary must fit the 64-template cap.
+        let many: BTreeMap<String, SpriteDef> = (0..=MAX_SPRITES)
+            .map(|index| (format!("t{index}"), template(&[("a", "纯黑")], &["a"])))
+            .collect();
+        let err = check_sprites(&many, mode).unwrap_err();
+        assert!(err.contains("64"), "{err}");
+        assert!(err.contains("65 个"), "{err}");
+
+        // Row problems name the template and the row position.
+        for (rows, phrase) in [(vec!["a", "aa"], "行宽不一致"), (vec!["a", " "], "空行")] {
+            let rows: Vec<&str> = rows;
+            let err =
+                check_sprites(&named("坏", template(&[("a", "纯黑")], &rows)), mode).unwrap_err();
+            assert!(err.contains("模板「坏」"), "{err}");
+            assert!(err.contains(phrase), "{err}");
+            assert!(err.contains("执行前整批拒绝"), "{err}");
+        }
+        let err = check_sprites(&named("空", template(&[("a", "纯黑")], &[])), mode).unwrap_err();
+        assert!(err.contains("rows 不能为空"), "{err}");
+        let err = check_sprites(&named("t", template(&[], &["z"])), mode).unwrap_err();
+        assert!(err.contains("未在 legend 中定义"), "{err}");
+
+        // Legend key problems are shared with `grid` verbatim.
+        for key in ["ab", ".", "-", " "] {
+            let err =
+                check_sprites(&named("t", template(&[(key, "纯黑")], &["a"])), mode).unwrap_err();
+            assert!(err.contains("legend 的键"), "{key}: {err}");
+        }
+
+        // An illegal legend color — in an unreferenced template like all of
+        // these — carries the closest candidates and no step number.
+        let err = check_sprites(&named("t", template(&[("a", "彩虹")], &["a"])), mode).unwrap_err();
+        assert!(err.contains("未知颜色「彩虹」"), "{err}");
+        assert!(err.contains("最接近的候选"), "{err}");
+        assert!(err.contains("执行前整批拒绝"), "{err}");
+        assert!(!err.contains("第 1 步"), "{err}");
+    }
+
+    /// #65 (T2): `sprite` placements draw from the `grid` budget — one shared
+    /// non-skip total per call, each placement counted at its template's
+    /// non-skip marks before `scale` expansion — and every template carries the
+    /// per-grid expansion cap under its own name. Exactly at the caps passes,
+    /// one unit more is rejected before execution with the grid/sprite budget's
+    /// own message (never a `pixels` one).
+    #[test]
+    fn sprite_placements_share_the_grid_budget_and_templates_carry_their_own_cap() {
+        fn template(rows: Vec<String>) -> SpriteDef {
+            SpriteDef {
+                legend: BTreeMap::new(),
+                rows,
+            }
+        }
+        fn sprite(name: &str) -> DrawOp {
+            DrawOp::Sprite(SpriteRequest {
+                name: name.to_string(),
+                x: 0,
+                y: 0,
+                scale: None,
+                rotate: None,
+                flip_x: false,
+                flip_y: false,
+                legend: BTreeMap::new(),
+            })
+        }
+        fn grid(rows: Vec<String>) -> DrawOp {
+            DrawOp::Grid(GridRequest {
+                x: 0,
+                y: 0,
+                legend: BTreeMap::new(),
+                rows,
+                scale: None,
+                flip_x: false,
+                flip_y: false,
+            })
+        }
+        fn matrix(rows: usize, cols: usize, fill: char) -> Vec<String> {
+            (0..rows).map(|_| fill.to_string().repeat(cols)).collect()
+        }
+
+        // One template above the expansion cap is rejected under its name,
+        // even with no op referencing it.
+        let big = BTreeMap::from([("big".to_string(), template(matrix(128, 129, 'a')))]);
+        let err = check_grid_budget(&[], &big).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                BatchGridBudget::SingleTemplate { name, rows: 128, cols: 129 } if name == "big"
+            ),
+            "{err:?}"
+        );
+        let message = err.message();
+        assert!(message.contains("16384"), "{message}");
+        assert!(message.contains("big"), "{message}");
+        assert!(message.contains("执行前整批拒绝"), "{message}");
+        assert!(!message.contains("pixels"), "{message}");
+
+        // 128×128 = 16,384 non-skip marks per placement: four placements are
+        // exactly at the shared 65,536 total, the fifth crosses it.
+        let full = BTreeMap::from([("full".to_string(), template(matrix(128, 128, 'a')))]);
+        assert!(check_grid_budget(&vec![sprite("full"); 4], &full).is_ok());
+        let err = check_grid_budget(&vec![sprite("full"); 5], &full).unwrap_err();
+        assert!(
+            matches!(&err, BatchGridBudget::Units(total) if *total == MAX_BATCH_GRID_UNITS + 16_384),
+            "{err:?}"
+        );
+        let message = err.message();
+        assert!(message.contains("非跳过单元"), "{message}");
+        assert!(message.contains("65536"), "{message}");
+        assert!(!message.contains("pixels"), "{message}");
+
+        // Grid marks and sprite placements draw from the same total.
+        let full_grid = || grid(matrix(128, 128, 'a'));
+        assert!(
+            check_grid_budget(
+                &[full_grid(), full_grid(), sprite("full"), sprite("full")],
+                &full
+            )
+            .is_ok()
+        );
+        let err = check_grid_budget(
+            &[
+                full_grid(),
+                full_grid(),
+                sprite("full"),
+                sprite("full"),
+                sprite("full"),
+            ],
+            &full,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, BatchGridBudget::Units(total) if *total == 5 * 16_384),
+            "{err:?}"
+        );
+
+        // `.` is a skip in a template too, and a placement whose name is
+        // undefined contributes no units here (its step is rejected by the
+        // aggregated pre-validation).
+        let dots = BTreeMap::from([("dots".to_string(), template(matrix(128, 128, '.')))]);
+        assert!(check_grid_budget(&vec![sprite("dots"); 5], &dots).is_ok());
+        assert!(check_grid_budget(&[sprite("ghost")], &BTreeMap::new()).is_ok());
     }
 
     /// Every single-tool request body rejects unknown fields instead of
@@ -1779,6 +2131,8 @@ mod tests {
             r#"{"type":"mirror","axis":"vertical","center":3.5,"x0":0,"y0":0,"x1":3,"y1":3,"skip_empty":false}"#,
             r#"{"type":"outline","color":"纯黑"}"#,
             r#"{"type":"outline","color":"-","connectivity":8,"background":"H2","x0":0,"y0":0,"x1":4,"y1":4}"#,
+            r#"{"type":"sprite","name":"心","x":0,"y":0}"#,
+            r#"{"type":"sprite","name":"心","x":1,"y":-2,"scale":2,"rotate":90,"flip_x":true,"flip_y":false,"legend":{"a":"纯黑"}}"#,
         ];
         for json in valid {
             assert!(serde_json::from_str::<DrawOp>(json).is_ok(), "{json}");
@@ -1826,6 +2180,10 @@ mod tests {
             // The outline keeps only its color/connectivity/background fields.
             r#"{"type":"outline","color":"纯黑","tolerance":2}"#,
             r#"{"type":"outline","color":"纯黑","connectivity":8,"border":1}"#,
+            // The sprite keeps only its named-template placement fields.
+            r#"{"type":"sprite","name":"心","x":0,"y":0,"rows":["a"]}"#,
+            r#"{"type":"sprite","name":"心","x":0,"y":0,"colour":"纯黑"}"#,
+            r#"{"type":"sprite","name":"心","x":0,"y":0,"rotation":90}"#,
         ];
         for json in bad {
             let err = serde_json::from_str::<DrawOp>(json)
@@ -1921,6 +2279,253 @@ mod tests {
             assert!(
                 description.contains("不是 H2 白豆"),
                 "{name}: {description}"
+            );
+        }
+    }
+
+    /// #65 (T2): `SpriteDef` is one request-scoped `sprites` template — the
+    /// same `legend` + `rows` pair `grid` parses — strict and machine-readable:
+    /// `legend` defaults to an empty table, `rows` needs at least one row, an
+    /// unknown field is rejected, and both field descriptions keep the
+    /// `- 清为空格（不是 H2 白豆）` wording.
+    #[test]
+    fn sprite_def_declares_the_template_legend_and_rows() {
+        let def: SpriteDef =
+            serde_json::from_str(r#"{"legend":{"a":"纯黑"},"rows":["a"]}"#).unwrap();
+        assert_eq!(def.legend.get("a").map(String::as_str), Some("纯黑"));
+        assert_eq!(def.rows, ["a".to_string()]);
+        let empty: SpriteDef = serde_json::from_str(r#"{"rows":[".-"]}"#).unwrap();
+        assert!(empty.legend.is_empty());
+
+        for json in [
+            r#"{"rows":["a"],"scale":2}"#,
+            r#"{"rows":["a"],"fill":true}"#,
+            r#"{"rows":["a"],"legend":{"a":"纯黑"},"colour":"纯黑"}"#,
+        ] {
+            let err = serde_json::from_str::<SpriteDef>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unknown field"), "{json}: {err}");
+        }
+        assert!(serde_json::from_str::<SpriteDef>(r#"{"legend":{"a":"纯黑"}}"#).is_err());
+        // An empty `rows` list parses like `grid`'s and is rejected by the
+        // runtime row check (locked with the request-level template checks).
+        assert!(serde_json::from_str::<SpriteDef>(r#"{"rows":[]}"#).is_ok());
+
+        let schema = serde_json::to_value(schemars::schema_for!(SpriteDef)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .map(|item| item.as_str().expect("required name"))
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["rows"], "{schema}");
+        let rows = &schema["properties"]["rows"];
+        assert_eq!(rows["items"]["type"], "string", "{rows}");
+        assert_eq!(rows["minItems"], 1, "{rows}");
+        let legend = &schema["properties"]["legend"];
+        assert_eq!(legend["additionalProperties"]["type"], "string", "{legend}");
+        for name in ["legend", "rows"] {
+            let description = schema["properties"][name]["description"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(!description.is_empty(), "{name}: {description}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{name}: {description}"
+            );
+            assert!(description.contains("- 清为空格"), "{name}: {description}");
+            assert!(
+                description.contains("不是 H2 白豆"),
+                "{name}: {description}"
+            );
+        }
+    }
+
+    /// #65 (T2): the `sprite` op payload is strict and machine-readable — the
+    /// template `name`, the signed anchor, the 1..=8 `scale` enum, the
+    /// clockwise `rotate` enum 0/90/180/270, the two flips and the `legend`
+    /// override table. The transform order (rotate → flip → scale) is part of
+    /// the wire contract and is spelled out in the field descriptions.
+    #[test]
+    fn sprite_declares_the_template_placement_fields_with_machine_readable_bounds() {
+        let op: DrawOp =
+            serde_json::from_str(r#"{"type":"sprite","name":"心","x":1,"y":-2}"#).unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::Sprite(SpriteRequest {
+                ref name,
+                x: 1,
+                y: -2,
+                scale: None,
+                rotate: None,
+                flip_x: false,
+                flip_y: false,
+                ref legend,
+            }) if name == "心" && legend.is_empty()
+        ));
+
+        let single = serde_json::from_value::<SpriteRequest>(serde_json::json!({
+            "name": "心", "x": 0, "y": 0, "colour": "纯黑"
+        }))
+        .unwrap_err()
+        .to_string();
+        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "sprite", "name": "心", "x": 0, "y": 0, "colour": "纯黑"
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(single.contains("unknown field"), "{single}");
+        assert_eq!(batch, single);
+
+        let schema = serde_json::to_value(schemars::schema_for!(SpriteRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        for name in ["x", "y"] {
+            let field = &schema["properties"][name];
+            assert_eq!(field["type"], "integer", "{name}: {field}");
+            assert_eq!(field["minimum"], COORD_MIN, "{name}: {field}");
+            assert_eq!(field["maximum"], COORD_MAX, "{name}: {field}");
+        }
+        let scale = &schema["properties"]["scale"];
+        assert_eq!(
+            scale["enum"],
+            serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8]),
+            "{scale}"
+        );
+        let rotate = &schema["properties"]["rotate"];
+        assert_eq!(
+            rotate["enum"],
+            serde_json::json!([0, 90, 180, 270]),
+            "{rotate}"
+        );
+        for name in ["flip_x", "flip_y"] {
+            assert_eq!(schema["properties"][name]["type"], "boolean", "{name}");
+        }
+        let legend = &schema["properties"]["legend"];
+        assert_eq!(legend["additionalProperties"]["type"], "string", "{legend}");
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .map(|item| item.as_str().expect("required name"))
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["name", "x", "y"], "{schema}");
+        for name in [
+            "name", "x", "y", "scale", "rotate", "flip_x", "flip_y", "legend",
+        ] {
+            let field = &schema["properties"][name];
+            let description = field["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{name}: {field}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{name}: {description}"
+            );
+        }
+        // The fixed transform order is documented: rotate (clockwise) first,
+        // then flip_x / flip_y over the rotated matrix, then the scale.
+        let rotate_description = schema["properties"]["rotate"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            rotate_description.contains("顺时针"),
+            "{rotate_description}"
+        );
+        assert!(
+            rotate_description.contains("先 rotate"),
+            "{rotate_description}"
+        );
+        assert!(
+            rotate_description.contains("最后 scale"),
+            "{rotate_description}"
+        );
+        let legend_description = schema["properties"]["legend"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            legend_description.contains("- 清为空格"),
+            "{legend_description}"
+        );
+        assert!(
+            legend_description.contains("不是 H2 白豆"),
+            "{legend_description}"
+        );
+    }
+
+    /// #65 (T2): `create_canvas` and `draw_batch` publish the request-scoped
+    /// `sprites` template map — at most 64 named `SpriteDef` entries, machine
+    /// readable as `maxProperties: 64` — and the description pins the
+    /// stateless rule: templates live only inside this one call and never
+    /// cross calls (ADR-0001).
+    #[test]
+    fn create_canvas_and_draw_batch_declare_the_request_scoped_sprites_map() {
+        let created: CreateCanvasRequest = serde_json::from_str(
+            r#"{"width":1,"height":1,"sprites":{"心":{"legend":{"a":"纯黑"},"rows":["a"]}}}"#,
+        )
+        .unwrap();
+        let sprites = created.sprites.unwrap();
+        assert_eq!(sprites.len(), 1);
+        assert_eq!(sprites["心"].rows, ["a".to_string()]);
+        let plain: CreateCanvasRequest = serde_json::from_str(r#"{"width":1,"height":1}"#).unwrap();
+        assert!(plain.sprites.is_none());
+        let batch: DrawBatchRequest =
+            serde_json::from_str(r#"{"ops":[{"type":"pixels","pixels":"0 0 纯黑"}],"sprites":{}}"#)
+                .unwrap();
+        assert!(batch.sprites.unwrap().is_empty());
+        for json in [
+            r#"{"width":1,"height":1,"sprites":[]}"#,
+            r#"{"width":1,"height":1,"sprite":{}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CreateCanvasRequest>(json).is_err(),
+                "{json}"
+            );
+        }
+        assert!(
+            serde_json::from_str::<DrawBatchRequest>(
+                r#"{"ops":[{"type":"pixels","pixels":"0 0 纯黑"}],"sprites":[]}"#
+            )
+            .is_err()
+        );
+
+        for (schema, owner) in [
+            (
+                serde_json::to_value(schemars::schema_for!(CreateCanvasRequest)).unwrap(),
+                "create_canvas",
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(DrawBatchRequest)).unwrap(),
+                "draw_batch",
+            ),
+        ] {
+            let sprites = &schema["properties"]["sprites"];
+            assert_eq!(
+                sprites["maxProperties"],
+                serde_json::json!(MAX_SPRITES),
+                "{owner}: {sprites}"
+            );
+            let description = sprites["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{owner}: {sprites}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{owner}: {description}"
+            );
+            assert!(description.contains("64"), "{owner}: {description}");
+            assert!(description.contains("不跨调用"), "{owner}: {description}");
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .map(|required| required.iter().all(|item| item != "sprites"))
+                    .unwrap_or(true),
+                "sprites must stay optional: {owner}"
             );
         }
     }
@@ -2245,7 +2850,7 @@ mod tests {
     fn draw_batch_schema_describes_every_operation_field() {
         let schema = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
         let variants = schema["oneOf"].as_array().expect("oneOf variants");
-        assert_eq!(variants.len(), 16, "{schema}");
+        assert_eq!(variants.len(), 17, "{schema}");
         let mut tags = Vec::new();
         for variant in variants {
             let description = variant["description"].as_str().unwrap_or_default();
@@ -2281,6 +2886,7 @@ mod tests {
                 "rect",
                 "replace_color",
                 "rounded_rect",
+                "sprite",
                 "triangle",
             ]
         );
@@ -2354,6 +2960,27 @@ mod tests {
         assert_eq!(
             grid_fields,
             ["flip_x", "flip_y", "legend", "rows", "scale", "x", "y"]
+        );
+        // #65 (T2): the `sprite` payload is frozen to the named-template
+        // placement contract — name, anchor, scale, clockwise rotate, the two
+        // flips and the legend override.
+        let sprite = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "sprite")
+            .expect("sprite variant");
+        let mut sprite_fields: Vec<&str> = sprite["properties"]
+            .as_object()
+            .expect("sprite properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        sprite_fields.sort_unstable();
+        assert_eq!(
+            sprite_fields,
+            [
+                "flip_x", "flip_y", "legend", "name", "rotate", "scale", "x", "y"
+            ]
         );
         // #66 (T3): the `polygon` payload is frozen to the vertex-list
         // contract — points, color, fill and the stroke brush.
@@ -2694,6 +3321,10 @@ mod tests {
         let plain: CreateCanvasRequest = serde_json::from_str(r#"{"width":1,"height":1}"#).unwrap();
         assert!(plain.ops.is_none());
         assert!(plain.preview.is_none());
+        // #65 (T2): `sprites` joins the request field set as an optional,
+        // request-scoped template map.
+        assert!(plain.sprites.is_none());
+        assert!(create["properties"]["sprites"].is_object(), "{create}");
         for json in [
             r#"{"width":1,"height":1,"preview":"png"}"#,
             r#"{"width":1,"height":1,"ops":[{"type":"pixels","pixels":"0 0 正红"}],"prevue":"pixel"}"#,
@@ -2724,6 +3355,10 @@ mod tests {
         let plain: DrawBatchRequest =
             serde_json::from_str(r#"{"ops":[{"type":"pixels","pixels":"0 0 正红"}]}"#).unwrap();
         assert!(plain.preview.is_none());
+        // #65 (T2): `sprites` joins the request field set as an optional,
+        // request-scoped template map.
+        assert!(plain.sprites.is_none());
+        assert!(batch["properties"]["sprites"].is_object(), "{batch}");
         let hidden: DrawBatchRequest = serde_json::from_str(
             r#"{"ops":[{"type":"pixels","pixels":"0 0 正红"}],"preview":"none"}"#,
         )

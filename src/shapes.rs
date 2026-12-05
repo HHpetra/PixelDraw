@@ -4,6 +4,9 @@
 
 use std::collections::BTreeMap;
 
+use rmcp::schemars;
+use serde::Deserialize;
+
 /// Integer Bresenham line. Same endpoints always cover the same pixels,
 /// regardless of draw direction (A→B equals reversed B→A).
 pub fn line_points(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
@@ -1182,6 +1185,23 @@ pub enum GridMark {
     Clear,
     /// A legend key the caller maps to a bead (or to `-`).
     Paint(char),
+}
+
+/// One request-scoped `sprites` template: the same `legend` + `rows` pair
+/// [`parse_grid_legend`] / [`parse_grid_rows`] parse for `grid`, named so the
+/// `sprite` op can place it repeatedly inside one call. Templates live only in
+/// the `create_canvas` / `draw_batch` request that defines them — never in the
+/// canvas state (ADR-0001) — and every definition is validated, referenced or
+/// not.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpriteDef {
+    /// 字符图例：把单字符映射到当前锁定色表的规范化色号（中文名或 MARD 色号）或 -（- 清为空格，不是 H2 白豆）。键必须恰好是单个字符，不得重定义 .（跳过）、- 或空白字符；省略则默认空表，rows 中只允许 .、- 与被剔除的空白
+    #[serde(default)]
+    pub legend: BTreeMap<String, String>,
+    /// 字符点阵行列表，非空；与 grid 共用解析：每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行剔除后的列数必须一致。. 固定跳过不覆盖已有格子；- 清为空格（不是 H2 白豆）；其余字符必须在 legend 中
+    #[schemars(extend("minItems" = 1))]
+    pub rows: Vec<String>,
 }
 
 /// Validate `grid` legend keys and keep their raw values for palette
