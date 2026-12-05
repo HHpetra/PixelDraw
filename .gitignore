@@ -2,8 +2,8 @@
 /output
 /.opencode/
 /.mimocode/
+/.workbuddy/
 /.env
 /.env.*
 *.pem
 *.key
-/测试1.jpg
