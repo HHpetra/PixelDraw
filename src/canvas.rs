@@ -176,7 +176,10 @@ pub struct RegionOutcome {
 }
 
 /// Maximum number of undo snapshots kept per canvas.
-pub const MAX_UNDO: usize = 64;
+///
+/// A one-way history for accidental strokes in one conversation round: pushing
+/// past the cap evicts the oldest step from the front.
+pub const MAX_UNDO: usize = 16;
 
 /// Result of [`Canvas::replace_color`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2306,6 +2309,37 @@ mod tests {
         assert!(matches!(canvas.undo(1), Err(CanvasError::EmptyUndo)));
     }
 
+    /// #57: the undo history keeps at most 16 steps and evicts the oldest step
+    /// on overflow. Reverts are one-directional and restore the previous grid
+    /// exactly, cell by cell.
+    #[test]
+    fn undo_keeps_at_most_16_steps_and_evicts_the_oldest() {
+        let mut canvas = Canvas::new(20, 1, PaletteMode::Colors221).unwrap();
+        for i in 0..17u32 {
+            canvas
+                .paint(&[stamp(i, 0, "正红")], BrushSize::One)
+                .unwrap();
+        }
+        // 17 recorded steps overflow the 16-step cap, so the oldest step — the
+        // blank canvas from before the first stamp — is evicted.
+        assert_eq!(canvas.undo_len(), 16);
+
+        // Reverting a few steps at a time restores each earlier grid exactly.
+        assert_eq!(canvas.undo(1).unwrap(), 15);
+        assert_eq!(canvas.codes()[16], Some("H2"));
+        assert_eq!(canvas.codes()[15], Some("F2"));
+        assert_eq!(canvas.undo(2).unwrap(), 13);
+        assert_eq!(canvas.codes()[14], Some("H2"));
+        assert_eq!(canvas.codes()[13], Some("F2"));
+
+        // The surviving history ends one stamp past the blank canvas; the
+        // evicted oldest step is unreachable and further undos report none.
+        assert_eq!(canvas.undo(13).unwrap(), 0);
+        assert_eq!(canvas.codes()[0], Some("F2"));
+        assert!(canvas.codes()[1..].iter().all(|code| *code == Some("H2")));
+        assert!(matches!(canvas.undo(1), Err(CanvasError::EmptyUndo)));
+    }
+
     #[test]
     fn redo_restores_the_undone_step_and_remembered_background() {
         let mut canvas = Canvas::new(4, 4, PaletteMode::Colors221).unwrap();
@@ -2552,7 +2586,7 @@ mod tests {
     fn fully_clipped_shapes_keep_the_oldest_step_of_a_full_history() {
         // 8×8 canvas: legal anchors whose every rasterized cell is outside.
         // This used to push a snapshot, evict the oldest step at the cap, and
-        // then drop the new one, leaving 63 steps where 64 were promised.
+        // then drop the new one, leaving one step fewer than the cap.
         let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
         let blank = canvas.codes().to_vec();
         paint_full_undo_history(&mut canvas);
@@ -2576,7 +2610,7 @@ mod tests {
         assert_eq!(canvas.undo_len(), MAX_UNDO);
         assert_eq!(canvas.codes(), full.as_slice());
 
-        // Every one of the 64 earlier steps is still reachable, so undoing all
+        // Every one of the earlier steps is still reachable, so undoing all
         // of them lands back on the blank canvas the history started from.
         canvas.undo(MAX_UNDO).unwrap();
         assert_eq!(canvas.codes(), blank.as_slice());
@@ -2707,7 +2741,7 @@ mod tests {
         assert_eq!(canvas.codes(), full.as_slice());
         assert_eq!(canvas.background_code(), Some("H2"));
 
-        // All 64 earlier steps survive, so undoing them lands on the blank
+        // All earlier steps survive, so undoing them lands on the blank
         // canvas the history started from.
         canvas.undo(MAX_UNDO).unwrap();
         assert_eq!(canvas.codes(), blank.as_slice());

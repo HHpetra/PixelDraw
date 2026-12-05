@@ -2000,10 +2000,10 @@ mod tests {
             assert_eq!(canvas.undo_len(), crate::canvas::MAX_UNDO);
         }
 
-        // The oldest snapshot is intact too: replaying all 64 steps lands on
+        // The oldest snapshot is intact too: replaying all 16 steps lands on
         // the blank canvas the history started from.
         server
-            .undo(Parameters(UndoRequest { steps: Some(64) }))
+            .undo(Parameters(UndoRequest { steps: Some(16) }))
             .await
             .unwrap();
         let guard = server.canvas.lock().unwrap();

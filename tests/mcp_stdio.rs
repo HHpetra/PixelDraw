@@ -989,8 +989,8 @@ fn stdio_batch_failure_keeps_a_full_undo_history_and_restores_cells() {
     );
     let blank = response_png(&created);
 
-    // One bead per step fills the 64-step undo history.
-    for i in 0..64u32 {
+    // One bead per step fills the 16-step undo history.
+    for i in 0..16u32 {
         id += 1;
         let x = i % 8;
         let y = i / 8;
@@ -1032,13 +1032,13 @@ fn stdio_batch_failure_keeps_a_full_undo_history_and_restores_cells() {
     assert_eq!(img.get_pixel(0, 0).0, [0xFC, 0x3D, 0x46, 255]);
     assert_eq!(img.get_pixel(8, 0).0, [0, 0, 0, 255]);
 
-    // All 64 earlier steps are still there: undoing them lands on the blank
+    // All 16 earlier steps are still there: undoing them lands on the blank
     // canvas the history started from, and no step is left.
     id += 1;
     let undone = process.request(
         id,
         "tools/call",
-        json!({"name":"undo","arguments":{"steps":64}}),
+        json!({"name":"undo","arguments":{"steps":16}}),
     );
     assert_eq!(response_png(&undone), blank);
     id += 1;
