@@ -232,6 +232,105 @@ impl FlipAxis {
     }
 }
 
+/// Maximum number of cells one [`Canvas::inspect`] region read-back may cover.
+///
+/// 32×32 = 1024 cells keeps one matrix read-back small enough that a single
+/// call cannot flood the caller's context with a whole 128×128 grid.
+pub const MAX_INSPECT_AREA: u32 = 1024;
+
+/// Result of [`Canvas::inspect`]: the read-only canvas summary and, when a
+/// region was given, that region's cells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectOutcome {
+    pub width: u32,
+    pub height: u32,
+    pub mode: PaletteMode,
+    /// `雪白（H2）` for a bead background, `空格` when none is set.
+    pub background: String,
+    /// Undo steps currently available.
+    pub undo_steps: usize,
+    /// Redo steps currently available.
+    pub redo_steps: usize,
+    /// Distinct canonical bead codes present on the canvas.
+    pub used_colors: usize,
+    /// Total beads placed; empty cells (空格) are not counted.
+    pub total_beads: usize,
+    /// `(code, count)` of every used color, in locked-palette order.
+    pub counts: Vec<(&'static str, usize)>,
+    /// The normalized region read-back, when one was requested.
+    pub region: Option<RegionMatrix>,
+}
+
+impl InspectOutcome {
+    /// Bounds a grid preview draws: the requested region, or the whole canvas.
+    pub fn preview_bounds(&self) -> [u32; 4] {
+        match &self.region {
+            Some(region) => region.bounds(),
+            None => [0, 0, self.width - 1, self.height - 1],
+        }
+    }
+}
+
+/// One region read-back of [`Canvas::inspect`]: normalized inclusive bounds and
+/// one canonical bead code per cell in row-major order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionMatrix {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    /// Row-major canonical bead codes; `None` is an empty cell (空格).
+    pub cells: Vec<Option<&'static str>>,
+}
+
+impl RegionMatrix {
+    pub fn width(&self) -> u32 {
+        self.x1 - self.x0 + 1
+    }
+
+    pub fn height(&self) -> u32 {
+        self.y1 - self.y0 + 1
+    }
+
+    /// Normalized inclusive bounds `[x0, y0, x1, y1]`.
+    pub fn bounds(&self) -> [u32; 4] {
+        [self.x0, self.y0, self.x1, self.y1]
+    }
+
+    /// Row/column-numbered matrix text: 0-based absolute coordinates on both
+    /// axes, one canonical bead code per cell and `-` for an empty cell (空格).
+    ///
+    /// Every field is right-aligned to one fixed width — canonical bead codes
+    /// are at most three characters and 0-based coordinates at most three
+    /// digits on a 128-cell canvas — so each code sits under its column number,
+    /// row labels line up on the left, and one column keeps the same character
+    /// offset in every row and every call.
+    pub fn matrix_text(&self) -> String {
+        const CELL_W: usize = 4;
+        let width = self.width() as usize;
+        let label_w = self.y1.to_string().len();
+        let mut lines = Vec::with_capacity(self.height() as usize + 1);
+        let mut header = " ".repeat(label_w + 1);
+        for x in self.x0..=self.x1 {
+            header.push_str(&format!("{x:>CELL_W$}"));
+        }
+        lines.push(header);
+        for row in 0..self.height() as usize {
+            let mut line = format!(
+                "{y:>label_w$} ",
+                y = self.y0 + row as u32,
+                label_w = label_w
+            );
+            for col in 0..width {
+                let code = self.cells[row * width + col].unwrap_or("-");
+                line.push_str(&format!("{code:>CELL_W$}"));
+            }
+            lines.push(line);
+        }
+        lines.join("\n")
+    }
+}
+
 /// One grid cell.
 ///
 /// `None` is an empty cell (空格, no bead). `Some(index + 1)` is the cell's entry
@@ -610,6 +709,90 @@ impl Canvas {
     /// Number of redo steps currently available.
     pub fn redo_len(&self) -> usize {
         self.redo.len()
+    }
+
+    /// Read-only report on the canvas, optionally covering one region.
+    ///
+    /// Nothing is written: cells, the remembered background color and both
+    /// history stacks are untouched, so the call is safe to repeat at any time.
+    /// The summary always covers the whole canvas: size, locked palette mode,
+    /// remembered background label, remaining undo/redo steps, used colors,
+    /// total beads (empty cells excluded) and per-code counts in locked-palette
+    /// order. The region's four coordinates are all-or-none — a partial set is
+    /// rejected — reversed endpoints normalize like the transplant tools, an
+    /// endpoint outside the canvas is rejected, and a region above
+    /// [`MAX_INSPECT_AREA`] cells is rejected with a shrink-the-range message.
+    pub fn inspect(
+        &self,
+        x0: Option<u32>,
+        y0: Option<u32>,
+        x1: Option<u32>,
+        y1: Option<u32>,
+    ) -> Result<InspectOutcome, CanvasError> {
+        let region = match (x0, y0, x1, y1) {
+            (None, None, None, None) => None,
+            (Some(x0), Some(y0), Some(x1), Some(y1)) => {
+                self.require_point(x0, y0)?;
+                self.require_point(x1, y1)?;
+                let (left, top, right, bottom) =
+                    shapes::rect_bounds(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+                let (sx0, sy0, sx1, sy1) = (left as u32, top as u32, right as u32, bottom as u32);
+                let area = u64::from(sx1 - sx0 + 1) * u64::from(sy1 - sy0 + 1);
+                if area > u64::from(MAX_INSPECT_AREA) {
+                    return Err(CanvasError::InvalidOp {
+                        message: format!(
+                            "区域 ({sx0},{sy0})-({sx1},{sy1}) 面积为 {area} 格，超过单次读回上限 {MAX_INSPECT_AREA} 格，请缩小范围后重试。"
+                        ),
+                    });
+                }
+                let width = self.width;
+                let cells = (sy0..=sy1)
+                    .flat_map(|y| (sx0..=sx1).map(move |x| (y * width + x) as usize))
+                    .map(|index| self.color_of(self.cells[index]).map(|color| color.code))
+                    .collect();
+                Some(RegionMatrix {
+                    x0: sx0,
+                    y0: sy0,
+                    x1: sx1,
+                    y1: sy1,
+                    cells,
+                })
+            }
+            _ => {
+                return Err(CanvasError::InvalidOp {
+                    message: "区域坐标 x0/y0/x1/y1 必须 4 个全给或全省略，省略时只返回整图概览；当前只给了一部分。"
+                        .into(),
+                });
+            }
+        };
+        let palette = self.mode.colors();
+        let mut per_color = vec![0usize; palette.len()];
+        let mut total_beads = 0usize;
+        for &cell in &self.cells {
+            if let Some(cell) = cell {
+                per_color[usize::from(u8::from(cell)) - 1] += 1;
+                total_beads += 1;
+            }
+        }
+        let counts: Vec<(&'static str, usize)> = palette
+            .iter()
+            .zip(per_color)
+            .filter(|(_, count)| *count > 0)
+            .map(|(color, count)| (color.code, count))
+            .collect();
+        let used_colors = counts.len();
+        Ok(InspectOutcome {
+            width: self.width,
+            height: self.height,
+            mode: self.mode,
+            background: self.background_label(),
+            undo_steps: self.undo.len(),
+            redo_steps: self.redo.len(),
+            used_colors,
+            total_beads,
+            counts,
+            region,
+        })
     }
 
     /// Begin an atomic multi-op drawing step.
@@ -5541,5 +5724,170 @@ mod tests {
             .unwrap();
         assert_eq!(filled, 64);
         assert_eq!(canvas.undo_len(), 1);
+    }
+
+    /// #50: `inspect` reports the canvas summary as observed state — size,
+    /// locked palette, remembered background label, remaining undo/redo steps,
+    /// used colors, total beads and per-code counts in locked-palette order
+    /// (H7 before F5 before B5 here, not alphabetical) — and reading it changes
+    /// nothing.
+    #[test]
+    fn inspect_reports_summary_counts_in_palette_order() {
+        let mut canvas = Canvas::new_empty(4, 3, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(
+                &[
+                    PixelUpdate {
+                        x: 0,
+                        y: 0,
+                        color: "中国红".into(),
+                    },
+                    PixelUpdate {
+                        x: 1,
+                        y: 0,
+                        color: "纯黑".into(),
+                    },
+                    PixelUpdate {
+                        x: 2,
+                        y: 0,
+                        color: "纯黑".into(),
+                    },
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        canvas
+            .paint(
+                &[PixelUpdate {
+                    x: 3,
+                    y: 2,
+                    color: "碧绿".into(),
+                }],
+                BrushSize::One,
+            )
+            .unwrap();
+        let before = canvas.codes();
+        let report = canvas.inspect(None, None, None, None).unwrap();
+        assert_eq!((report.width, report.height), (4, 3));
+        assert_eq!(report.mode, PaletteMode::Colors24);
+        assert_eq!(report.background, "空格");
+        assert_eq!(report.undo_steps, 2);
+        assert_eq!(report.redo_steps, 0);
+        assert_eq!(report.used_colors, 3);
+        assert_eq!(report.total_beads, 4);
+        assert_eq!(report.counts, [("H7", 2), ("F5", 1), ("B5", 1)]);
+        assert!(report.region.is_none());
+        assert_eq!(canvas.codes(), before);
+        assert_eq!(canvas.background_label(), "空格");
+        assert_eq!(canvas.undo_len(), 2);
+        assert_eq!(canvas.redo_len(), 0);
+    }
+
+    /// #50: the reported undo/redo steps follow the history without touching
+    /// it, and a bead background is reported with its name and code.
+    #[test]
+    fn inspect_reports_undo_redo_steps_and_the_background_label() {
+        let mut canvas = Canvas::new_with_color(3, 2, PaletteMode::Colors24, "明黄").unwrap();
+        canvas
+            .paint(
+                &[PixelUpdate {
+                    x: 0,
+                    y: 0,
+                    color: "纯黑".into(),
+                }],
+                BrushSize::One,
+            )
+            .unwrap();
+        canvas.undo(1).unwrap();
+        let report = canvas.inspect(None, None, None, None).unwrap();
+        assert_eq!(report.background, "明黄（A4）");
+        assert_eq!(report.undo_steps, 0);
+        assert_eq!(report.redo_steps, 1);
+        assert_eq!(report.used_colors, 1);
+        assert_eq!(report.total_beads, 6);
+        assert_eq!(report.counts, [("A4", 6)]);
+    }
+
+    /// #50: a region reads back as a row/column-numbered matrix of canonical
+    /// bead codes — 0-based absolute coordinates, `-` for an empty cell, fields
+    /// aligned so each code sits under its column number — and reversed
+    /// endpoints normalize to the same rectangle without touching the canvas.
+    #[test]
+    fn inspect_region_matrix_lines_up_rows_and_columns() {
+        let mut canvas = Canvas::new_empty(4, 3, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(
+                &[
+                    PixelUpdate {
+                        x: 1,
+                        y: 0,
+                        color: "H2".into(),
+                    },
+                    PixelUpdate {
+                        x: 3,
+                        y: 0,
+                        color: "E16".into(),
+                    },
+                    PixelUpdate {
+                        x: 2,
+                        y: 1,
+                        color: "H7".into(),
+                    },
+                    PixelUpdate {
+                        x: 1,
+                        y: 2,
+                        color: "E16".into(),
+                    },
+                    PixelUpdate {
+                        x: 2,
+                        y: 2,
+                        color: "H2".into(),
+                    },
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let before = canvas.codes();
+        let expected = "     1   2   3\n0   H2   - E16\n1    -  H7   -\n2  E16  H2   -";
+        let report = canvas.inspect(Some(1), Some(0), Some(3), Some(2)).unwrap();
+        let region = report.region.as_ref().unwrap();
+        assert_eq!((region.x0, region.y0, region.x1, region.y1), (1, 0, 3, 2));
+        assert_eq!(region.cells.len(), 9);
+        assert_eq!(region.matrix_text(), expected);
+        let reversed = canvas.inspect(Some(3), Some(2), Some(1), Some(0)).unwrap();
+        assert_eq!(
+            reversed.region.as_ref().unwrap().matrix_text(),
+            expected,
+            "reversed endpoints must normalize to the same matrix"
+        );
+        assert_eq!(canvas.codes(), before);
+    }
+
+    /// #50: region coordinates are all-or-none, both endpoints must be on the
+    /// canvas, and a read-back above the 1024-cell cap is rejected with a
+    /// shrink-the-range message while exactly 1024 cells stay legal.
+    #[test]
+    fn inspect_rejects_partial_regions_out_of_bounds_and_oversized_areas() {
+        let canvas = Canvas::new(40, 40, PaletteMode::Colors24).unwrap();
+        let err = canvas.inspect(Some(1), None, Some(2), None).unwrap_err();
+        assert!(matches!(err, CanvasError::InvalidOp { .. }), "{err}");
+        assert!(err.to_string().contains("必须 4 个全给或全省略"), "{err}");
+        let err = canvas
+            .inspect(Some(0), Some(0), Some(40), Some(39))
+            .unwrap_err();
+        assert!(matches!(err, CanvasError::OutOfBounds { .. }), "{err}");
+        // 33×32 = 1056 cells is over the cap; the message names the cap and
+        // asks for a smaller range.
+        let err = canvas
+            .inspect(Some(0), Some(0), Some(32), Some(31))
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("1024"), "{text}");
+        assert!(text.contains("缩小范围"), "{text}");
+        // A full 32×32 = 1024-cell read-back is still accepted.
+        let report = canvas
+            .inspect(Some(0), Some(0), Some(31), Some(31))
+            .unwrap();
+        assert_eq!(report.region.as_ref().unwrap().cells.len(), 1024);
     }
 }

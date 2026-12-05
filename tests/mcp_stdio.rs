@@ -186,6 +186,7 @@ fn stdio_draws_and_saves_outside_the_working_directory() {
             "fill_background",
             "flip_region",
             "flood_fill",
+            "inspect_canvas",
             "list_colors",
             "move_region",
             "redo",
@@ -720,7 +721,7 @@ fn stdio_move_region_changes_preview_and_pattern_codes() {
 
     let listed = process.request(2, "tools/list", json!({}));
     let tools = listed["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 22);
     let move_tool = tools
         .iter()
         .find(|tool| tool["name"] == "move_region")
@@ -2339,6 +2340,35 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
         "{flip_op}"
     );
 
+    // #50: `inspect_canvas` publishes the four optional region coordinates as
+    // 0..=127 integers and `grid_preview` as a boolean defaulting to `false`,
+    // all with Chinese field descriptions and strict fields.
+    let inspect = &tool(&listed, "inspect_canvas")["inputSchema"];
+    for name in ["x0", "y0", "x1", "y1"] {
+        let field = resolve(inspect, &inspect["properties"][name]);
+        assert_eq!(field["type"], "integer", "{name}: {field}");
+        assert_eq!(field["minimum"], 0, "{name}: {field}");
+        assert_eq!(field["maximum"], 127, "{name}: {field}");
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "{name}: {field}"
+        );
+        assert!(
+            inspect["required"]
+                .as_array()
+                .is_none_or(|items| items.iter().all(|item| item != name)),
+            "{name} must stay optional: {inspect}"
+        );
+    }
+    let grid_preview = resolve(inspect, &inspect["properties"]["grid_preview"]);
+    assert_eq!(grid_preview["type"], "boolean", "{grid_preview}");
+    assert_eq!(grid_preview["default"], false, "{grid_preview}");
+    assert!(
+        has_chinese(grid_preview["description"].as_str().unwrap_or_default()),
+        "{grid_preview}"
+    );
+    assert_eq!(inspect["additionalProperties"], false, "{inspect}");
+
     // `DrawOp` reuses the single-tool request structs, so the batch payloads
     // publish the same bounds and `draw_motif` keeps its untouched ranges.
     let variants = batch_ops(batch);
@@ -2409,12 +2439,12 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert!(text.contains("色表参数无效"), "{text}");
 }
 
-/// #41: all 20 request structs (21 tools on the wire — `move_region` and
+/// #41: all 21 request structs (22 tools on the wire — `move_region` and
 /// `copy_region` share one request struct but are separate tools) carry
-/// standard MCP Tool Annotations: `list_colors` is the single read-only tool,
-/// `create_canvas` / `fill_background` / `undo` / `redo` are destructive, every
-/// drawing and transplant tool is non-idempotent, and only `save_image` reaches
-/// outside the canvas.
+/// standard MCP Tool Annotations: `list_colors` and `inspect_canvas` are the
+/// read-only tools, `create_canvas` / `fill_background` / `undo` / `redo` are
+/// destructive, every drawing and transplant tool is non-idempotent, and only
+/// `save_image` reaches outside the canvas.
 #[test]
 fn stdio_every_tool_declares_standard_mcp_annotations() {
     let output = tempfile::tempdir().expect("output directory");
@@ -2422,9 +2452,10 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
     let listed = process.request(2, "tools/list", json!({}));
 
     // name, title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint
-    let expected: [(&str, &str, bool, bool, bool, bool); 21] = [
+    let expected: [(&str, &str, bool, bool, bool, bool); 22] = [
         ("create_canvas", "新建像素图纸", false, true, false, false),
         ("list_colors", "查询色表", true, false, true, false),
+        ("inspect_canvas", "只读画布检查", true, false, true, false),
         ("draw_pixels", "像素落点绘制", false, false, false, false),
         ("draw_line", "绘制直线", false, false, false, false),
         ("draw_rect", "绘制矩形", false, false, false, false),
@@ -2461,12 +2492,17 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         assert_eq!(annotations["openWorldHint"], open_world, "{name}");
     }
 
-    let read_only: Vec<_> = tools
+    let mut read_only: Vec<_> = tools
         .iter()
         .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
+        .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
-    assert_eq!(read_only.len(), 1, "{read_only:?}");
-    assert_eq!(read_only[0]["name"], "list_colors");
+    read_only.sort_unstable();
+    assert_eq!(
+        read_only,
+        ["inspect_canvas", "list_colors"],
+        "{read_only:?}"
+    );
     let open_world: Vec<_> = tools
         .iter()
         .filter(|tool| tool["annotations"]["openWorldHint"] == true)
@@ -2490,7 +2526,11 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
     idempotent.sort_unstable();
-    assert_eq!(idempotent, ["list_colors"], "{idempotent:?}");
+    assert_eq!(
+        idempotent,
+        ["inspect_canvas", "list_colors"],
+        "{idempotent:?}"
+    );
 }
 
 /// A typo'd or retired parameter must fail the whole single-tool call with an
@@ -2528,6 +2568,11 @@ fn stdio_single_tools_reject_unknown_fields_without_touching_the_canvas() {
             "bg_color",
         ),
         ("list_colors", json!({"format":"hex"}), "format"),
+        (
+            "inspect_canvas",
+            json!({"grid_preview":true,"grid":true}),
+            "grid",
+        ),
         (
             "draw_pixels",
             json!({"pixels":"1 0 正红","width":2}),
@@ -4092,4 +4137,183 @@ fn explicit_output_dir_lands_exports_without_touching_the_working_directory() {
         0,
         "the working directory stays untouched"
     );
+}
+
+/// #50: `inspect_canvas` over the wire: the summary text reports the canvas
+/// size, the locked palette mode, the remembered background label, the
+/// remaining undo/redo steps, the used-color count, the total bead count and
+/// the `code: count` list in locked-palette order; a region adds the
+/// row/column-numbered canonical bead-code matrix with `-` for empty cells; a
+/// partial region and a region over 1024 cells are tool errors naming the
+/// rule; `grid_preview: true` returns a valid labeled-grid PNG; and every call
+/// — successful or rejected — leaves the canvas, the background and the
+/// undo/redo history byte-for-byte unchanged.
+#[test]
+fn stdio_inspect_canvas_reports_the_summary_the_matrix_and_a_grid_preview() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+    let description = tool(&listed, "inspect_canvas")["description"]
+        .as_str()
+        .expect("inspect_canvas description")
+        .to_string();
+    assert!(description.contains("只读"), "{description}");
+    assert!(description.contains("grid_preview"), "{description}");
+    assert!(description.contains("1024"), "{description}");
+
+    process.request(
+        3,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":40,"height":32,"palette":"24","background":"empty"}}),
+    );
+    let mut id = 4u64;
+    for pixels in ["0 0 纯黑 1 0 纯黑 2 0 中国红", "5 4 碧绿", "0 4 明黄"] {
+        let response = process.request(
+            id,
+            "tools/call",
+            json!({"name":"draw_pixels","arguments":{"pixels":pixels}}),
+        );
+        id += 1;
+        assert_ne!(response["isError"], true, "{response}");
+    }
+    let undone = process.request(
+        id,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":1}}),
+    );
+    id += 1;
+    assert_ne!(undone["isError"], true, "{undone}");
+
+    // A byte-exact snapshot of the exported canvas: the read-only calls below
+    // must leave the picture — and the history the summary reports — untouched.
+    let before = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"before-inspect","output":"pixel"}}),
+    );
+    id += 1;
+    let before_png = tool_png(&before);
+
+    let summary = "画布 40x32，色表 24（已锁定），背景色 空格，可撤回 2 步、可重做 1 步，已用颜色 3 种、豆子共 4 颗。\n颜色计数（按色表顺序）：H7: 2、F5: 1、B5: 1";
+    let inspected = process.request(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{}}),
+    );
+    id += 1;
+    assert_ne!(inspected["isError"], true, "{inspected}");
+    assert_eq!(inspected["content"][0]["text"].as_str().unwrap(), summary);
+    assert_eq!(
+        inspected["content"].as_array().unwrap().len(),
+        1,
+        "no preview without grid_preview: {inspected}"
+    );
+
+    // Reversed endpoints normalize to the same numbered matrix.
+    let region = process.request(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{"x0":2,"y0":2,"x1":0,"y1":0}}),
+    );
+    id += 1;
+    assert_ne!(region["isError"], true, "{region}");
+    assert_eq!(
+        region["content"][0]["text"].as_str().unwrap(),
+        concat!(
+            "画布 40x32，色表 24（已锁定），背景色 空格，可撤回 2 步、可重做 1 步，已用颜色 3 种、豆子共 4 颗。\n",
+            "颜色计数（按色表顺序）：H7: 2、F5: 1、B5: 1\n",
+            "区域 (0,0)-(2,2) 逐格色号（0 基坐标、含端点、空格为 -）：\n",
+            "     0   1   2\n",
+            "0   H7  H7  F5\n",
+            "1    -   -   -\n",
+            "2    -   -   -"
+        )
+    );
+
+    // A partial region is a tool error; an over-cap region names the 1024-cell
+    // cap and asks for a smaller range; exactly 1024 cells stays legal.
+    let response = process.exchange(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{"x0":1}}),
+    );
+    id += 1;
+    assert!(tool_failed(&response), "{response}");
+    assert!(
+        failure_text(&response).contains("必须 4 个全给或全省略"),
+        "{response}"
+    );
+    let response = process.exchange(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{"x0":0,"y0":0,"x1":32,"y1":31}}),
+    );
+    id += 1;
+    assert!(tool_failed(&response), "{response}");
+    let text = failure_text(&response);
+    assert!(text.contains("1024"), "{text}");
+    assert!(text.contains("缩小范围"), "{text}");
+    let capped = process.request(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{"x0":0,"y0":0,"x1":31,"y1":31}}),
+    );
+    id += 1;
+    assert_ne!(capped["isError"], true, "{capped}");
+
+    // `grid_preview: true` attaches a valid PNG: the labeled 1px grid of the
+    // requested region (two 16px cells plus three 1px lines, 28/20 label
+    // margins) and of the whole canvas.
+    let preview = process.request(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{"x0":0,"y0":0,"x1":1,"y1":1,"grid_preview":true}}),
+    );
+    id += 1;
+    let png = tool_png(&preview);
+    let image =
+        image::load_from_memory_with_format(&png, image::ImageFormat::Png).expect("valid PNG");
+    assert_eq!((image.width(), image.height()), (63, 55));
+    let whole = process.request(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{"grid_preview":true}}),
+    );
+    id += 1;
+    let image = image::load_from_memory_with_format(&tool_png(&whole), image::ImageFormat::Png)
+        .expect("valid PNG");
+    assert_eq!((image.width(), image.height()), (709, 565));
+
+    // Pure read-only: the same summary, the same exported bytes and exactly
+    // the same two undo steps (and one redo step) as before the inspections.
+    let after = process.request(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{}}),
+    );
+    id += 1;
+    assert_eq!(after["content"][0]["text"].as_str().unwrap(), summary);
+    let saved = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"after-inspect","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(tool_png(&saved), before_png);
+    let undone = process.request(
+        id,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":3}}),
+    );
+    id += 1;
+    assert_ne!(undone["isError"], true, "{undone}");
+    assert!(
+        undone["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("已撤回 2 步"),
+        "{undone}"
+    );
+    let empty = process.exchange(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
 }

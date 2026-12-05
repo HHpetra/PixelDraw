@@ -364,6 +364,33 @@ pub(crate) struct RegionRequest {
     pub(crate) ty: Option<i32>,
 }
 
+/// The read-only `inspect_canvas` request: an optional inclusive region and the
+/// grid-preview toggle.
+#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InspectCanvasRequest {
+    /// 可选区域起点 X，0 基坐标、含端点。x0/y0/x1/y1 必须 4 个全给或全省略（部分给出报错），省略时只返回整图概览；反序端点自动归一化。范围 0..=127，面积最多 1024 格，超限报错并提示缩小范围
+    #[serde(default)]
+    #[schemars(with = "u32", range(min = 0, max = MAX_SIZE - 1))]
+    pub(crate) x0: Option<u32>,
+    /// 可选区域起点 Y。与 x0/x1/y1 同时给出或同时省略
+    #[serde(default)]
+    #[schemars(with = "u32", range(min = 0, max = MAX_SIZE - 1))]
+    pub(crate) y0: Option<u32>,
+    /// 可选区域终点 X。与 x0/y0/y1 同时给出或同时省略
+    #[serde(default)]
+    #[schemars(with = "u32", range(min = 0, max = MAX_SIZE - 1))]
+    pub(crate) x1: Option<u32>,
+    /// 可选区域终点 Y。与 x0/y0/x1 同时给出或同时省略
+    #[serde(default)]
+    #[schemars(with = "u32", range(min = 0, max = MAX_SIZE - 1))]
+    pub(crate) y1: Option<u32>,
+    /// 是否附加带 1px 细网格线与外围 0 基坐标标注的 PNG 预览，默认 false。给定区域时预览该区域并标注绝对坐标，省略时预览全图；只供查看，不影响普通绘制预览与 save_image 导出
+    #[serde(default)]
+    #[schemars(extend("default" = false))]
+    pub(crate) grid_preview: bool,
+}
+
 /// One drawing step inside `draw_batch`. Discriminated by `type`.
 // Each variant wraps the matching single-tool request struct, so a drawing
 // operation's parameter set is declared exactly once and the two layers can
@@ -1296,6 +1323,14 @@ mod tests {
             r#"{"x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2}"#,
             &[r#"{"x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2,"offset_x":1}"#],
         );
+        assert_strict::<InspectCanvasRequest>(
+            "inspect_canvas",
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"grid_preview":true}"#,
+            &[
+                r#"{"x0":0,"grid":true}"#,
+                r#"{"grid_preview":true,"preview":true}"#,
+            ],
+        );
         assert_strict::<SaveImageRequest>(
             "save_image",
             r#"{"filename":"cat.png","output":"both"}"#,
@@ -1627,6 +1662,70 @@ mod tests {
             owner["properties"]["axis"]["enum"],
             serde_json::json!(["horizontal", "vertical"]),
             "{owner}"
+        );
+    }
+
+    /// #50: `InspectCanvasRequest` takes the optional all-or-none region and
+    /// the `grid_preview` toggle (default `false`), keeps
+    /// `deny_unknown_fields`, and the JSON Schema publishes Chinese field
+    /// descriptions with 0..=127 region coordinates and the boolean default.
+    #[test]
+    fn inspect_canvas_declares_the_optional_region_and_grid_preview() {
+        let request: InspectCanvasRequest =
+            serde_json::from_str(r#"{"x0":0,"y0":1,"x1":2,"y1":3,"grid_preview":true}"#).unwrap();
+        assert_eq!(
+            (request.x0, request.y0, request.x1, request.y1),
+            (Some(0), Some(1), Some(2), Some(3))
+        );
+        assert!(request.grid_preview);
+        let request: InspectCanvasRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(
+            (request.x0, request.y0, request.x1, request.y1),
+            (None, None, None, None)
+        );
+        assert!(!request.grid_preview);
+        for json in [
+            r#"{"x0":0,"left":0}"#,
+            r#"{"grid_preview":true,"preview":true}"#,
+            r#"{"grid":true}"#,
+        ] {
+            let err = serde_json::from_str::<InspectCanvasRequest>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unknown field"), "{json}: {err}");
+        }
+
+        let schema = serde_json::to_value(schemars::schema_for!(InspectCanvasRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let required = schema.get("required").and_then(|value| value.as_array());
+        assert!(
+            required.is_none_or(Vec::is_empty),
+            "every inspect_canvas field is optional: {schema}"
+        );
+        for name in ["x0", "y0", "x1", "y1"] {
+            let field = &schema["properties"][name];
+            assert_eq!(field["type"], "integer", "{name}: {field}");
+            assert_eq!(field["minimum"], 0, "{name}: {field}");
+            assert_eq!(field["maximum"], 127, "{name}: {field}");
+            let description = field["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{name}: {field}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{description}"
+            );
+        }
+        let grid = &schema["properties"]["grid_preview"];
+        assert_eq!(grid["type"], "boolean", "{grid}");
+        assert_eq!(grid["default"], false, "{grid}");
+        let description = grid["description"].as_str().unwrap_or_default();
+        assert!(!description.is_empty(), "{grid}");
+        assert!(
+            description
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "{description}"
         );
     }
 
