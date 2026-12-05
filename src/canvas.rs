@@ -225,7 +225,7 @@ pub struct ReplaceOutcome {
     pub y1: u32,
 }
 
-/// Result of [`Canvas::paint_grid`].
+/// Result of [`Canvas::paint_grid`] and [`Canvas::paint_sprite`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridOutcome {
     /// Distinct canvas cells written; blocks clipped away are not counted.
@@ -1334,24 +1334,152 @@ impl Canvas {
         }
         let marks = shapes::parse_grid_rows(rows, &legend)
             .map_err(|message| CanvasError::InvalidOp { message })?;
+        let marks = Self::transform_grid_marks(marks, 0, flip_x, flip_y);
+        Ok(self.stamp_grid_marks(x, y, &marks, &beads, scale))
+    }
+
+    /// Stamp one named template from the caller's request-scoped `sprites`
+    /// dictionary with `(x, y)` as the placement's top-left anchor.
+    ///
+    /// ADR-0001: the dictionary is a parameter of the call, never canvas state,
+    /// so a template cannot outlive the `create_canvas` / `draw_batch` request
+    /// that defined it — the next call must pass its templates again. The
+    /// template's `rows` parse exactly like `grid`
+    /// ([`shapes::parse_grid_legend`] / [`shapes::parse_grid_rows`]), and the
+    /// op-side `legend` merges over the template's table (the op side wins per
+    /// key, every other character keeps the template mapping).
+    ///
+    /// The transform order is fixed and published on the wire: `rotate`
+    /// clockwise in quarter turns first, then `flip_x` / `flip_y` over the
+    /// rotated matrix, then the `scale × scale` expansion anchored at `(x, y)`
+    /// with everything past the canvas edges clipped away.
+    ///
+    /// Stamp semantics like [`Self::paint_grid`]: requested/written counts, one
+    /// undo step for cells actually reached and no snapshot when nothing can
+    /// reach the canvas.
+    #[allow(clippy::too_many_arguments)] // Parameters mirror the drawing tool parameters.
+    pub fn paint_sprite(
+        &mut self,
+        sprites: &BTreeMap<String, shapes::SpriteDef>,
+        name: &str,
+        x: i32,
+        y: i32,
+        scale: u32,
+        rotate: u32,
+        flip_x: bool,
+        flip_y: bool,
+        legend: &BTreeMap<String, String>,
+    ) -> Result<GridOutcome, CanvasError> {
+        require_geometry_coord(x, y)?;
+        if !(1..=8).contains(&scale) {
+            return Err(CanvasError::InvalidOp {
+                message: format!("sprite 的 scale 必须是 1 到 8 的整数，当前 {scale}。"),
+            });
+        }
+        if !matches!(rotate, 0 | 90 | 180 | 270) {
+            return Err(CanvasError::InvalidOp {
+                message: format!(
+                    "sprite 的 rotate 只能是 0、90、180、270（顺时针），当前 {rotate}。"
+                ),
+            });
+        }
+        let template = sprites
+            .get(name)
+            .ok_or_else(|| CanvasError::InvalidOp {
+                message: format!(
+                    "sprite 引用了未定义的模板名「{name}」。sprites 模板只在当次 create_canvas / draw_batch 调用内有效，不跨调用保留；请在本次请求的 sprites 中定义。"
+                ),
+            })?;
+        let mut merged = template.legend.clone();
+        for (key, value) in legend {
+            merged.insert(key.clone(), value.clone());
+        }
+        let legend = shapes::parse_grid_legend(&merged)
+            .map_err(|message| CanvasError::InvalidOp { message })?;
+        let mut beads = BTreeMap::new();
+        for (&key, value) in &legend {
+            beads.insert(key, self.resolve_optional_cell(value)?);
+        }
+        let marks = shapes::parse_grid_rows(&template.rows, &legend)
+            .map_err(|message| CanvasError::InvalidOp { message })?;
+        let marks = Self::transform_grid_marks(marks, rotate, flip_x, flip_y);
+        Ok(self.stamp_grid_marks(x, y, &marks, &beads, scale))
+    }
+
+    /// The fixed `sprite` transform: `rotate` clockwise in quarter turns first
+    /// (90 maps `(r, c)` to `(c, h-1-r)`, 270 to `(w-1-c, r)`), then `flip_x` /
+    /// `flip_y` over the rotated matrix. The `scale` expansion is not part of
+    /// this step — it happens in [`Self::stamp_grid_marks`].
+    fn transform_grid_marks(
+        marks: Vec<Vec<shapes::GridMark>>,
+        rotate: u32,
+        flip_x: bool,
+        flip_y: bool,
+    ) -> Vec<Vec<shapes::GridMark>> {
         let height = marks.len();
         let width = marks.first().map_or(0, Vec::len);
-        let source = |row: usize, col: usize| {
-            (
-                if flip_y { height - 1 - row } else { row },
-                if flip_x { width - 1 - col } else { col },
-            )
+        let mut out = match rotate {
+            90 => {
+                let mut out = vec![vec![shapes::GridMark::Skip; height]; width];
+                for (row, columns) in marks.iter().enumerate() {
+                    for (column, &mark) in columns.iter().enumerate() {
+                        out[column][height - 1 - row] = mark;
+                    }
+                }
+                out
+            }
+            180 => {
+                let mut out = vec![vec![shapes::GridMark::Skip; width]; height];
+                for (row, columns) in marks.iter().enumerate() {
+                    for (column, &mark) in columns.iter().enumerate() {
+                        out[height - 1 - row][width - 1 - column] = mark;
+                    }
+                }
+                out
+            }
+            270 => {
+                let mut out = vec![vec![shapes::GridMark::Skip; height]; width];
+                for (row, columns) in marks.iter().enumerate() {
+                    for (column, &mark) in columns.iter().enumerate() {
+                        out[width - 1 - column][row] = mark;
+                    }
+                }
+                out
+            }
+            _ => marks,
         };
+        if flip_x {
+            for row in &mut out {
+                row.reverse();
+            }
+        }
+        if flip_y {
+            out.reverse();
+        }
+        out
+    }
+
+    /// Stamp one parsed, already-transformed mark matrix with `(x, y)` as its
+    /// top-left anchor, each mark expanding into a `scale × scale` solid block
+    /// clipped at the canvas edges. Shared by [`Self::paint_grid`] and
+    /// [`Self::paint_sprite`].
+    fn stamp_grid_marks(
+        &mut self,
+        x: i32,
+        y: i32,
+        marks: &[Vec<shapes::GridMark>],
+        beads: &BTreeMap<char, Cell>,
+        scale: u32,
+    ) -> GridOutcome {
         // Count the marks that asked for a write and hit-test their blocks
         // first: a matrix that cannot reach the canvas returns without taking a
         // snapshot, so it records no step and cannot evict the oldest one when
         // the history is full.
         let mut requested = 0usize;
         let mut hits_canvas = false;
-        for row in 0..height {
-            for col in 0..width {
-                let (source_row, source_col) = source(row, col);
-                if matches!(marks[source_row][source_col], shapes::GridMark::Skip) {
+        for (row, columns) in marks.iter().enumerate() {
+            for (col, mark) in columns.iter().enumerate() {
+                if matches!(mark, shapes::GridMark::Skip) {
                     continue;
                 }
                 requested += 1;
@@ -1361,21 +1489,20 @@ impl Canvas {
             }
         }
         if !hits_canvas {
-            return Ok(GridOutcome {
+            return GridOutcome {
                 written: 0,
                 requested,
-            });
+            };
         }
         let snapshot = self.undo_snapshot();
         let mut touched = vec![false; self.cells.len()];
         let mut written = 0usize;
-        for row in 0..height {
-            for col in 0..width {
-                let (source_row, source_col) = source(row, col);
-                let cell = match marks[source_row][source_col] {
+        for (row, columns) in marks.iter().enumerate() {
+            for (col, mark) in columns.iter().enumerate() {
+                let cell = match mark {
                     shapes::GridMark::Skip => continue,
                     shapes::GridMark::Clear => None,
-                    shapes::GridMark::Paint(key) => beads[&key],
+                    shapes::GridMark::Paint(key) => beads[key],
                 };
                 let px = x + (col as i32) * (scale as i32);
                 let py = y + (row as i32) * (scale as i32);
@@ -1386,7 +1513,7 @@ impl Canvas {
         if written > 0 {
             self.commit_undo(snapshot);
         }
-        Ok(GridOutcome { written, requested })
+        GridOutcome { written, requested }
     }
 
     /// 4-connected flood fill replacing the seed bead code (or empty cells).
@@ -6331,6 +6458,261 @@ mod tests {
         assert_eq!(canvas.codes(), [Some("H7"), None, None, None]);
         canvas.undo(1).unwrap();
         assert_eq!(canvas.codes(), [None, None, None, None]);
+    }
+
+    /// One `sprites` template: a `grid` legend + rows pair under a name.
+    fn sprite_def(legend: &[(&str, &str)], rows: &[&str]) -> shapes::SpriteDef {
+        shapes::SpriteDef {
+            legend: legend
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            rows: rows.iter().map(|row| row.to_string()).collect(),
+        }
+    }
+
+    /// #65 (T2): `sprite` stamps a named template from the caller's dictionary
+    /// with `(x, y)` as the placement's top-left anchor, and one call may place
+    /// the same template several times at different anchors. Marks outside the
+    /// canvas clip away while still counting as requested.
+    #[test]
+    fn sprite_stamps_the_named_template_at_the_anchor() {
+        let sprites = BTreeMap::from([(
+            "ab".to_string(),
+            sprite_def(&[("a", "正红"), ("b", "纯黑")], &["ab"]),
+        )]);
+        let mut canvas = Canvas::new_empty(4, 2, PaletteMode::Colors221).unwrap();
+        let outcome = canvas
+            .paint_sprite(&sprites, "ab", 0, 0, 1, 0, false, false, &BTreeMap::new())
+            .unwrap();
+        assert_eq!((outcome.written, outcome.requested), (2, 2));
+        // Hand-derived 4×2 rows: `F2 H7 · ·` / `· · · ·`.
+        assert_eq!(
+            canvas.codes(),
+            [Some("F2"), Some("H7"), None, None, None, None, None, None]
+        );
+
+        // The same template again at (3, 1): the first column lands on the
+        // last cell and the second column clips away.
+        let outcome = canvas
+            .paint_sprite(&sprites, "ab", 3, 1, 1, 0, false, false, &BTreeMap::new())
+            .unwrap();
+        assert_eq!((outcome.written, outcome.requested), (1, 2));
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("F2")
+            ]
+        );
+    }
+
+    /// #65 (T2): `rotate` turns the matrix clockwise in quarter turns — 0
+    /// keeps `ab/cd`, 90 yields `ca/db`, 180 yields `dc/ba` and 270 yields
+    /// `bd/ac` (hand-derived from the (r, c) → (c, h-1-r) quarter-turn).
+    #[test]
+    fn sprite_rotates_clockwise_in_quarter_turns() {
+        let sprites = BTreeMap::from([(
+            "q".to_string(),
+            sprite_def(
+                &[("a", "正红"), ("b", "纯黑"), ("c", "明黄"), ("d", "湖蓝")],
+                &["ab", "cd"],
+            ),
+        )]);
+        let red = Some("F2");
+        let black = Some("H7");
+        let yellow = Some("A4");
+        let blue = Some("C4");
+        for (rotate, expected) in [
+            (0, [red, black, yellow, blue]),
+            (90, [yellow, red, blue, black]),
+            (180, [blue, yellow, black, red]),
+            (270, [black, blue, red, yellow]),
+        ] {
+            let mut canvas = Canvas::new_empty(2, 2, PaletteMode::Colors221).unwrap();
+            let outcome = canvas
+                .paint_sprite(
+                    &sprites,
+                    "q",
+                    0,
+                    0,
+                    1,
+                    rotate,
+                    false,
+                    false,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            assert_eq!(
+                (outcome.written, outcome.requested),
+                (4, 4),
+                "rotate {rotate}"
+            );
+            assert_eq!(canvas.codes(), expected, "rotate {rotate}");
+        }
+    }
+
+    /// #65 (T2): the transform order is fixed — rotate (clockwise) first, then
+    /// flip_x / flip_y over the rotated matrix, and the scale expansion last.
+    /// `rotate: 90` + `flip_x` of `ab/cd` is the rotated `ca/db` flipped to
+    /// `ac/bd`; flipping first would have produced `db/ca` instead.
+    #[test]
+    fn sprite_applies_flips_after_rotation_and_scale_last() {
+        let sprites = BTreeMap::from([(
+            "q".to_string(),
+            sprite_def(
+                &[("a", "正红"), ("b", "纯黑"), ("c", "明黄"), ("d", "湖蓝")],
+                &["ab", "cd"],
+            ),
+        )]);
+        let mut canvas = Canvas::new_empty(4, 4, PaletteMode::Colors221).unwrap();
+        let outcome = canvas
+            .paint_sprite(&sprites, "q", 0, 0, 2, 90, true, false, &BTreeMap::new())
+            .unwrap();
+        // `requested` counts the matrix's non-skip marks (4), `written` the
+        // scaled cells they cover (4 marks × 2×2).
+        assert_eq!((outcome.written, outcome.requested), (16, 4));
+        // Hand-derived rows of the scaled result (`ac` / `bd`, each cell a 2×2
+        // block): F2 F2 A4 A4 / F2 F2 A4 A4 / H7 H7 C4 C4 / H7 H7 C4 C4.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("F2"),
+                Some("A4"),
+                Some("A4"),
+                Some("F2"),
+                Some("F2"),
+                Some("A4"),
+                Some("A4"),
+                Some("H7"),
+                Some("H7"),
+                Some("C4"),
+                Some("C4"),
+                Some("H7"),
+                Some("H7"),
+                Some("C4"),
+                Some("C4"),
+            ]
+        );
+
+        // flip_x + flip_y without a rotation: `ab/cd` → `ba/dc` → `dc/ba`.
+        let mut canvas = Canvas::new_empty(2, 2, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint_sprite(&sprites, "q", 0, 0, 1, 0, true, true, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [Some("C4"), Some("A4"), Some("H7"), Some("F2")]
+        );
+    }
+
+    /// #65 (T2): the op-side `legend` override merges over the template's table
+    /// (op side wins per key, every other character keeps the template
+    /// mapping), `-` clears to 空格, and redefining `.` / `-` / whitespace or
+    /// a multi-character key is rejected without touching the canvas.
+    #[test]
+    fn sprite_legend_override_recolors_only_named_characters() {
+        let sprites = BTreeMap::from([(
+            "ab".to_string(),
+            sprite_def(&[("a", "纯黑"), ("b", "正红")], &["ab"]),
+        )]);
+        let mut canvas = Canvas::new_empty(2, 1, PaletteMode::Colors221).unwrap();
+        let outcome = canvas
+            .paint_sprite(
+                &sprites,
+                "ab",
+                0,
+                0,
+                1,
+                0,
+                false,
+                false,
+                &BTreeMap::from([("a".to_string(), "明黄".to_string())]),
+            )
+            .unwrap();
+        assert_eq!((outcome.written, outcome.requested), (2, 2));
+        // Only `a` is overridden; `b` keeps the template's 正红.
+        assert_eq!(canvas.codes(), [Some("A4"), Some("F2")]);
+
+        // An override of `-` clears its cell to 空格 (never an H2 bead).
+        canvas
+            .paint_sprite(
+                &sprites,
+                "ab",
+                0,
+                0,
+                1,
+                0,
+                false,
+                false,
+                &BTreeMap::from([("a".to_string(), "-".to_string())]),
+            )
+            .unwrap();
+        assert_eq!(canvas.codes(), [None, Some("F2")]);
+
+        let before = canvas.codes();
+        for bad in [".", "-", " ", "ab"] {
+            let err = canvas
+                .paint_sprite(
+                    &sprites,
+                    "ab",
+                    0,
+                    0,
+                    1,
+                    0,
+                    false,
+                    false,
+                    &BTreeMap::from([(bad.to_string(), "纯黑".to_string())]),
+                )
+                .unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("legend 的键"), "override {bad}: {text}");
+            assert_eq!(canvas.codes(), before, "override {bad}");
+        }
+    }
+
+    /// #65 (T2) / ADR-0001: templates are request-scoped state — the canvas
+    /// keeps no template dictionary, so a name placed from one call's `sprites`
+    /// is undefined on the next call unless that call passes it again.
+    #[test]
+    fn sprite_rejects_undefined_names_and_keeps_no_template_state_across_calls() {
+        let sprites = BTreeMap::from([("a".to_string(), sprite_def(&[("a", "纯黑")], &["a"]))]);
+        let mut canvas = Canvas::new_empty(1, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint_sprite(&sprites, "a", 0, 0, 1, 0, false, false, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(canvas.codes(), [Some("H7")]);
+
+        // The next call carries no dictionary: last call's template is gone.
+        let err = canvas
+            .paint_sprite(
+                &BTreeMap::new(),
+                "a",
+                0,
+                0,
+                1,
+                0,
+                false,
+                false,
+                &BTreeMap::new(),
+            )
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("未定义的模板名"), "{text}");
+        assert!(text.contains("不跨调用"), "{text}");
+        // An empty name can never match a template either.
+        let err = canvas
+            .paint_sprite(&sprites, "", 0, 0, 1, 0, false, false, &BTreeMap::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("未定义的模板名"), "{err}");
+        assert_eq!(canvas.codes(), [Some("H7")]);
     }
 
     /// #69 (T6): `mirror` mirror-copies the source area onto the far side of the

@@ -2473,11 +2473,12 @@ fn stdio_tool_surface_is_exactly_the_five_foundation_tools() {
                 "ops",
                 "palette",
                 "preview",
+                "sprites",
                 "width",
             ],
         ),
         ("list_colors", &["palette", "series"]),
-        ("draw_batch", &["ops", "preview"]),
+        ("draw_batch", &["ops", "preview", "sprites"]),
         ("undo", &["steps"]),
         ("save_image", &["filename", "output", "return_preview"]),
     ];
@@ -2629,12 +2630,13 @@ fn failure_kind(response: &Value) -> String {
     panic!("the call unexpectedly succeeded: {response}");
 }
 
-/// #56 (T1) / #66 (T3) / #68 (T5) / #69 (T6): `draw_batch` runs exactly the
-/// sixteen kept op types — and a removed op type (`motif` / `fill_background` /
-/// `move_region` / `flip_region`) is rejected as an unknown operation, so a
-/// batch holding one executes nothing at all and records no undo step.
+/// #56 (T1) / #66 (T3) / #68 (T5) / #69 (T6) / #65 (T2): `draw_batch` runs
+/// exactly the seventeen kept op types — and a removed op type (`motif` /
+/// `fill_background` / `move_region` / `flip_region`) is rejected as an unknown
+/// operation, so a batch holding one executes nothing at all and records no
+/// undo step.
 #[test]
-fn stdio_draw_batch_accepts_sixteen_ops_and_rejects_removed_op_types() {
+fn stdio_draw_batch_accepts_seventeen_ops_and_rejects_removed_op_types() {
     let output = tempfile::tempdir().expect("output directory");
     let mut process = handshake(output.path());
     let created = process.request(
@@ -2644,11 +2646,11 @@ fn stdio_draw_batch_accepts_sixteen_ops_and_rejects_removed_op_types() {
     );
     let blank = response_png(&created);
 
-    // All sixteen kept op types execute in one ordered batch: one undo step.
+    // All seventeen kept op types execute in one ordered batch: one undo step.
     let all = process.request(
         3,
         "tools/call",
-        json!({"name":"draw_batch","arguments":{"ops":[
+        json!({"name":"draw_batch","arguments":{"sprites":{"方块":{"legend":{"a":"纯黑"},"rows":["a"]}},"ops":[
             {"type":"pixels","pixels":"0 0 纯黑"},
             {"type":"line","x0":1,"y0":0,"x1":3,"y1":0,"color":"纯黑"},
             {"type":"rect","x0":0,"y0":1,"x1":3,"y1":3,"color":"F5","fill":true},
@@ -2664,12 +2666,13 @@ fn stdio_draw_batch_accepts_sixteen_ops_and_rejects_removed_op_types() {
             {"type":"replace_color","from":"纯黑","to":"F5"},
             {"type":"copy_region","x0":0,"y0":0,"x1":0,"y1":0,"dx":0,"dy":0},
             {"type":"mirror","axis":"horizontal"},
-            {"type":"outline","color":"纯黑"}
+            {"type":"outline","color":"纯黑"},
+            {"type":"sprite","name":"方块","x":7,"y":6}
         ]}}),
     );
     assert_ne!(all["isError"], true, "{all}");
     let text = all["content"][0]["text"].as_str().unwrap().to_string();
-    assert!(text.contains("批量已执行 16 步"), "{text}");
+    assert!(text.contains("批量已执行 17 步"), "{text}");
     assert_ne!(response_png(&all), blank);
     let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
     assert_eq!(response_png(&undone), blank);
@@ -2829,7 +2832,7 @@ fn stdio_mirror_and_outline_ops_run_end_to_end() {
             .as_str()
             .unwrap_or_default();
         for phrase in [
-            "16 种操作",
+            "17 种操作",
             "mirror",
             "镜像复制",
             "轴线另一侧",
@@ -2870,7 +2873,7 @@ fn stdio_mirror_and_outline_ops_run_end_to_end() {
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
     for phrase in [
-        "16 种操作",
+        "17 种操作",
         "mirror",
         "镜像复制",
         "轴线另一侧",
@@ -3003,7 +3006,7 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
         .as_str()
         .unwrap_or_default();
     for phrase in [
-        "16 种操作",
+        "17 种操作",
         "legend",
         "- 清为空格",
         "不是 H2 白豆",
@@ -3020,7 +3023,7 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
         .unwrap_or_default();
     assert!(create.contains("grid"), "{create}");
 
-    // The server instructions carry the same sixteen-op list with `grid`.
+    // The server instructions carry the same seventeen-op list with `grid`.
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
         docs.path(),
@@ -3039,7 +3042,275 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["16 种操作", "字符点阵", "legend", "16384", "互不相干"] {
+    for phrase in ["17 种操作", "字符点阵", "legend", "16384", "互不相干"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+}
+
+/// #65 (T2): `sprites` templates and `sprite` placements run end to end over
+/// the protocol layer — `create_canvas` initial ops place one template twice
+/// (the fixed rotate → flip → scale order plus a local legend override),
+/// `draw_batch` places a scaled template beside another op and undoes as one
+/// step, a fully clipped placement warns with its 1-based step while an all-skip
+/// template stays quiet, and the initial picture is no undo step.
+#[test]
+fn stdio_sprite_templates_place_recolor_and_undo_end_to_end() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let red = [0xFCu8, 0x3D, 0x46, 255];
+    let black = [0u8, 0, 0, 255];
+    let white = [254u8, 255, 255, 255];
+
+    // `create_canvas` initial ops accept `sprites`: the 2×2 template `ab/ba`
+    // lands at (0,0) unchanged, and a second placement at (4,0) rotates it
+    // clockwise to `ba/ab` and overrides `a` with the local legend (H2).
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel","sprites":{"心":{"legend":{"a":"正红","b":"纯黑"},"rows":["ab","ba"]}},"ops":[
+            {"type":"sprite","name":"心","x":0,"y":0},
+            {"type":"sprite","name":"心","x":4,"y":0,"rotate":90,"legend":{"a":"H2"}}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = tool_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    // Hand-derived rows 0-1: F2 H7 · · H7 F2 · · / H7 F2 · · F2 H7 · · — the
+    // rotated, recolored placement keeps `b` on the template's 纯黑.
+    assert_eq!(rgba_at(&initial, 0, 0), red, "template a");
+    assert_eq!(rgba_at(&initial, 1, 0), black, "template b");
+    assert_eq!(rgba_at(&initial, 0, 1), black, "template b");
+    assert_eq!(rgba_at(&initial, 1, 1), red, "template a");
+    assert_eq!(rgba_at(&initial, 4, 0), black, "rotated b");
+    assert_eq!(rgba_at(&initial, 5, 0), white, "rotated a with override");
+    assert_eq!(rgba_at(&initial, 4, 1), white, "rotated a with override");
+    assert_eq!(rgba_at(&initial, 5, 1), black, "rotated b");
+    assert_eq!(rgba_at(&initial, 3, 0)[3], 0, "between the placements");
+
+    // `draw_batch` scales one template 2× beside another op in one undo step:
+    // `c.` scaled 2× writes a 2×2 正红 block at (0,2)-(1,3).
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","sprites":{"棒":{"legend":{"c":"正红"},"rows":["c."]}},"ops":[
+            {"type":"sprite","name":"棒","x":0,"y":2,"scale":2},
+            {"type":"pixels","pixels":"3 3 正红"}
+        ]}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("批量已执行 2 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    let drawn_img = image::load_from_memory(&response_png(&drawn))
+        .unwrap()
+        .to_rgba8();
+    for (x, y) in [(0, 2), (1, 2), (0, 3), (1, 3)] {
+        assert_eq!(rgba_at(&drawn_img, x, y), red, "scaled block ({x},{y})");
+    }
+    assert_eq!(rgba_at(&drawn_img, 3, 3), red, "the pixels step");
+    let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), initial_png);
+
+    // A fully clipped placement warns with its 1-based step, an all-skip
+    // template stays quiet (it asked for nothing), and the zero-write part of
+    // the batch keeps the undo count where it was.
+    let warned = process.request(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"none","sprites":{"棒":{"legend":{"c":"正红"},"rows":["c."]},"点":{"rows":[".."]}},"ops":[
+            {"type":"sprite","name":"棒","x":200,"y":200,"scale":2},
+            {"type":"sprite","name":"点","x":6,"y":0},
+            {"type":"pixels","pixels":"6 0 纯黑"}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步（sprite）"), "{text}");
+    assert!(!text.contains("第 2 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+}
+
+/// #65 (T2) / ADR-0001: `sprites` templates are strictly request-scoped and
+/// validated at request level — the next call cannot reference a previous
+/// call's template name, step problems aggregate at their 1-based step numbers
+/// with color candidates, and template definition problems (empty name, ragged
+/// rows, reserved legend keys, illegal colors — referenced or not) reject the
+/// whole request without a step number while the canvas stays untouched.
+#[test]
+fn stdio_sprite_templates_validate_at_request_level_and_never_cross_calls() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let red = [0xFCu8, 0x3D, 0x46, 255];
+
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24","background":"empty","preview":"pixel","sprites":{"心":{"legend":{"a":"正红"},"rows":["a"]}},"ops":[
+            {"type":"sprite","name":"心","x":0,"y":0}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let initial_png = tool_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    assert_eq!(rgba_at(&initial, 0, 0), red, "the initial placement");
+
+    // ADR-0001: the next call carries no `sprites`, so last call's template is
+    // gone — an aggregated step error, not a silent skip.
+    let stale = process.exchange(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[{"type":"sprite","name":"心","x":2,"y":2}]}}),
+    );
+    assert!(tool_failed(&stale), "{stale}");
+    let text = failure_text(&stale);
+    assert!(text.contains("- 第 1 步（sprite）："), "{text}");
+    assert!(text.contains("未定义的模板名"), "{text}");
+    assert!(text.contains("不跨调用"), "{text}");
+
+    // Sprite step problems aggregate at their 1-based step numbers with
+    // candidates, and the whole rejected batch leaves the picture untouched.
+    let rejected = process.exchange(
+        4,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"sprites":{"心":{"legend":{"a":"正红"},"rows":["a"]}},"ops":[
+            {"type":"pixels","pixels":"3 3 纯黑"},
+            {"type":"sprite","name":"ghost","x":0,"y":0},
+            {"type":"sprite","name":"心","x":300,"y":0},
+            {"type":"sprite","name":"心","x":0,"y":0,"legend":{"a":"彩虹"}}
+        ]}}),
+    );
+    assert!(tool_failed(&rejected), "{rejected}");
+    let text = failure_text(&rejected);
+    assert!(
+        text.contains("批量预校验未通过，整批已拒绝，画布与 undo 历史不变："),
+        "{text}"
+    );
+    assert!(text.contains("- 第 2 步（sprite）："), "{text}");
+    assert!(text.contains("未定义的模板名"), "{text}");
+    assert!(text.contains("- 第 3 步（sprite）："), "{text}");
+    assert!(text.contains("坐标超出允许范围"), "{text}");
+    assert!(text.contains("- 第 4 步（sprite）："), "{text}");
+    assert!(text.contains("未知颜色「彩虹」"), "{text}");
+    assert!(text.contains("最接近的候选"), "{text}");
+
+    // Template definition problems reject the whole request before any step
+    // runs — without a step number — even when no step references the template.
+    let empty_name = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24","sprites":{"":{"legend":{"a":"正红"},"rows":["a"]}},"ops":[{"type":"pixels","pixels":"0 0 正红"}]}}),
+    );
+    assert!(tool_failed(&empty_name), "{empty_name}");
+    let text = failure_text(&empty_name);
+    assert!(text.contains("模板名"), "{text}");
+    assert!(text.contains("执行前整批拒绝"), "{text}");
+    assert!(!text.contains("第 1 步"), "{text}");
+
+    let ragged = process.exchange(
+        6,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"sprites":{"坏":{"legend":{"a":"纯黑"},"rows":["a","aa"]}},"ops":[{"type":"pixels","pixels":"3 3 纯黑"}]}}),
+    );
+    assert!(tool_failed(&ragged), "{ragged}");
+    let text = failure_text(&ragged);
+    assert!(text.contains("行宽不一致"), "{text}");
+    assert!(text.contains("模板「坏」"), "{text}");
+    assert!(text.contains("执行前整批拒绝"), "{text}");
+    assert!(!text.contains("第 1 步"), "{text}");
+
+    let reserved = process.exchange(
+        7,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"sprites":{"t":{"legend":{".":"纯黑"},"rows":["a"]}},"ops":[{"type":"pixels","pixels":"3 3 纯黑"}]}}),
+    );
+    assert!(tool_failed(&reserved), "{reserved}");
+    let text = failure_text(&reserved);
+    assert!(text.contains("legend 的键"), "{text}");
+    assert!(!text.contains("第 1 步"), "{text}");
+
+    // An unreferenced template with an illegal color is no silent error: the
+    // request-level rejection carries the usual candidates.
+    let unreferenced = process.exchange(
+        8,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"sprites":{"t":{"legend":{"a":"彩虹"},"rows":["a"]}},"ops":[{"type":"pixels","pixels":"3 3 纯黑"}]}}),
+    );
+    assert!(tool_failed(&unreferenced), "{unreferenced}");
+    let text = failure_text(&unreferenced);
+    assert!(text.contains("未知颜色「彩虹」"), "{text}");
+    assert!(text.contains("最接近的候选"), "{text}");
+    assert!(!text.contains("第 1 步"), "{text}");
+
+    // Every rejection left the canvas untouched.
+    let still = process.request(
+        9,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-sprite","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), initial_png);
+
+    // The docs describe the request-scoped templates, the fixed transform
+    // order and the shared budget.
+    let listed = process.request(10, "tools/list", json!({}));
+    for name in ["create_canvas", "draw_batch"] {
+        let description = tool(&listed, name)["description"]
+            .as_str()
+            .unwrap_or_default();
+        for phrase in [
+            "17 种操作",
+            "sprite",
+            "sprites",
+            "模板",
+            "64",
+            "rotate",
+            "顺时针",
+            "flip_x",
+            "scale",
+            "legend",
+            "不跨调用",
+            "- 清为空格",
+            "不是 H2 白豆",
+            "65536",
+        ] {
+            assert!(
+                description.contains(phrase),
+                "{phrase} missing from {name}: {description}"
+            );
+        }
+    }
+    let docs = tempfile::tempdir().expect("instructions output directory");
+    let mut fresh = Process::spawn(
+        docs.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            docs.path().as_os_str(),
+        ],
+    );
+    let initialized = fresh.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "sprite-doc-test", "version": "1"}
+        }),
+    );
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in [
+        "17 种操作",
+        "sprite",
+        "sprites",
+        "rotate",
+        "顺时针",
+        "不跨调用",
+        "64",
+    ] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3202,13 +3473,13 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
     assert!(text.contains("第 1 步（polygon）"), "{text}");
     assert!(!text.contains("第 2 步"), "{text}");
 
-    // The docs list the sixteen ops with `polygon` and its vertex rules.
+    // The docs list the seventeen ops with `polygon` and its vertex rules.
     let listed = process.request(8, "tools/list", json!({}));
     let batch = tool(&listed, "draw_batch")["description"]
         .as_str()
         .unwrap_or_default();
     for phrase in [
-        "16 种操作",
+        "17 种操作",
         "polygon",
         "3 到 1024",
         "奇偶",
@@ -3221,7 +3492,7 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
         .as_str()
         .unwrap_or_default();
     assert!(create.contains("polygon"), "{create}");
-    assert!(create.contains("16 种操作"), "{create}");
+    assert!(create.contains("17 种操作"), "{create}");
 
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
@@ -3241,7 +3512,7 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["16 种操作", "polygon", "3 到 1024", "奇偶", "闭合"] {
+    for phrase in ["17 种操作", "polygon", "3 到 1024", "奇偶", "闭合"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3376,13 +3647,13 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
     assert!(text.contains("第 1 步（rounded_rect）"), "{text}");
     assert!(!text.contains("第 2 步"), "{text}");
 
-    // The docs list the sixteen ops with `rounded_rect` and its radius rules.
+    // The docs list the seventeen ops with `rounded_rect` and its radius rules.
     let listed = process.request(8, "tools/list", json!({}));
     let batch = tool(&listed, "draw_batch")["description"]
         .as_str()
         .unwrap_or_default();
     for phrase in [
-        "16 种操作",
+        "17 种操作",
         "rounded_rect",
         "反序自动归一化",
         "钳位",
@@ -3396,7 +3667,7 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
         .as_str()
         .unwrap_or_default();
     assert!(create.contains("rounded_rect"), "{create}");
-    assert!(create.contains("16 种操作"), "{create}");
+    assert!(create.contains("17 种操作"), "{create}");
 
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
@@ -3416,7 +3687,7 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["16 种操作", "rounded_rect", "钳位", "radius 为 0"] {
+    for phrase in ["17 种操作", "rounded_rect", "钳位", "radius 为 0"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3507,9 +3778,9 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
     assert!(batch.contains("一次"), "{batch}");
 }
 
-/// #41 / #56 / #66 (T3) / #68 (T5) / #69 (T6): every field of every `draw_batch`
-/// op still carries a Chinese `description`, and the sixteen kept op wire names
-/// stay frozen.
+/// #41 / #56 / #66 (T3) / #68 (T5) / #69 (T6) / #65 (T2): every field of every
+/// `draw_batch` op still carries a Chinese `description`, and the seventeen
+/// kept op wire names stay frozen.
 #[test]
 fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let output = tempfile::tempdir().expect("output directory");
@@ -3517,7 +3788,7 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let listed = process.request(2, "tools/list", json!({}));
     let input = &tool(&listed, "draw_batch")["inputSchema"];
     let variants = batch_ops(input);
-    assert_eq!(variants.len(), 16, "{input}");
+    assert_eq!(variants.len(), 17, "{input}");
 
     // The wire names of the op discriminators stay frozen.
     let kept_ops = [
@@ -3537,6 +3808,7 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
         "copy_region",
         "mirror",
         "outline",
+        "sprite",
     ];
     let mut seen = Vec::new();
     for op in &variants {
@@ -3769,9 +4041,9 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert_eq!(copy["additionalProperties"], false, "{copy}");
 
     // #56: `DrawOp` reuses the kept request structs, so the batch payloads
-    // publish the same bounds and the sixteen frozen op names — the four
+    // publish the same bounds and the seventeen frozen op names — the four
     // removed op types are gone from the schema entirely.
-    assert_eq!(variants.len(), 16, "{batch}");
+    assert_eq!(variants.len(), 17, "{batch}");
 
     // #64 (T1): the `grid` payload publishes the signed anchor range, the
     // `rows` floor and the 1..=8 `scale` enum.
@@ -3816,6 +4088,46 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert_eq!(radius["type"], "integer", "{radius}");
     assert_eq!(radius["minimum"], 0, "{radius}");
     assert!(radius.get("maximum").is_none(), "{radius}");
+
+    // #65 (T2): the `sprite` payload publishes the signed anchor range, the
+    // 1..=8 `scale` enum and the clockwise `rotate` enum 0/90/180/270, and both
+    // request bodies publish the request-scoped `sprites` template map as at
+    // most 64 named templates (`maxProperties: 64`).
+    let sprite = op_variant(&variants, "sprite");
+    for name in ["x", "y"] {
+        let field = resolve(sprite, &sprite["properties"][name]);
+        assert_eq!(field["type"], "integer", "{name}: {field}");
+        assert_eq!(field["minimum"], -128, "{name}: {field}");
+        assert_eq!(field["maximum"], 256, "{name}: {field}");
+    }
+    let sprite_scale = resolve(sprite, &sprite["properties"]["scale"]);
+    assert_eq!(
+        sprite_scale["enum"],
+        json!([1, 2, 3, 4, 5, 6, 7, 8]),
+        "{sprite_scale}"
+    );
+    let rotate = resolve(sprite, &sprite["properties"]["rotate"]);
+    assert_eq!(rotate["type"], "integer", "{rotate}");
+    assert_eq!(rotate["enum"], json!([0, 90, 180, 270]), "{rotate}");
+    for name in [
+        "name", "x", "y", "scale", "rotate", "flip_x", "flip_y", "legend",
+    ] {
+        let field = resolve(sprite, &sprite["properties"][name]);
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "sprite.{name}: {field}"
+        );
+    }
+    assert_eq!(sprite["additionalProperties"], false, "{sprite}");
+    for name in ["create_canvas", "draw_batch"] {
+        let input = &tool(&listed, name)["inputSchema"];
+        let sprites = resolve(input, &input["properties"]["sprites"]);
+        assert_eq!(sprites["maxProperties"], json!(64), "{name}: {sprites}");
+        assert!(
+            has_chinese(sprites["description"].as_str().unwrap_or_default()),
+            "{name}: {sprites}"
+        );
+    }
 
     // #69 (T6): the `mirror` payload publishes the `horizontal` / `vertical`
     // axis enum and keeps the half-integer `center`, `skip_empty` and the four
