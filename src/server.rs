@@ -18,8 +18,8 @@ use crate::schema::{
     Background, CreateCanvasRequest, DrawBatchRequest, DrawCircleRequest, DrawCurveRequest,
     DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawMotifRequest, DrawOp,
     DrawPixelsRequest, DrawRectRequest, DrawTriangleRequest, ExportOutput, FillBackgroundRequest,
-    FloodFillRequest, ListColorsRequest, RegionRequest, SaveImageRequest, UndoRequest,
-    parse_pixels,
+    FloodFillRequest, ListColorsRequest, MAX_CURVE_POINTS, ParsedPixels, RegionRequest,
+    SaveImageRequest, UndoRequest, parse_batch_pixels, parse_pixels,
 };
 
 const MAX_BATCH_OPS: usize = 256;
@@ -323,7 +323,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "画曲线。仅用于大面积绘制，细节请尽量用像素绘制。points 为 [x,y] 路径点列表，至少 2 个点且都必须在图纸内：2 点画直线；3 点为二次贝塞尔（中间点是控制点）；4 点为三次贝塞尔（中间两点是控制点）；5 点及以上为过点平滑样条（Catmull-Rom，曲线经过每一个点）。可选 brush 为线宽 1/2/4/8（默认 1），从落点向右下扩展 N×N（与 draw_pixels 一致），坐标不必对齐网格。返回 8 倍放大 PNG，可据预览继续修改和调整。"
+        description = "画曲线。仅用于大面积绘制，细节请尽量用像素绘制。points 为 [x,y] 路径点列表，至少 2 个点、最多 1024 个点且都必须在图纸内：2 点画直线；3 点为二次贝塞尔（中间点是控制点）；4 点为三次贝塞尔（中间两点是控制点）；5 点及以上为过点平滑样条（Catmull-Rom，曲线经过每一个点）。可选 brush 为线宽 1/2/4/8（默认 1），从落点向右下扩展 N×N（与 draw_pixels 一致），坐标不必对齐网格。返回 8 倍放大 PNG，可据预览继续修改和调整。"
     )]
     async fn draw_curve(
         &self,
@@ -335,20 +335,28 @@ impl PixelDraw {
     ) -> Result<CallToolResult, McpError> {
         self.with_canvas(|canvas| {
             let brush = BrushSize::parse(brush)?;
-            let path: Vec<(u32, u32)> = points.iter().map(|[x, y]| (*x, *y)).collect();
+            let path = curve_path(&points).map_err(|message| CanvasError::InvalidOp { message })?;
             canvas.paint_curve(&path, &color, brush)
         })
         .await
     }
 
     #[tool(
-        description = "撤回最近的绘制步骤。每次成功的绘制工具调用记为一步；draw_batch 整批只记一步；create_canvas 会清空历史且不可撤回。可选 steps 指定一次撤回几步，默认 1。返回撤回后的 8 倍预览图。"
+        description = "撤回最近的绘制步骤。每次成功的绘制工具调用记为一步；draw_batch 整批只记一步；create_canvas 会清空历史且不可撤回。可选 steps 指定一次撤回几步，必须是大于等于 1 的整数，默认 1。返回撤回后的 8 倍预览图。"
     )]
     async fn undo(
         &self,
         Parameters(UndoRequest { steps }): Parameters<UndoRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let steps = steps.unwrap_or(1).max(1) as usize;
+        let steps = match steps {
+            None => 1usize,
+            Some(0) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "steps 必须是大于等于 1 的整数，当前为 0。",
+                )]));
+            }
+            Some(steps) => steps as usize,
+        };
         let mut guard = self.canvas.lock().await;
         let Some(canvas) = guard.as_mut() else {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
@@ -480,7 +488,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "批量绘制：将多条有序操作一次提交、原子执行，只返回最终一张预览。适合需要多笔时一次画完，避免并行调用多个绘制工具造成顺序混乱。ops 数组按顺序执行，每项用 type 区分：line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / fill_background / pixels / move_region / copy_region / motif（参数与对应单笔工具相同）。任一步非法则整批拒绝且画布不变。成功时整批只记一次 undo。最多 256 步。尽量使用像素绘制；大面积再用本工具的图元。小图形用 type 为 motif。"
+        description = "批量绘制：将多条有序操作一次提交、原子执行，只返回最终一张预览。适合需要多笔时一次画完，避免并行调用多个绘制工具造成顺序混乱。ops 数组按顺序执行，每项用 type 区分：line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / fill_background / pixels / move_region / copy_region / motif（参数与对应单笔工具相同）。任一步非法则整批拒绝且画布不变。成功时整批只记一次 undo。最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点。尽量使用像素绘制；大面积再用本工具的图元。小图形用 type 为 motif。"
     )]
     async fn draw_batch(
         &self,
@@ -497,6 +505,16 @@ impl PixelDraw {
                 "ops 不能为空。",
             )]));
         }
+        // Pre-execution aggregate budget over every `pixels` op; the parse is
+        // reused below so no payload is tokenized twice.
+        let parsed = match parse_batch_pixels(&ops) {
+            Ok(parsed) => parsed,
+            Err(budget) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    budget.message(),
+                )]));
+            }
+        };
         let mut guard = self.canvas.lock().await;
         let Some(canvas) = guard.as_mut() else {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
@@ -506,7 +524,7 @@ impl PixelDraw {
         canvas.begin_batch();
         let mut total = 0usize;
         for (index, op) in ops.iter().enumerate() {
-            match apply_draw_op(canvas, op) {
+            match apply_draw_op(canvas, op, parsed[index].as_ref()) {
                 Ok(count) => total += count,
                 Err(err) => {
                     canvas.abort_batch();
@@ -630,7 +648,11 @@ impl ServerHandler for PixelDraw {
     }
 }
 
-fn apply_draw_op(canvas: &mut Canvas, op: &DrawOp) -> Result<usize, CanvasError> {
+fn apply_draw_op(
+    canvas: &mut Canvas,
+    op: &DrawOp,
+    pixels: Option<&ParsedPixels>,
+) -> Result<usize, CanvasError> {
     match op {
         DrawOp::Line(DrawLineRequest {
             x0,
@@ -710,7 +732,7 @@ fn apply_draw_op(canvas: &mut Canvas, op: &DrawOp) -> Result<usize, CanvasError>
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            let path: Vec<(u32, u32)> = points.iter().map(|[x, y]| (*x, *y)).collect();
+            let path = curve_path(points).map_err(|message| CanvasError::InvalidOp { message })?;
             canvas.paint_curve(&path, color, brush)
         }
         DrawOp::FloodFill(FloodFillRequest { x, y, color }) => canvas.flood_fill(*x, *y, color),
@@ -739,11 +761,23 @@ fn apply_draw_op(canvas: &mut Canvas, op: &DrawOp) -> Result<usize, CanvasError>
         }) => canvas
             .copy_region(*x0, *y0, *x1, *y1, *dx, *dy, *tx, *ty)
             .map(|outcome| outcome.written),
-        DrawOp::Pixels(DrawPixelsRequest { pixels, brush }) => {
-            let updates =
-                parse_pixels(pixels).map_err(|message| CanvasError::InvalidOp { message })?;
+        DrawOp::Pixels(DrawPixelsRequest { pixels: raw, brush }) => {
+            // `draw_batch` pre-parses every payload once and passes the result
+            // here; the fallback keeps this helper total for a caller that
+            // skips the pre-parse.
+            let fallback;
+            let updates = match pixels {
+                Some(parsed) => parsed.as_ref().map_err(|message| CanvasError::InvalidOp {
+                    message: message.clone(),
+                })?,
+                None => {
+                    fallback =
+                        parse_pixels(raw).map_err(|message| CanvasError::InvalidOp { message })?;
+                    &fallback
+                }
+            };
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint(&updates, brush)
+            canvas.paint(updates, brush)
         }
         DrawOp::Motif(DrawMotifRequest {
             name,
@@ -754,6 +788,20 @@ fn apply_draw_op(canvas: &mut Canvas, op: &DrawOp) -> Result<usize, CanvasError>
             face,
         }) => canvas.paint_motif(name, *x, *y, color, *scale, *face),
     }
+}
+
+/// `draw_curve` path points for the single tool and the `draw_batch` `curve`
+/// op, sharing [`MAX_CURVE_POINTS`]. The "at least 2 points" rejection stays in
+/// `Canvas::paint_curve` and reports through the same `CanvasError::InvalidOp`
+/// tool-error path.
+fn curve_path(points: &[[u32; 2]]) -> Result<Vec<(u32, u32)>, String> {
+    if points.len() > MAX_CURVE_POINTS {
+        return Err(format!(
+            "曲线最多允许 {MAX_CURVE_POINTS} 个路径点，当前 {} 个。",
+            points.len()
+        ));
+    }
+    Ok(points.iter().map(|[x, y]| (*x, *y)).collect())
 }
 
 fn encode_or_internal(canvas: &Canvas) -> Result<Vec<u8>, McpError> {
@@ -1881,6 +1929,147 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response_png(&undone), blank);
+    }
+
+    /// #40: `MAX_CURVE_POINTS` (1024) is shared by the single `draw_curve` and
+    /// the `draw_batch` `curve` op. Exactly 1024 points draw, 1025 is a tool
+    /// error naming the cap, and a rejected call changes neither the canvas nor
+    /// the undo history.
+    #[tokio::test]
+    async fn curve_point_cap_is_shared_by_the_tool_and_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let blank = response_png(&create(&server).await);
+
+        let points: Vec<[u32; 2]> = (0..MAX_CURVE_POINTS)
+            .map(|i| if i % 2 == 0 { [0, 0] } else { [1, 1] })
+            .collect();
+        let drawn = server
+            .draw_curve(Parameters(DrawCurveRequest {
+                points: points.clone(),
+                color: "纯黑".into(),
+                brush: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(drawn.is_error, Some(true), "{drawn:?}");
+        let painted = response_png(&drawn);
+        assert_ne!(painted, blank);
+        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+
+        let mut too_many = points;
+        too_many.push([0, 0]);
+        assert_eq!(too_many.len(), MAX_CURVE_POINTS + 1);
+        let bad = server
+            .draw_curve(Parameters(DrawCurveRequest {
+                points: too_many.clone(),
+                color: "纯黑".into(),
+                brush: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        assert!(
+            tool_text(&bad).contains("曲线最多允许"),
+            "{}",
+            tool_text(&bad)
+        );
+        assert!(tool_text(&bad).contains("1024"), "{}", tool_text(&bad));
+
+        let batch = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                ops: vec![
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "3 3 明黄".into(),
+                        brush: None,
+                    }),
+                    DrawOp::Curve(DrawCurveRequest {
+                        points: too_many,
+                        color: "纯黑".into(),
+                        brush: None,
+                    }),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(batch.is_error, Some(true));
+        assert!(
+            tool_text(&batch).contains("整批已拒绝"),
+            "{}",
+            tool_text(&batch)
+        );
+        assert!(tool_text(&batch).contains("1024"), "{}", tool_text(&batch));
+
+        let guard = server.canvas.lock().await;
+        let canvas = guard.as_ref().unwrap();
+        assert_eq!(canvas.encode_png_8x().unwrap(), painted);
+        assert_eq!(canvas.undo_len(), 1);
+    }
+
+    /// #40: `undo({ steps: 0 })` is a tool error demanding `>= 1` and reverts
+    /// nothing; omitting `steps` still reverts exactly one step.
+    #[tokio::test]
+    async fn undo_rejects_zero_steps_without_reverting_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let blank = response_png(&create(&server).await);
+        let first = response_png(
+            &server
+                .draw_pixels(Parameters(DrawPixelsRequest {
+                    pixels: "0 0 纯黑".into(),
+                    brush: None,
+                }))
+                .await
+                .unwrap(),
+        );
+        let second = response_png(
+            &server
+                .draw_pixels(Parameters(DrawPixelsRequest {
+                    pixels: "1 1 正红".into(),
+                    brush: None,
+                }))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 2);
+
+        let bad = server
+            .undo(Parameters(UndoRequest { steps: Some(0) }))
+            .await
+            .unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        assert!(
+            tool_text(&bad).contains("大于等于 1"),
+            "{}",
+            tool_text(&bad)
+        );
+        assert_eq!(
+            server
+                .canvas
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .encode_png_8x()
+                .unwrap(),
+            second
+        );
+        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 2);
+
+        let one = server
+            .undo(Parameters(UndoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_ne!(one.is_error, Some(true), "{one:?}");
+        assert_eq!(response_png(&one), first);
+        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+
+        let rest = server
+            .undo(Parameters(UndoRequest { steps: Some(2) }))
+            .await
+            .unwrap();
+        assert_eq!(response_png(&rest), blank);
+        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 0);
     }
 
     #[tokio::test]

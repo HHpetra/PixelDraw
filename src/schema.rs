@@ -5,6 +5,13 @@ use crate::canvas::PixelUpdate;
 
 pub(crate) const MAX_PIXEL_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_STAMPS: usize = 65_536;
+/// Upper bound on `draw_curve` path points, shared by the single tool and the
+/// `draw_batch` `curve` op.
+pub(crate) const MAX_CURVE_POINTS: usize = 1024;
+/// Whole-batch `pixels` budget: the raw `pixels` strings inside one `draw_batch`
+/// may sum to at most 2 MiB, a second layer over the per-call
+/// [`MAX_PIXEL_BYTES`] limit.
+pub(crate) const MAX_BATCH_PIXEL_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -203,7 +210,7 @@ pub(crate) struct DrawMotifRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawCurveRequest {
-    /// 路径点列表，每项为 [x, y]，至少 2 个点，且都必须在图纸内。
+    /// 路径点列表，每项为 [x, y]，至少 2 个点、最多 1024 个点，且都必须在图纸内。
     /// 2 点画直线；3 点为二次贝塞尔（中点为控制点）；4 点为三次贝塞尔（中间两点为控制点）；5 点及以上为过点平滑样条（Catmull-Rom，曲线经过每个点）。
     pub(crate) points: Vec<[u32; 2]>,
     /// 颜色
@@ -216,7 +223,7 @@ pub(crate) struct DrawCurveRequest {
 #[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UndoRequest {
-    /// 撤回步数，默认 1。每次成功的绘制工具调用记为一步；draw_batch 整批记为一步。
+    /// 撤回步数，必须是大于等于 1 的整数，默认 1。每次成功的绘制工具调用记为一步；draw_batch 整批记为一步。
     #[serde(default)]
     pub(crate) steps: Option<u32>,
 }
@@ -307,7 +314,7 @@ pub(crate) enum DrawOp {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawBatchRequest {
-    /// 有序绘制操作；按数组顺序执行。任一步失败则整批拒绝、画布不变。最多 256 步。
+    /// 有序绘制操作；按数组顺序执行。任一步失败则整批拒绝、画布不变。最多 256 步。所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝。
     pub(crate) ops: Vec<DrawOp>,
 }
 
@@ -463,6 +470,74 @@ pub(crate) fn parse_pixels(raw: &str) -> Result<Vec<PixelUpdate>, String> {
         });
     }
     Ok(updates)
+}
+
+/// One `pixels` payload parsed up front: either its updates or the untouched
+/// [`parse_pixels`] message, kept so execution can report a malformed payload
+/// at its own op position with the original wording.
+pub(crate) type ParsedPixels = Result<Vec<PixelUpdate>, String>;
+
+/// Aggregate `pixels` budget of one `draw_batch`, checked before the first op
+/// runs. The per-call [`MAX_PIXEL_BYTES`] / [`MAX_STAMPS`] limits stay a
+/// separate layer with their own messages.
+#[derive(Debug)]
+pub(crate) enum BatchPixelsBudget {
+    /// Summed byte length of every `pixels` string exceeded
+    /// [`MAX_BATCH_PIXEL_BYTES`].
+    Bytes(usize),
+    /// Summed parsed stamps of every `pixels` string exceeded [`MAX_STAMPS`].
+    Stamps(usize),
+}
+
+impl BatchPixelsBudget {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Bytes(total) => format!(
+                "整批 pixels 预算超限：所有 pixels 操作累计的原始字节数不能超过 2 MiB（{MAX_BATCH_PIXEL_BYTES} 字节），当前 {total} 字节。执行前整批拒绝，画布不变。"
+            ),
+            Self::Stamps(total) => format!(
+                "整批 pixels 预算超限：所有 pixels 操作累计的落点数不能超过 {MAX_STAMPS}，当前 {total} 个落点。执行前整批拒绝，画布不变。"
+            ),
+        }
+    }
+}
+
+/// `draw_batch` pre-execution pass over its `pixels` ops: parse each payload
+/// exactly once with [`parse_pixels`] and enforce the aggregate budgets —
+/// [`MAX_BATCH_PIXEL_BYTES`] raw bytes summed over every `pixels` string and
+/// [`MAX_STAMPS`] stamps summed over every parsed triplet — before the first op
+/// runs. The result aligns with `ops`: `None` marks a non-`pixels` op and each
+/// `Some` carries that payload's parse outcome, so execution reuses this parse
+/// instead of tokenizing twice and still reports a malformed payload in op
+/// order with the original message (a payload that fails to parse contributes
+/// no triplets, and the batch is rejected at that op anyway).
+pub(crate) fn parse_batch_pixels(
+    ops: &[DrawOp],
+) -> Result<Vec<Option<ParsedPixels>>, BatchPixelsBudget> {
+    let parsed: Vec<Option<ParsedPixels>> = ops
+        .iter()
+        .map(|op| match op {
+            DrawOp::Pixels(DrawPixelsRequest { pixels, .. }) => Some(parse_pixels(pixels)),
+            _ => None,
+        })
+        .collect();
+    let mut bytes = 0usize;
+    let mut stamps = 0usize;
+    for (op, parsed) in ops.iter().zip(&parsed) {
+        if let DrawOp::Pixels(DrawPixelsRequest { pixels, .. }) = op {
+            bytes += pixels.len();
+        }
+        if let Some(Ok(updates)) = parsed {
+            stamps += updates.len();
+        }
+    }
+    if bytes > MAX_BATCH_PIXEL_BYTES {
+        return Err(BatchPixelsBudget::Bytes(bytes));
+    }
+    if stamps > MAX_STAMPS {
+        return Err(BatchPixelsBudget::Stamps(stamps));
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -827,6 +902,65 @@ mod tests {
         assert!(parse_pixels("0 0 正红 1").is_err());
         assert!(parse_pixels("a 0 正红").is_err());
         assert!(parse_pixels("0 -1 正红").is_err());
+    }
+
+    /// The `draw_batch` aggregate `pixels` budget is a second layer over the
+    /// per-call limits: exactly 2 MiB of raw bytes or exactly `MAX_STAMPS`
+    /// parsed stamps across ops passes, one byte or one stamp more is rejected
+    /// before execution, and a malformed payload is kept for op-ordered
+    /// reporting instead of being turned into a budget failure.
+    #[test]
+    fn batch_pixels_budget_caps_aggregate_bytes_and_stamps() {
+        fn op(pixels: String) -> DrawOp {
+            DrawOp::Pixels(DrawPixelsRequest {
+                pixels,
+                brush: None,
+            })
+        }
+
+        let half = " ".repeat(MAX_PIXEL_BYTES);
+        assert_eq!(half.len(), MAX_PIXEL_BYTES);
+        assert!(parse_batch_pixels(&[op(half.clone()), op(half.clone())]).is_ok());
+        let err =
+            parse_batch_pixels(&[op(half.clone()), op(half.clone()), op(" ".into())]).unwrap_err();
+        assert!(
+            matches!(&err, BatchPixelsBudget::Bytes(total) if *total == MAX_BATCH_PIXEL_BYTES + 1),
+            "{err:?}"
+        );
+        assert!(
+            err.message().contains("2 MiB（2097152 字节）"),
+            "{}",
+            err.message()
+        );
+
+        let full = "0 0 H2 ".repeat(MAX_STAMPS);
+        assert_eq!(parse_pixels(&full).unwrap().len(), MAX_STAMPS);
+        assert!(parse_batch_pixels(&[op(full.clone())]).is_ok());
+        assert!(parse_batch_pixels(&[op(full.clone()), op(String::new())]).is_ok());
+        let err = parse_batch_pixels(&[op(full), op("0 0 H2".into())]).unwrap_err();
+        assert!(
+            matches!(&err, BatchPixelsBudget::Stamps(total) if *total == MAX_STAMPS + 1),
+            "{err:?}"
+        );
+        assert!(err.message().contains("65536"), "{}", err.message());
+
+        // A malformed payload is not a budget failure: its original message is
+        // kept so execution can report it at its own op position.
+        let parsed =
+            parse_batch_pixels(&[op("0 0 H2".into()), op("3 3".into()), op("0 0 H2".into())])
+                .unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].as_ref().unwrap().as_ref().unwrap().len(), 1);
+        assert!(
+            parsed[1]
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap_err()
+                .contains("像素字符串格式无效"),
+            "{parsed:?}"
+        );
+        assert_eq!(parsed[2].as_ref().unwrap().as_ref().unwrap().len(), 1);
     }
 
     /// Every single-tool request body rejects unknown fields instead of

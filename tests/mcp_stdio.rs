@@ -2315,3 +2315,227 @@ fn stdio_batch_ops_reject_unknown_fields_without_touching_the_canvas() {
     let empty = process.exchange(id, "tools/call", json!({"name":"undo","arguments":{}}));
     assert!(tool_failed(&empty), "{empty}");
 }
+
+/// #40: `draw_curve` accepts at most 1024 path points, in the single tool and
+/// in the `draw_batch` `curve` op alike. An over-long path is a tool error that
+/// names the cap, the new limits are visible in the tool descriptions, and the
+/// rejected calls change neither the canvas nor the undo history.
+#[test]
+fn stdio_curve_point_cap_rejects_single_and_batch_paths() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"curve-cap-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+
+    let listed = process.request(2, "tools/list", json!({}));
+    let tools = listed["tools"].as_array().expect("tools");
+    let description = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} tool"))["description"]
+            .as_str()
+            .expect("tool description")
+            .to_string()
+    };
+    assert!(description("draw_curve").contains("1024"));
+    let batch_description = description("draw_batch");
+    assert!(
+        batch_description.contains("2 MiB（2097152 字节）"),
+        "{batch_description}"
+    );
+    assert!(batch_description.contains("65536"), "{batch_description}");
+    assert!(batch_description.contains("1024"), "{batch_description}");
+    assert!(description("undo").contains("大于等于 1"));
+
+    let created = process.request(
+        3,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let blank = response_png(&created);
+    let drawn = process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 纯黑"}}),
+    );
+    let painted = response_png(&drawn);
+
+    let points: Vec<Value> = (0..1025).map(|i| json!([i % 8, i / 8 % 8])).collect();
+    assert_eq!(points.len(), 1025);
+    let single = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"draw_curve","arguments":{"points":points.clone(),"color":"正红"}}),
+    );
+    assert!(tool_failed(&single), "{single}");
+    let text = failure_text(&single);
+    assert!(text.contains("曲线最多允许"), "{text}");
+    assert!(text.contains("1024"), "{text}");
+
+    let batch = process.exchange(
+        6,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":"7 7 明黄"},
+            {"type":"curve","points":points,"color":"正红"}
+        ]}}),
+    );
+    assert!(tool_failed(&batch), "{batch}");
+    let text = failure_text(&batch);
+    assert!(text.contains("整批已拒绝"), "{text}");
+    assert!(text.contains("1024"), "{text}");
+
+    // The rejected calls painted nothing and recorded no step: the canvas is
+    // still the one-bead picture with exactly one undo step.
+    let still = process.request(
+        7,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"curve-cap","output":"pixel"}}),
+    );
+    assert_eq!(response_png(&still), painted);
+    let undone = process.request(8, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), blank);
+    let empty = process.exchange(9, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #40: one `draw_batch` shares a `pixels` budget — at most 2 MiB of raw
+/// `pixels` bytes and 65536 parsed stamps summed over every `pixels` op —
+/// enforced before the first op runs, so an over-budget batch changes neither
+/// the canvas nor the undo history.
+#[test]
+fn stdio_batch_pixels_budget_rejects_aggregate_bytes_and_stamps() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"batch-budget-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let blank = response_png(&created);
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 纯黑"}}),
+    );
+    let painted = response_png(&drawn);
+
+    // Two 1 MiB payloads plus one more byte exceed the 2 MiB byte budget while
+    // every single payload stays inside its own per-call limit.
+    let mib = " ".repeat(1024 * 1024);
+    let bytes = process.exchange(
+        4,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":mib.clone()},
+            {"type":"pixels","pixels":mib},
+            {"type":"pixels","pixels":" "}
+        ]}}),
+    );
+    assert!(tool_failed(&bytes), "{bytes}");
+    let text = failure_text(&bytes);
+    assert!(text.contains("2 MiB（2097152 字节）"), "{text}");
+    assert!(text.contains("2097153"), "{text}");
+
+    // 40000 + 25537 stamps across two ops exceed the 65536-stamp budget.
+    let stamps = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":"0 0 H2 ".repeat(40000)},
+            {"type":"pixels","pixels":"0 0 H2 ".repeat(25537)}
+        ]}}),
+    );
+    assert!(tool_failed(&stamps), "{stamps}");
+    let text = failure_text(&stamps);
+    assert!(text.contains("65536"), "{text}");
+    assert!(text.contains("65537"), "{text}");
+
+    // Both batches were rejected before executing: canvas and history are the
+    // one-bead picture with exactly one undo step.
+    let still = process.request(
+        6,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"budget-still","output":"pixel"}}),
+    );
+    assert_eq!(response_png(&still), painted);
+    let undone = process.request(7, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), blank);
+    let empty = process.exchange(8, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #40: `undo({ steps: 0 })` is a tool error demanding `>= 1` and reverts
+/// nothing; omitting `steps` still reverts exactly one step, and `steps` beyond
+/// the history still reverts every available step.
+#[test]
+fn stdio_undo_rejects_zero_steps_without_reverting_anything() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"undo-zero-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let blank = response_png(&created);
+    let first = response_png(&process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 纯黑"}}),
+    ));
+    let second = response_png(&process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"3 3 正红"}}),
+    ));
+
+    let zero = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":0}}),
+    );
+    assert!(tool_failed(&zero), "{zero}");
+    let text = failure_text(&zero);
+    assert!(text.contains("大于等于 1"), "{text}");
+
+    // Nothing was reverted: both steps are still there.
+    let still = process.request(
+        6,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"undo-zero","output":"pixel"}}),
+    );
+    assert_eq!(response_png(&still), second);
+    let one = process.request(7, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&one), first);
+    let rest = process.request(
+        8,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":2}}),
+    );
+    assert_eq!(response_png(&rest), blank);
+    let empty = process.exchange(9, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
