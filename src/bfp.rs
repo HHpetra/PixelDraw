@@ -66,11 +66,29 @@ pub fn encode_bfp(
             cells.len()
         ));
     }
-    if background == Some(BeadId::EMPTY) {
-        return Err(
-            "BFP1 背景色非法：has_background 的背景色必须是实际颜色（空格背景请不带背景色）。"
-                .to_string(),
-        );
+    for (position, cell) in cells.iter().enumerate() {
+        if !is_valid_bead(*cell) {
+            return Err(format!(
+                "BFP1 编码输入非法：第 {} 格的豆子标识 ({},{}) 非法：空格是 (0,0)，颜色必须 pack_id 1..=65535 且 color_idx 1..=255。",
+                position + 1,
+                cell.pack_id,
+                cell.color_idx
+            ));
+        }
+    }
+    if let Some(background) = background {
+        if background == BeadId::EMPTY {
+            return Err(
+                "BFP1 背景色非法：has_background 的背景色必须是实际颜色（空格背景请不带背景色）。"
+                    .to_string(),
+            );
+        }
+        if !is_valid_bead(background) {
+            return Err(format!(
+                "BFP1 编码输入非法：背景色的豆子标识 ({},{}) 非法：颜色必须 pack_id 1..=65535 且 color_idx 1..=255。",
+                background.pack_id, background.color_idx
+            ));
+        }
     }
 
     // 局部色表只收格子实际出现的颜色，按 (pack_id, color_idx) 升序去重。
@@ -96,6 +114,12 @@ pub fn encode_bfp(
     if pack_ids.is_empty() {
         // 全空格且无背景的规范化特例：pack_count = 1、pack_ids = [1]。
         pack_ids.push(1);
+    }
+    if pack_ids.len() > 8 {
+        return Err(format!(
+            "BFP1 编码输入非法：色卡包数 {} 超出上限，单张图纸最多组合 8 个色卡包。",
+            pack_ids.len()
+        ));
     }
     let compact = pack_ids.len() == 1;
 
@@ -374,6 +398,13 @@ impl<'a> Reader<'a> {
     fn rest(&self) -> &'a [u8] {
         &self.bytes[self.at..]
     }
+}
+
+/// One cell's stable identity is either 空格 [`BeadId::EMPTY`] `(0, 0)` or a
+/// real bead with both halves allocated (`pack_id` `1..=65535`, `color_idx`
+/// `1..=255`).
+fn is_valid_bead(bead: BeadId) -> bool {
+    bead == BeadId::EMPTY || (bead.pack_id != 0 && bead.color_idx != 0)
 }
 
 /// Serialize local indices in the payload symbol width (`wide = 0`: one byte
@@ -1155,5 +1186,70 @@ mod tests {
         }
         assert!(decode_bfp(&raw_base).is_ok(), "raw 基础向量必须可解码");
         assert!(decode_bfp(&rle_base).is_ok(), "RLE 基础向量必须可解码");
+    }
+
+    /// #79 (T2)：编码侧同样严格——非法尺寸、格子数不符、非法豆子标识、非法
+    /// 背景色与超过 8 个色卡包都返回点名原因的错误，绝不产出畸形字节。
+    #[test]
+    fn encode_rejects_illegal_matrices_with_its_own_reason() {
+        let bead = BeadId {
+            pack_id: 1,
+            color_idx: 5,
+        };
+        let cases: Vec<(u16, u16, Vec<BeadId>, Option<BeadId>, &str)> = vec![
+            (0, 1, vec![], None, "尺寸非法"),
+            (1, 0, vec![], None, "尺寸非法"),
+            (1, 1, vec![], None, "格子数"),
+            (2, 1, vec![bead], None, "格子数"),
+            // 空格是 (0,0)：两个分量一个 0 一个非 0 的标识都非法。
+            (
+                1,
+                1,
+                vec![BeadId {
+                    pack_id: 0,
+                    color_idx: 5,
+                }],
+                None,
+                "豆子标识",
+            ),
+            (
+                1,
+                1,
+                vec![BeadId {
+                    pack_id: 9,
+                    color_idx: 0,
+                }],
+                None,
+                "豆子标识",
+            ),
+            (1, 1, vec![BeadId::EMPTY], Some(BeadId::EMPTY), "背景色非法"),
+            (
+                1,
+                1,
+                vec![BeadId::EMPTY],
+                Some(BeadId {
+                    pack_id: 0,
+                    color_idx: 3,
+                }),
+                "豆子标识",
+            ),
+        ];
+        for (width, height, cells, background, reason) in cases {
+            let err = match encode_bfp(width, height, &cells, background) {
+                Ok(bytes) => panic!("应当拒绝却编码出 {bytes:02X?}"),
+                Err(err) => err,
+            };
+            assert!(err.contains(reason), "{reason} 缺失于：{err}");
+        }
+
+        // 9 个色卡包超出单张图纸上限 8。
+        let nine_packs: Vec<BeadId> = (1..=9u16)
+            .map(|pack_id| BeadId {
+                pack_id,
+                color_idx: 1,
+            })
+            .collect();
+        let err = encode_bfp(9, 1, &nine_packs, None).unwrap_err();
+        assert!(err.contains("8 个色卡包"), "{err}");
     }
 }
