@@ -1904,6 +1904,43 @@ fn stdio_batch_prevalidation_aggregates_step_errors_with_candidates_and_rolls_ba
     assert!(tool_failed(&empty), "{empty}");
 }
 
+/// #61 (T6): the aggregated answer lists at most ten step errors and closes
+/// with the total, so a batch full of mistakes still reports how much work is
+/// waiting without flooding the caller's context.
+#[test]
+fn stdio_batch_error_list_stops_after_ten_and_reports_the_total() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"none"}}),
+    );
+
+    // Twelve illegal steps: every one of them carries an illegal brush.
+    let ops: Vec<Value> = (0..12)
+        .map(|_| json!({"type":"pixels","pixels":"0 0 纯黑","brush":3}))
+        .collect();
+    let failed = process.exchange(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"none","ops":ops}}),
+    );
+    assert!(tool_failed(&failed), "{failed}");
+    let text = failure_text(&failed);
+    assert_eq!(text.matches("- 第 ").count(), 10, "{text}");
+    for step in 1..=10 {
+        assert!(text.contains(&format!("- 第 {step} 步（pixels）：")), "{text}");
+    }
+    assert!(!text.contains("第 11 步"), "{text}");
+    assert!(!text.contains("第 12 步"), "{text}");
+    assert!(
+        text.trim_end()
+            .ends_with("（共 12 条错误，仅显示前 10 条。）"),
+        "{text}"
+    );
+}
+
 #[test]
 fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
     let output = tempfile::tempdir().unwrap();

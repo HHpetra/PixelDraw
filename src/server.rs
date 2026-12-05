@@ -512,12 +512,25 @@ fn prevalidate_ops(
     errors
 }
 
+/// How many step errors one aggregated answer lists at most. A batch may be
+/// all wrong; the caller still gets the first ten with their step numbers and
+/// the total count instead of one error per round trip.
+const MAX_REPORTED_ERRORS: usize = 10;
+
 /// The aggregated pre-validation answer for a rejected batch: one `- 第 n 步
-/// （op）：原因` line per illegal step, in ascending step order.
+/// （op）：原因` line per illegal step, in ascending step order, at most
+/// [`MAX_REPORTED_ERRORS`] of them, and — only when more errors were found — a
+/// closing note carrying the total and the truncation.
 fn aggregated_error_message(errors: &[(usize, &'static str, String)]) -> String {
     let mut text = String::from("批量预校验未通过，整批已拒绝，画布与 undo 历史不变：");
-    for (step, op, reason) in errors {
+    for (step, op, reason) in errors.iter().take(MAX_REPORTED_ERRORS) {
         text.push_str(&format!("\n- 第 {step} 步（{op}）：{reason}"));
+    }
+    if errors.len() > MAX_REPORTED_ERRORS {
+        text.push_str(&format!(
+            "\n（共 {} 条错误，仅显示前 {MAX_REPORTED_ERRORS} 条。）",
+            errors.len()
+        ));
     }
     text
 }
