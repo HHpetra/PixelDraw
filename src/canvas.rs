@@ -1460,7 +1460,8 @@ impl Canvas {
             });
         }
         Ok(())
-    }    /// Render this canvas at `SCALE` with nearest-neighbor scaling.
+    }
+    /// Render this canvas at `SCALE` with nearest-neighbor scaling.
     ///
     /// Same bytes as [`CanvasFrame::encode_png_8x`]; kept for tests, since
     /// every production export encodes a [`CanvasFrame`] snapshot.
@@ -1704,7 +1705,8 @@ mod tests {
         );
         // A line crossing the canvas from far left clips to the visible span.
         let mut line = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
-        line.paint_line(-3, 0, 6, 0, "纯黑", BrushSize::One).unwrap();
+        line.paint_line(-3, 0, 6, 0, "纯黑", BrushSize::One)
+            .unwrap();
         assert_eq!(
             cells_with(&line, black()),
             HashSet::from([(0, 0), (1, 0), (2, 0), (3, 0)])
@@ -3619,9 +3621,7 @@ mod tests {
             "line {x0},{y0}->{x1},{y1} painted extra cells"
         );
         assert_eq!(cells.len(), written);
-        assert!(
-            cells.contains(&(x0 as u32, y0 as u32)) && cells.contains(&(x1 as u32, y1 as u32))
-        );
+        assert!(cells.contains(&(x0 as u32, y0 as u32)) && cells.contains(&(x1 as u32, y1 as u32)));
         assert!(
             is_8_connected_region(&cells),
             "line {x0},{y0}->{x1},{y1} has a gap: {cells:?}"

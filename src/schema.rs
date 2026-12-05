@@ -280,7 +280,8 @@ pub(crate) struct DrawDiamondRequest {
 
 impl DrawDiamondRequest {
     /// The wire field set, shared by the deserializer and its error texts.
-    const FIELDS: &'static [&'static str] = &["x", "y", "width", "height", "color", "fill", "brush"];
+    const FIELDS: &'static [&'static str] =
+        &["x", "y", "width", "height", "color", "fill", "brush"];
     /// The retired center/half-axis parameters that must fail by name.
     const RETIRED: &'static [&'static str] = &["cx", "cy", "rx", "ry"];
 }
@@ -390,9 +391,7 @@ impl<'de> Deserialize<'de> for DrawDiamondRequest {
 /// coordinate fields. Deserialization still uses plain `i32` pairs.
 #[allow(dead_code)] // Schema-only marker type: the field is never read.
 #[derive(schemars::JsonSchema)]
-pub(crate) struct BoundedCoord(
-    #[schemars(range(min = COORD_MIN, max = COORD_MAX))] i32,
-);
+pub(crate) struct BoundedCoord(#[schemars(range(min = COORD_MIN, max = COORD_MAX))] i32);
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
