@@ -656,7 +656,7 @@ mod tests {
         let header = HeaderLine {
             schema_version: 1,
             session_id: "1767000000123-7-1".into(),
-            pixeldraw_version: "0.2.2".into(),
+            pixeldraw_version: "0.3.0".into(),
             git_commit: "unknown".into(),
             palette_packs: vec![PalettePackLine {
                 pack_id: 1,
@@ -672,7 +672,7 @@ mod tests {
             concat!(
                 "{\"type\":\"header\",\"schema_version\":1,",
                 "\"session_id\":\"1767000000123-7-1\",",
-                "\"pixeldraw_version\":\"0.2.2\",",
+                "\"pixeldraw_version\":\"0.3.0\",",
                 "\"git_commit\":\"unknown\",",
                 "\"palette_packs\":[{\"pack_id\":1,\"name\":\"mard-221\",\"version\":\"1.0.0\",",
                 "\"sha256\":\"a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a\"}],",
@@ -694,7 +694,7 @@ mod tests {
             concat!(
                 "{\"type\":\"header\",\"schema_version\":1,",
                 "\"session_id\":\"1767000000123-7-1\",",
-                "\"pixeldraw_version\":\"0.2.2\",",
+                "\"pixeldraw_version\":\"0.3.0\",",
                 "\"git_commit\":\"unknown\",",
                 "\"palette_packs\":[{\"pack_id\":1,\"name\":\"mard-221\",\"version\":\"1.0.0\",",
                 "\"sha256\":\"a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a\"}],",
@@ -821,7 +821,7 @@ mod tests {
         let header = LogLine::Header(HeaderLine {
             schema_version: 1,
             session_id: "1767000000123-7-1".into(),
-            pixeldraw_version: "0.2.2".into(),
+            pixeldraw_version: "0.3.0".into(),
             git_commit: "unknown".into(),
             palette_packs: vec![PalettePackLine {
                 pack_id: 1,
@@ -974,7 +974,7 @@ mod tests {
             session_id: "1767000000123-7-1".into(),
             created_ts_ms: 1_767_000_000_123,
             stamp: BuildStamp {
-                pixeldraw_version: "0.2.2".into(),
+                pixeldraw_version: "0.3.0".into(),
                 git_commit: "unknown".into(),
             },
             pack: crate::palette::mard_221(),
@@ -1024,13 +1024,15 @@ mod tests {
     fn finalize_appends_after_the_hash_of_every_earlier_line() {
         let mut log = sample_session();
         let export = log.export_jsonl(sample_finalize()).unwrap();
+        // #83 (T6)：版本字面量随包版本升到 0.3.0 后，正文哈希由同一独立实现
+        // （.NET SHA256）对新正文重算钉死。
         assert_eq!(
             export.log_body_sha256,
-            "cf9677e1b76331089182b6885626a8a541e9de639a5973521313134493aab325"
+            "72973f4c75f70552713715799e20ba56c7b7f4032c7363952aa202c21120a103"
         );
         let expected = concat!(
             "{\"type\":\"header\",\"schema_version\":1,\"session_id\":\"1767000000123-7-1\",",
-            "\"pixeldraw_version\":\"0.2.2\",\"git_commit\":\"unknown\",",
+            "\"pixeldraw_version\":\"0.3.0\",\"git_commit\":\"unknown\",",
             "\"palette_packs\":[{\"pack_id\":1,\"name\":\"mard-221\",\"version\":\"1.0.0\",",
             "\"sha256\":\"a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a\"}],",
             "\"created_at_utc\":\"2025-12-29T09:20:00Z\"}\n",
@@ -1043,7 +1045,7 @@ mod tests {
             "{\"type\":\"finalize\",\"exported_at_utc\":\"2025-12-29T09:20:01Z\",",
             "\"canvas_sha256\":\"a3eda87a6107164f014beb55dcd6594631cf844d38350dc3a53c5fea84133a61\",",
             "\"bfp_sha256\":\"0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0\",",
-            "\"log_body_sha256\":\"cf9677e1b76331089182b6885626a8a541e9de639a5973521313134493aab325\",",
+            "\"log_body_sha256\":\"72973f4c75f70552713715799e20ba56c7b7f4032c7363952aa202c21120a103\",",
             "\"effective_ops\":2,\"width\":2,\"height\":2,\"used_colors\":1,\"total_beads\":4,",
             "\"counts\":[[\"H2\",4]]}\n",
         );
@@ -1109,7 +1111,7 @@ mod tests {
     #[test]
     fn build_stamp_and_palette_quadruple_lock_the_reproducible_build() {
         let stamp = BuildStamp::current();
-        assert_eq!(stamp.pixeldraw_version, "0.2.2");
+        assert_eq!(stamp.pixeldraw_version, "0.3.0");
         assert_eq!(stamp.git_commit, env!("PIXELDRAW_GIT_COMMIT"));
         assert!(
             stamp.git_commit == "unknown"

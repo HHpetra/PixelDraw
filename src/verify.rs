@@ -1193,7 +1193,7 @@ mod tests {
         const HEADER_BAD_PALETTE: &str = concat!(
             "{\"type\":\"header\",\"schema_version\":1,",
             "\"session_id\":\"1767000000123-7-1\",",
-            "\"pixeldraw_version\":\"0.2.2\",\"git_commit\":\"unknown\",",
+            "\"pixeldraw_version\":\"0.3.0\",\"git_commit\":\"unknown\",",
             "\"palette_packs\":[{\"pack_id\":1,\"name\":\"mard-221\",\"version\":\"1.0.0\",",
             "\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}],",
             "\"created_at_utc\":\"2025-12-29T09:20:00Z\"}"
@@ -1231,7 +1231,7 @@ mod tests {
         const HEADER_TAMPERED: &str = concat!(
             "{\"type\":\"header\",\"schema_version\":1,",
             "\"session_id\":\"1767000000123-7-2\",",
-            "\"pixeldraw_version\":\"0.2.2\",\"git_commit\":\"unknown\",",
+            "\"pixeldraw_version\":\"0.3.0\",\"git_commit\":\"unknown\",",
             "\"palette_packs\":[{\"pack_id\":1,\"name\":\"mard-221\",\"version\":\"1.0.0\",",
             "\"sha256\":\"a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a\"}],",
             "\"created_at_utc\":\"2025-12-29T09:20:00Z\"}"
@@ -1268,11 +1268,14 @@ mod tests {
     /// #82 (T5)：结构校验的字面夹具 —— 行文本与 T3/T4 决策笔记里由独立实现
     /// （.NET SHA256）钉死的哈希字面量配套，不是由被测实现回算的。
     /// 独立实现（.NET SHA256）对字面正文算出的钉死哈希（含每行 `\n`）。
-    const BODY_A_SHA: &str = "59836a9f23466d586eb35da6a4db23c4a09eddbbd58437133ed29b5ce7633b0f";
-    const BODY_B_SHA: &str = "f4390f53ebb2adeaa9af74b3e2194a14d6829914a2ddda4b8f18f8c7bfee19cd";
+    /// #83 (T6)：夹具里 `pixeldraw_version` 随包版本升到 0.3.0 后，覆盖正文
+    /// 哈希的 BODY_A / BODY_B / BODY_D / BODY_E 由同一独立实现重算钉死
+    /// （BODY_C 的正文含 `9.9.9` 版本夹具，不受版本升级影响、原值保留）。
+    const BODY_A_SHA: &str = "5c45e5176bb1e75866801229f7711c67b45b244846f1717831404a3b4b70c91e";
+    const BODY_B_SHA: &str = "03e254cbdaabc10732bd9aa07f3dec8e3d4439f036cfe7ef3e7bacbb0311dd6c";
     const BODY_C_SHA: &str = "087fc61bf64c56a7e9c5bd3dcc4fd6f7744211496ebf581840214e46583c2f9f";
-    const BODY_D_SHA: &str = "3cdac2456564c596930eec62f474fdc005acbc4481866f3099d8e8086ca3dd77";
-    const BODY_E_SHA: &str = "527c5d6c091ead73f75b4ba0e047b57e401565e81656f2ded72536246f5a63f9";
+    const BODY_D_SHA: &str = "b7cf7fca12a6b7201facd470efc08cdb8cf7ea216d5e11fcc5785e8e6c18ea4a";
+    const BODY_E_SHA: &str = "2e0f1f061d6203a34e18c9301b7e00f52b20a5f9f025febd07063f1d820f0f0c";
     /// 独立字面向量：2×2 全 H2、2×2 (0,0)=F2（T3 决策笔记的 canvas_sha256 表）
     /// 与 T81 钉死的 20 字节 `.bfp` 的字节哈希。
     const H2_ALL_SHA: &str = "a3eda87a6107164f014beb55dcd6594631cf844d38350dc3a53c5fea84133a61";
@@ -1283,7 +1286,7 @@ mod tests {
     const HEADER_LINE: &str = concat!(
         "{\"type\":\"header\",\"schema_version\":1,",
         "\"session_id\":\"1767000000123-7-1\",",
-        "\"pixeldraw_version\":\"0.2.2\",\"git_commit\":\"unknown\",",
+        "\"pixeldraw_version\":\"0.3.0\",\"git_commit\":\"unknown\",",
         "\"palette_packs\":[{\"pack_id\":1,\"name\":\"mard-221\",\"version\":\"1.0.0\",",
         "\"sha256\":\"a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a\"}],",
         "\"created_at_utc\":\"2025-12-29T09:20:00Z\"}"

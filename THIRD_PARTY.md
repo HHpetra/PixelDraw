@@ -33,6 +33,22 @@ trademark and is not covered by this repository's MIT license.
 ## Dependencies and images
 
 Rust dependencies retain their own licenses; exact versions are in Cargo.lock.
+The data-export work of 0.3.0 introduces three crates worth naming explicitly:
+
+- **sha2** (0.10.x) computes the `canvas_sha256` / `palette_sha256` content
+  hashes and the `.bfp` / log / manifest file hashes. Copyright (c) 2016-2024
+  The RustCrypto Project Developers, dual-licensed under **MIT OR Apache-2.0**.
+- **zstd** (0.13.x) compresses and decompresses the session drawing log
+  (`.bflog.jsonl.zst`). Copyright (c) 2016 Alexandre Bury / Nick Babenko,
+  dual-licensed under **MIT OR Apache-2.0**. It links **zstd-sys** (2.2.x),
+  which vendors the reference **zstd** C library (v1.6.0) from Facebook / Meta;
+  those bundled C sources are dual-licensed under the **BSD 3-Clause License OR
+  GPLv2** (see the license header of each vendored source in the `zstd-sys`
+  crate). PixelDraw builds the BSD-licensed path of that dual license.
+- **serde_json** (1.0.x), promoted from a dev-dependency in 0.3.0, serializes
+  the session log and manifest JSON. Copyright (c) 2017 Serde Contributors,
+  dual-licensed under **MIT OR Apache-2.0**.
+
 Selected existing output images are included in docs/images at the maintainer's
 request for README galleries. Their original paths and export dimensions are
 listed in docs/images/README.md. This does not grant rights to any underlying
