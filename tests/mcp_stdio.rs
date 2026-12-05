@@ -1930,7 +1930,10 @@ fn stdio_batch_error_list_stops_after_ten_and_reports_the_total() {
     let text = failure_text(&failed);
     assert_eq!(text.matches("- 第 ").count(), 10, "{text}");
     for step in 1..=10 {
-        assert!(text.contains(&format!("- 第 {step} 步（pixels）：")), "{text}");
+        assert!(
+            text.contains(&format!("- 第 {step} 步（pixels）：")),
+            "{text}"
+        );
     }
     assert!(!text.contains("第 11 步"), "{text}");
     assert!(!text.contains("第 12 步"), "{text}");

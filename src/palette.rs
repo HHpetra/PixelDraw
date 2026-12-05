@@ -379,10 +379,8 @@ pub fn suggest_colors(mode: PaletteMode, input: &str) -> Vec<String> {
         .colors()
         .iter()
         .map(|color| {
-            let distance = edit_distance(input, color.name).min(edit_distance(
-                &upper,
-                &color.code.to_ascii_uppercase(),
-            ));
+            let distance = edit_distance(input, color.name)
+                .min(edit_distance(&upper, &color.code.to_ascii_uppercase()));
             (distance, color)
         })
         .collect();
@@ -897,7 +895,9 @@ mod tests {
                 let (name, code) = entry.split_once('(').unwrap_or_else(|| panic!("{entry}"));
                 let code = code.strip_suffix(')').unwrap_or_else(|| panic!("{entry}"));
                 assert!(
-                    mode.colors().iter().any(|c| c.name == name && c.code == code),
+                    mode.colors()
+                        .iter()
+                        .any(|c| c.name == name && c.code == code),
                     "{entry} is not a {} palette entry",
                     mode.as_str()
                 );

@@ -2637,10 +2637,12 @@ mod tests {
     async fn batch_caps_accept_1024_steps_and_reject_1025_on_both_entry_points() {
         let dir = tempfile::tempdir().unwrap();
         let server = PixelDraw::new(dir.path().to_path_buf());
-        let step = || DrawOp::Pixels(DrawPixelsRequest {
-            pixels: "0 0 纯黑".into(),
-            brush: None,
-        });
+        let step = || {
+            DrawOp::Pixels(DrawPixelsRequest {
+                pixels: "0 0 纯黑".into(),
+                brush: None,
+            })
+        };
         let accepted: Vec<DrawOp> = (0..1024).map(|_| step()).collect();
         let mut rejected = accepted.clone();
         rejected.push(step());
@@ -2751,8 +2753,9 @@ mod tests {
             serde_json::from_value(serde_json::Value::Array(steps)).expect("typed op fixtures")
         };
 
-        let too_many_points: Vec<serde_json::Value> =
-            (0..1025).map(|i| serde_json::json!([i % 8, i / 8 % 8])).collect();
+        let too_many_points: Vec<serde_json::Value> = (0..1025)
+            .map(|i| serde_json::json!([i % 8, i / 8 % 8]))
+            .collect();
         let geometry_and_colors = run(ops(vec![
             serde_json::json!({"type":"line","x0":400,"y0":0,"x1":1,"y1":1,"color":"H7"}),
             serde_json::json!({"type":"pixels","pixels":"0 400 F2"}),

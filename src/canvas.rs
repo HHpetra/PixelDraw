@@ -3904,7 +3904,10 @@ mod tests {
             .unwrap_err();
         let message = err.to_string();
         assert!(message.contains("未知颜色「f」"), "{message}");
-        assert!(message.contains("调用 list_colors 查看完整列表"), "{message}");
+        assert!(
+            message.contains("调用 list_colors 查看完整列表"),
+            "{message}"
+        );
         assert!(
             message.contains("中国红(F5)、正红(F2)、深棕(F11)"),
             "{message}"
