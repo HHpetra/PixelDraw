@@ -230,7 +230,9 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
     }
     let pack_count = reader.take_u8("pack_count")?;
     if pack_count == 0 || pack_count > 8 {
-        return Err(format!("BFP1 pack_count 非法：{pack_count}（必须在 1..=8）。"));
+        return Err(format!(
+            "BFP1 pack_count 非法：{pack_count}（必须在 1..=8）。"
+        ));
     }
     if compact && pack_count != 1 {
         return Err(format!(
@@ -259,7 +261,12 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
         pack_ids.push(pack_id);
     }
     let background = if flags & FLAG_HAS_BACKGROUND != 0 {
-        Some(read_bead_entry(&mut reader, compact, &pack_ids, pack_count)?)
+        Some(read_bead_entry(
+            &mut reader,
+            compact,
+            &pack_ids,
+            pack_count,
+        )?)
     } else {
         None
     };
@@ -277,17 +284,17 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
     let mut palette = Vec::new();
     for index in 0..k {
         let bead = read_bead_entry(&mut reader, compact, &pack_ids, pack_count)?;
-        if let Some(&previous) = palette.last() {
-            if bead <= previous {
-                return Err(format!(
-                    "BFP1 local_palette 未按 (pack_id, color_idx) 严格升序：第 {} 项 ({},{}) 不大于前一项 ({},{})。",
-                    index + 1,
-                    bead.pack_id,
-                    bead.color_idx,
-                    previous.pack_id,
-                    previous.color_idx
-                ));
-            }
+        if let Some(&previous) = palette.last()
+            && bead <= previous
+        {
+            return Err(format!(
+                "BFP1 local_palette 未按 (pack_id, color_idx) 严格升序：第 {} 项 ({},{}) 不大于前一项 ({},{})。",
+                index + 1,
+                bead.pack_id,
+                bead.color_idx,
+                previous.pack_id,
+                previous.color_idx
+            ));
         }
         palette.push(bead);
     }
@@ -318,8 +325,10 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
             ));
         }
         if wide {
-            raw.chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
                 .collect()
         } else {
             raw.iter().map(|byte| u16::from(*byte)).collect()
@@ -418,11 +427,7 @@ fn serialize_symbols(symbols: &[u16], wide: bool) -> Vec<u8> {
 }
 
 fn symbol_size(wide: bool) -> usize {
-    if wide {
-        2
-    } else {
-        1
-    }
+    if wide { 2 } else { 1 }
 }
 
 /// Write one `local_palette` / `background_color` entry: the compact form is
@@ -652,12 +657,31 @@ mod tests {
         );
         // 2×1「(1,5) 豆 + 空格」：行优先即 (1,5) 在前。
         assert_eq!(
-            canvas_sha256(2, 1, &[BeadId { pack_id: 1, color_idx: 5 }, BeadId::EMPTY]).unwrap(),
+            canvas_sha256(
+                2,
+                1,
+                &[
+                    BeadId {
+                        pack_id: 1,
+                        color_idx: 5
+                    },
+                    BeadId::EMPTY
+                ]
+            )
+            .unwrap(),
             "e725f27339e61bbd5c3384dd5ba32c3ecfed02adc5eba54cc3dd31f2ebd56aaa"
         );
         // 1×1 H2 雪白豆 (1, 185)：空格与 H2 白豆是两件事，哈希也不同。
         assert_eq!(
-            canvas_sha256(1, 1, &[BeadId { pack_id: 1, color_idx: 185 }]).unwrap(),
+            canvas_sha256(
+                1,
+                1,
+                &[BeadId {
+                    pack_id: 1,
+                    color_idx: 185
+                }]
+            )
+            .unwrap(),
             "43c3c505ce60fc9dfcc3f42935a01f2b1d7fe38c1975af3d90fbbb4c0b3aff89"
         );
     }
@@ -831,7 +855,12 @@ mod tests {
             },
         ];
         let bytes = encode_bfp(2, 2, &checker, None).unwrap();
-        assert_eq!(bytes[5] & FLAG_CODEC, 0, "棋盘格必须回退 raw：{:02X?}", bytes);
+        assert_eq!(
+            bytes[5] & FLAG_CODEC,
+            0,
+            "棋盘格必须回退 raw：{:02X?}",
+            bytes
+        );
         assert_eq!(decode_bfp(&bytes).unwrap().cells, checker);
     }
 
@@ -929,7 +958,13 @@ mod tests {
         );
         // 解码 → 再编码：规范化字节原样稳定。
         assert_eq!(
-            encode_bfp(decoded.width, decoded.height, &decoded.cells, decoded.background).unwrap(),
+            encode_bfp(
+                decoded.width,
+                decoded.height,
+                &decoded.cells,
+                decoded.background
+            )
+            .unwrap(),
             expected
         );
     }
@@ -1100,7 +1135,10 @@ mod tests {
             unordered.push(0x02); // K = 2
             unordered.extend(entries);
             unordered.extend([0x01, 0x02]); // payload 2 格
-            cases.push((unordered, "local_palette 未按 (pack_id, color_idx) 严格升序"));
+            cases.push((
+                unordered,
+                "local_palette 未按 (pack_id, color_idx) 严格升序",
+            ));
         }
 
         for (bytes, reason) in cases {
@@ -1197,7 +1235,7 @@ mod tests {
             pack_id: 1,
             color_idx: 5,
         };
-        let cases: Vec<(u16, u16, Vec<BeadId>, Option<BeadId>, &str)> = vec![
+        let cases = vec![
             (0, 1, vec![], None, "尺寸非法"),
             (1, 0, vec![], None, "尺寸非法"),
             (1, 1, vec![], None, "格子数"),
@@ -1291,10 +1329,7 @@ mod tests {
         ] {
             let bytes = encode_bfp(128, 128, &cells, None).unwrap();
             let decoded = decode_bfp(&bytes).unwrap();
-            assert_eq!(
-                decoded.cells, cells,
-                "{name}：解码矩阵必须与编码前逐格一致"
-            );
+            assert_eq!(decoded.cells, cells, "{name}：解码矩阵必须与编码前逐格一致");
         }
     }
 
@@ -1328,7 +1363,10 @@ mod tests {
         .into_iter()
         .map(|background| hash_of(&encode_bfp(1, 1, &[cell], background).unwrap()))
         .collect();
-        assert!(hashes.windows(2).all(|pair| pair[0] == pair[1]), "{hashes:?}");
+        assert!(
+            hashes.windows(2).all(|pair| pair[0] == pair[1]),
+            "{hashes:?}"
+        );
 
         // codec 差异：同一 4×1 同色矩阵，RLE 文件（FD 01）与 raw 文件 → 同哈希。
         let rle: [u8; 17] = [
@@ -1345,12 +1383,12 @@ mod tests {
         // 平移（1 → 2），矩阵完全相同 → 同哈希。
         let slots_shifted: ([u8; 22], [u8; 24]) = (
             [
-                0x42, 0x46, 0x50, 0x31, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00,
-                0x03, 0x00, 0x02, 0x00, 0x05, 0x01, 0x02, 0x01, 0x02,
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00, 0x03,
+                0x00, 0x02, 0x00, 0x05, 0x01, 0x02, 0x01, 0x02,
             ],
             [
-                0x42, 0x46, 0x50, 0x31, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x03, 0x01, 0x00,
-                0x02, 0x00, 0x03, 0x00, 0x02, 0x00, 0x05, 0x02, 0x02, 0x01, 0x02,
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x03, 0x01, 0x00, 0x02,
+                0x00, 0x03, 0x00, 0x02, 0x00, 0x05, 0x02, 0x02, 0x01, 0x02,
             ],
         );
         assert_eq!(
@@ -1361,10 +1399,14 @@ mod tests {
 
         // 空格与 H2 白豆是两件事：哈希不同；输出恒为 64 位小写十六进制。
         let empty_hash = canvas_sha256(1, 1, &[BeadId::EMPTY]).unwrap();
-        let white_hash = canvas_sha256(1, 1, &[BeadId {
-            pack_id: 1,
-            color_idx: 185,
-        }])
+        let white_hash = canvas_sha256(
+            1,
+            1,
+            &[BeadId {
+                pack_id: 1,
+                color_idx: 185,
+            }],
+        )
         .unwrap();
         assert_ne!(empty_hash, white_hash);
         for hash in [&empty_hash, &white_hash, &hashes[0]] {
@@ -1383,24 +1425,23 @@ mod tests {
     fn decoding_never_panics_on_arbitrary_or_truncated_bytes() {
         let vectors: [&[u8]; 5] = [
             &[
-                0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00,
-                0x00,
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00,
             ],
             &[
-                0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x02, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00,
-                0x02, 0x05, 0x09, 0x01, 0x02,
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x02, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x02,
+                0x05, 0x09, 0x01, 0x02,
             ],
             &[
-                0x42, 0x46, 0x50, 0x31, 0x01, 0x05, 0x04, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00,
-                0x01, 0x07, 0xFD, 0x01,
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x05, 0x04, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01,
+                0x07, 0xFD, 0x01,
             ],
             &[
-                0x42, 0x46, 0x50, 0x31, 0x01, 0x10, 0x01, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00,
-                0x02, 0x00, 0x01, 0x07, 0x01, 0x00, 0x05, 0x01,
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x10, 0x01, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00, 0x02,
+                0x00, 0x01, 0x07, 0x01, 0x00, 0x05, 0x01,
             ],
             &[
-                0x42, 0x46, 0x50, 0x31, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00,
-                0x03, 0x00, 0x02, 0x00, 0x05, 0x01, 0x02, 0x01, 0x02,
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00, 0x03,
+                0x00, 0x02, 0x00, 0x05, 0x01, 0x02, 0x01, 0x02,
             ],
         ];
         for vector in vectors {
@@ -1431,5 +1472,56 @@ mod tests {
                 let _ = decode_bfp(&bytes);
             }
         }
+    }
+
+    /// #79 (T2)：标志位与长度的规范化规则——单包必 `compact_single_pack = 1`、
+    /// 多包必为 0；`K ≤ 255` 必 `wide_cell_index = 0`（`K > 255` 才开）；全空格
+    /// `K = 0` 且 payload 0 字节。
+    #[test]
+    fn flags_and_lengths_follow_the_canonical_rules() {
+        // 单包 1..=255 色：必紧凑、必窄索引。
+        for colors in [1usize, 2, 30, 255] {
+            let cells: Vec<BeadId> = (0..colors)
+                .map(|index| BeadId {
+                    pack_id: 1,
+                    color_idx: index as u8 + 1,
+                })
+                .collect();
+            let bytes = encode_bfp(colors as u16, 1, &cells, None).unwrap();
+            assert_eq!(
+                bytes[5] & FLAG_COMPACT_SINGLE_PACK,
+                FLAG_COMPACT_SINGLE_PACK,
+                "单包必紧凑（{colors} 色）：{:02X?}",
+                &bytes[..16]
+            );
+            assert_eq!(
+                bytes[5] & FLAG_WIDE_CELL_INDEX,
+                0,
+                "K ≤ 255 必窄索引（{colors} 色）"
+            );
+        }
+        // 多包：必不紧凑。
+        let two_packs = [
+            BeadId {
+                pack_id: 1,
+                color_idx: 1,
+            },
+            BeadId {
+                pack_id: 2,
+                color_idx: 1,
+            },
+        ];
+        let bytes = encode_bfp(2, 1, &two_packs, None).unwrap();
+        assert_eq!(bytes[5] & FLAG_COMPACT_SINGLE_PACK, 0, "多包不得紧凑");
+
+        // 全空格：K = 0、payload 0 字节（整个文件恰是 14 字节的头部）。
+        let empty = vec![BeadId::EMPTY; 7 * 9];
+        let bytes = encode_bfp(7, 9, &empty, None).unwrap();
+        assert_eq!(
+            bytes.len(),
+            14,
+            "K=0 的 payload 必须是 0 字节：{bytes:02X?}"
+        );
+        assert_eq!(bytes[13], 0x00, "K=0：{bytes:02X?}");
     }
 }
