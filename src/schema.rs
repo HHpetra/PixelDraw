@@ -46,6 +46,19 @@ impl ExportOutput {
     }
 }
 
+/// The preview attached to a `create_canvas` / `draw_batch` success response.
+///
+/// `Pixel` is the 8x pixel-art PNG, `Grid` the labeled 1px grid PNG of the
+/// whole canvas and `None` a text-only answer that encodes no PNG at all.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PreviewMode {
+    #[default]
+    Pixel,
+    Grid,
+    None,
+}
+
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateCanvasRequest {
@@ -65,6 +78,19 @@ pub(crate) struct CreateCanvasRequest {
     /// 可选铺底颜色（当前色表的中文名或 MARD 色号）。省略则沿用 background。指定后整张铺该色豆。不能与 background 为 empty 同时使用。
     #[serde(default)]
     pub(crate) background_color: Option<String>,
+    /// 可选初始绘制操作，与 draw_batch 的 ops 同构（按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸）。至少 1 步、最多与 draw_batch 共用同一步数上限；成功后初始 ops 就是初始画面，undo 从 0 步开始。
+    // `minItems` / `maxItems` read the shared batch cap so the schema cannot
+    // drift from the runtime limit (locked in `mod tests`).
+    #[serde(default)]
+    #[schemars(
+        with = "Vec<DrawOp>",
+        extend("minItems" = 1, "maxItems" = MAX_BATCH_OPS)
+    )]
+    pub(crate) ops: Option<Vec<DrawOp>>,
+    /// 预览模式：pixel（8 倍 PNG）、grid（1px 网格线与 0 基坐标标注 PNG）或 none（只返回文本、不编码 PNG）。带 ops 时省略默认 pixel；未传 ops 且省略时只返回文本。
+    #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["pixel", "grid", "none"]))]
+    pub(crate) preview: Option<PreviewMode>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
@@ -353,6 +379,10 @@ pub(crate) struct DrawBatchRequest {
     // the runtime cap in `server.rs` (locked in `mod tests`).
     #[schemars(extend("minItems" = 1, "maxItems" = MAX_BATCH_OPS))]
     pub(crate) ops: Vec<DrawOp>,
+    /// 预览模式：pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。
+    #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["pixel", "grid", "none"]))]
+    pub(crate) preview: Option<PreviewMode>,
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
@@ -1385,5 +1415,80 @@ mod tests {
                 .paint_curve(&[(0, 0), (1, 1)], "纯黑", BrushSize::One)
                 .is_ok()
         );
+    }
+
+    /// #58 (T3): `create_canvas` publishes the optional initial `ops` (at least
+    /// one step, at most the batch cap shared with `draw_batch`) and the
+    /// `preview` enum `pixel` / `grid` / `none`, both machine-readable and
+    /// strict: an unknown preview value or an unknown field rejects the whole
+    /// request.
+    #[test]
+    fn create_canvas_declares_ops_and_preview_with_machine_readable_bounds() {
+        let create = serde_json::to_value(schemars::schema_for!(CreateCanvasRequest)).unwrap();
+        let ops = &create["properties"]["ops"];
+        assert_eq!(ops["minItems"], 1, "{ops}");
+        assert_eq!(ops["maxItems"], serde_json::json!(MAX_BATCH_OPS), "{ops}");
+        let preview = &create["properties"]["preview"];
+        assert_eq!(preview["type"], "string", "{preview}");
+        assert_eq!(
+            preview["enum"],
+            serde_json::json!(["pixel", "grid", "none"]),
+            "{preview}"
+        );
+        assert_eq!(create["additionalProperties"], false, "{create}");
+
+        let created: CreateCanvasRequest = serde_json::from_str(
+            r#"{"width":1,"height":1,"ops":[{"type":"pixels","pixels":"0 0 正红"}],"preview":"grid"}"#,
+        )
+        .unwrap();
+        assert_eq!(created.ops.as_ref().unwrap().len(), 1);
+        assert!(matches!(created.preview, Some(PreviewMode::Grid)));
+        let plain: CreateCanvasRequest = serde_json::from_str(r#"{"width":1,"height":1}"#).unwrap();
+        assert!(plain.ops.is_none());
+        assert!(plain.preview.is_none());
+        for json in [
+            r#"{"width":1,"height":1,"preview":"png"}"#,
+            r#"{"width":1,"height":1,"ops":[{"type":"pixels","pixels":"0 0 正红"}],"prevue":"pixel"}"#,
+            r#"{"width":1,"height":1,"opsx":[]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CreateCanvasRequest>(json).is_err(),
+                "{json}"
+            );
+        }
+    }
+
+    /// #58 (T3): `draw_batch` publishes the optional `preview` enum — `pixel`
+    /// (the default when omitted), `grid` and `none` — strict and
+    /// machine-readable like `create_canvas`'s.
+    #[test]
+    fn draw_batch_declares_the_optional_preview_mode() {
+        let batch = serde_json::to_value(schemars::schema_for!(DrawBatchRequest)).unwrap();
+        let preview = &batch["properties"]["preview"];
+        assert_eq!(preview["type"], "string", "{preview}");
+        assert_eq!(
+            preview["enum"],
+            serde_json::json!(["pixel", "grid", "none"]),
+            "{preview}"
+        );
+        assert_eq!(batch["additionalProperties"], false, "{batch}");
+
+        let plain: DrawBatchRequest =
+            serde_json::from_str(r#"{"ops":[{"type":"pixels","pixels":"0 0 正红"}]}"#).unwrap();
+        assert!(plain.preview.is_none());
+        let hidden: DrawBatchRequest = serde_json::from_str(
+            r#"{"ops":[{"type":"pixels","pixels":"0 0 正红"}],"preview":"none"}"#,
+        )
+        .unwrap();
+        assert!(matches!(hidden.preview, Some(PreviewMode::None)));
+        for json in [
+            r#"{"ops":[{"type":"pixels","pixels":"0 0 正红"}],"preview":"png"}"#,
+            r#"{"ops":[{"type":"pixels","pixels":"0 0 正红"}],"previews":"pixel"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<DrawBatchRequest>(json).is_err(),
+                "{json}"
+            );
+        }
     }
 }
