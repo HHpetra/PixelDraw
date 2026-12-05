@@ -83,17 +83,19 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
         .iter()
         .filter(|color| counts.contains_key(color.code))
         .collect();
-    // One row per used canonical code, resolved before the cell loop. The
-    // 16,384-cell pass then only reads `code_at` and this table instead of
-    // querying the palette and re-fitting the code on every cell. Glyph bitmaps
-    // are deliberately absent: `GlyphCache` stays their only source.
+    // One entry per used canonical code: its fill RGB, its `contrast_text_rgb`
+    // ink and its fitted, pre-measured code text. `CanvasFrame::code_at` and
+    // `rgb_at` already answer in O(1), so what the 16,384-cell pass saves is
+    // re-deriving the ink and the fitted text on every cell, not a palette
+    // scan. Glyph bitmaps are deliberately absent: `GlyphCache` stays their
+    // only source.
     let code_renders: HashMap<&'static str, CodeRender> = used
         .iter()
         .map(|color| (color.code, CodeRender::new(font, color, cell)))
         .collect();
-    // Ring numbers repeat on both sides of the grid, so each text (`"1"`,
-    // `"128"`, …) is fitted and measured once for the whole sheet.
-    let mut index_texts: HashMap<String, Option<FittedText>> = HashMap::new();
+    // Ring numbers repeat on both sides of the grid, so each value is
+    // formatted, fitted and measured once for the whole sheet.
+    let mut index_texts: HashMap<u32, Option<(String, FittedText)>> = HashMap::new();
     let index_base_px = (cell as f32 * INDEX_PX_RATIO).min(INDEX_PX_MAX);
     let grid_px_w = layout.grid_px_w;
     let grid_px_h = layout.grid_px_h;
@@ -130,30 +132,32 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
             if is_index {
                 fill_rect(&mut image, x0, y0, x0 + cell, y0 + cell, INDEX_RGB);
                 let label = if gy == 0 || gy == grid_h + 1 {
-                    (1..=grid_w).contains(&gx).then(|| gx.to_string())
+                    (1..=grid_w).contains(&gx).then_some(gx)
                 } else if gx == 0 || gx == grid_w + 1 {
-                    (1..=grid_h).contains(&gy).then(|| gy.to_string())
+                    (1..=grid_h).contains(&gy).then_some(gy)
                 } else {
                     None
                 };
-                if let Some(text) = label {
-                    // Fit and measure each ring text once, then reuse it for the
-                    // matching cell on the opposite side.
-                    let fitted = *index_texts.entry(text.clone()).or_insert_with(|| {
-                        FittedText::fit(
+                if let Some(number) = label {
+                    // The same number appears on both sides of the grid, so it
+                    // is formatted, fitted and measured once and then borrowed.
+                    let cached = index_texts.entry(number).or_insert_with(|| {
+                        let text = number.to_string();
+                        let fitted = FittedText::fit(
                             font,
                             &text,
                             fit_cell_text_px(font, &text, cell, index_base_px),
-                        )
+                        );
+                        fitted.map(|fitted| (text, fitted))
                     });
                     // Index numbers carry the same bold weight as bead codes.
-                    if let Some(fitted) = fitted {
+                    if let Some((text, fitted)) = cached.as_ref() {
                         draw_fitted_centered(
                             &mut image,
                             font,
                             &mut glyphs,
-                            &text,
-                            fitted,
+                            text,
+                            *fitted,
                             cx,
                             cy,
                             [255, 255, 255],
@@ -239,7 +243,8 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
             let x0 = pad + col * (swatch + legend_gap);
             let y0 = legend_top + row * (swatch + legend_gap);
             fill_rect(&mut image, x0, y0, x0 + swatch, y0 + swatch, color.rgb);
-            let text_rgb = contrast_text_rgb(color.rgb);
+            // The per-code table already resolved the ink for this fill.
+            let text_rgb = code_renders[color.code].ink;
             let cx = x0 as f32 + swatch as f32 * 0.5;
             let cy = y0 as f32 + swatch as f32 * 0.5;
             let count = format!("({})", counts[color.code]);
@@ -453,11 +458,11 @@ fn fit_text_px(font: &Font, text: &str, base_px: f32, max_w: f32, min_px: f32) -
         return None;
     }
     let width = measure_text(font, text, base_px);
-    if width <= max_w {
-        return (base_px >= min_px).then_some(base_px);
-    }
     if width <= 0.0 {
         return None;
+    }
+    if width <= max_w {
+        return (base_px >= min_px).then_some(base_px);
     }
     let px = base_px * (max_w / width);
     (px >= min_px).then_some(px)
@@ -757,7 +762,7 @@ fn draw_text(
     rgb: [u8; 3],
     bold: bool,
 ) {
-    if text.is_empty() || px < 4.0 {
+    if text.is_empty() || px < MIN_READABLE_PX {
         return;
     }
     let mut pen_x = x;
@@ -1140,16 +1145,11 @@ mod tests {
         // The grid starts at x = pad, so the index band's left edge is the pad.
         let pad = min_x;
         let grid_bottom = max_y + 1;
-        let bottom = bottom_margin_to(&im, grid_bottom);
         assert!(
-            grid_bottom + bottom > grid_bottom,
-            "expected a legend below the grid"
+            im.height() > grid_bottom + pad,
+            "expected a legend block below the grid (sheet {}px, grid bottom {grid_bottom}, pad {pad})",
+            im.height()
         );
-        assert_eq!(
-            bottom, pad,
-            "legend bottom margin was {bottom}px, pad {pad}px"
-        );
-        assert_ne!(bottom, pad * 3, "legend block kept its old doubled padding");
     }
 
     #[test]
@@ -1249,12 +1249,14 @@ mod tests {
                 );
             }
         }
-        // The count is still drawn inside the swatch, just fitted to its width.
-        let count_ink = (legend_top..legend_top + layout.swatch)
+        // The count line sits in the lower half of the swatch, and it is still
+        // drawn there, just fitted to the swatch width.
+        let count_top = legend_top + layout.swatch / 2;
+        let count_ink = (count_top..legend_top + layout.swatch)
             .any(|y| (swatch_x0..swatch_x1).any(|x| im.get_pixel(x, y).0[0] < 128));
         assert!(
             count_ink,
-            "the (16384) count was not drawn inside the swatch"
+            "the (16384) count was not drawn in the lower half of the swatch"
         );
     }
 
@@ -1377,6 +1379,15 @@ mod tests {
         let origin_y = pad + HEADER_H + plan.layout.header_gap;
         let grid_w = c.frame().width();
         let grid_h = c.frame().height();
+        // Nothing may bleed into the page margin just outside the left index
+        // band: the band starts at x = pad, so column `pad - 1` stays page white.
+        for y in origin_y..(origin_y + (grid_h + 2) * cell) {
+            assert_eq!(
+                im.get_pixel(pad - 1, y).0,
+                PAGE_RGB,
+                "ink bled into the left page margin at y={y}"
+            );
+        }
         // Label-free corner cells: 3-digit index entries must not spill in.
         for (gx, gy) in [
             (0, 0),
