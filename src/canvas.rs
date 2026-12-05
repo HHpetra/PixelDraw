@@ -535,7 +535,7 @@ impl Canvas {
     /// Resolve one tool color that may be `-` for an empty cell (空格).
     ///
     /// Everything else goes through [`Self::resolve_cell`]; the trimmed `-` is
-    /// the empty-cell spelling shared by the seven geometry primitives and the
+    /// the empty-cell spelling shared by the nine geometry primitives and the
     /// `pixels`, `flood_fill` and `replace_color` operations, never an H2 white
     /// bead.
     fn resolve_optional_cell(&self, input: &str) -> Result<Cell, CanvasError> {
@@ -993,6 +993,56 @@ impl Canvas {
             shapes::rect_stroke_points(x0, y0, x1, y1)
         };
         // Fills paint the exact region; brush thickness only applies to strokes.
+        let brush = if fill { BrushSize::One } else { brush };
+        Ok(self.stamp_points(&points, cell, brush.size()))
+    }
+
+    /// Rounded rectangle over the inclusive corner box `(x0, y0)-(x1, y1)`
+    /// (reversed corners normalize) with corner `radius` in cells.
+    ///
+    /// `radius` clamps to `min(w, h) / 2` — an oversized value never fails —
+    /// and `radius == 0` paints the plain [`Self::paint_rect`], cell for cell.
+    /// A positive radius cuts each corner with the pixel circle of diameter
+    /// `2 * radius` (the cell-center rule shared with [`Self::paint_circle`]),
+    /// so the fill is strictly symmetric left-right and up-down, and
+    /// `fill: false` takes that fill's 1-cell outline (see
+    /// [`shapes::rounded_rect_fill_points_clipped`] /
+    /// [`shapes::rounded_rect_stroke_points_clipped`]). Both corners must sit
+    /// inside `COORD_MIN..=COORD_MAX`; the footprint clips at every canvas
+    /// edge. `-` clears the covered cells to 空格 (not an H2 bead), like every
+    /// shape color. The fill ignores `brush` like every filled shape; the
+    /// stroke stamps the same down-right `N×N` footprint as the other strokes.
+    ///
+    /// Stamp semantics like [`Self::paint`]: one call that stamps at least one
+    /// cell records one undo step even when the picture does not change, and a
+    /// footprint that clips down to zero cells records no step.
+    #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
+    pub fn paint_rounded_rect(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        radius: u32,
+        color: &str,
+        fill: bool,
+        brush: BrushSize,
+    ) -> Result<usize, CanvasError> {
+        require_geometry_coord(x0, y0)?;
+        require_geometry_coord(x1, y1)?;
+        let cell = self.resolve_optional_cell(color)?;
+        let points = if fill {
+            shapes::rounded_rect_fill_points_clipped(x0, y0, x1, y1, radius, self.fill_clip())
+        } else {
+            shapes::rounded_rect_stroke_points_clipped(
+                x0,
+                y0,
+                x1,
+                y1,
+                radius,
+                self.stroke_clip(brush),
+            )
+        };
         let brush = if fill { BrushSize::One } else { brush };
         Ok(self.stamp_points(&points, cell, brush.size()))
     }
@@ -3647,6 +3697,152 @@ mod tests {
                 Some("H2"),
             ]
         );
+    }
+
+    /// #68 (T5): `paint_rounded_rect` stamps the rounded-rectangle fill and
+    /// its one-cell outline; `color: "-"` clears to 空格 in both modes (never
+    /// an H2 bead), fills ignore `brush`, and a thick stroke stamps the same
+    /// down-right `N×N` footprint every other stroke uses.
+    #[test]
+    fn paint_rounded_rect_rounds_corners_and_hollows_with_dash() {
+        let mut canvas = Canvas::new(10, 10, PaletteMode::Colors24).unwrap();
+        // The 10×10 fill with `radius` 4 covers 88 cells and leaves the four
+        // corner notches empty; the fill ignores `brush`.
+        let written = canvas
+            .paint_rounded_rect(0, 0, 9, 9, 4, "纯黑", true, BrushSize::Two)
+            .unwrap();
+        assert_eq!(written, 88);
+        assert_eq!(canvas.undo_len(), 1);
+        for &(x, y) in &[
+            (0, 0),
+            (1, 0),
+            (8, 0),
+            (9, 0),
+            (0, 9),
+            (1, 9),
+            (8, 9),
+            (9, 9),
+            (0, 1),
+            (9, 1),
+            (0, 8),
+            (9, 8),
+        ] {
+            assert_eq!(
+                canvas.code_at((y * 10 + x) as usize),
+                Some("H2"),
+                "notch ({x},{y}) kept its bead"
+            );
+        }
+        for &(x, y) in &[(2, 0), (1, 1), (0, 2), (5, 5), (7, 9)] {
+            assert_eq!(
+                canvas.code_at((y * 10 + x) as usize),
+                Some("H7"),
+                "fill ({x},{y})"
+            );
+        }
+
+        // `-` hollows the 2×2 box to 空格, not back to H2.
+        let written = canvas
+            .paint_rounded_rect(4, 4, 5, 5, 1, "-", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(written, 4);
+        for &(x, y) in &[(4, 4), (5, 4), (4, 5), (5, 5)] {
+            assert_eq!(
+                canvas.code_at((y * 10 + x) as usize),
+                None,
+                "hollow ({x},{y})"
+            );
+        }
+
+        // A thick stroke stamps the down-right footprint: the 2×2 outline
+        // points cover the 3×3 block at the top-left and clip at the edges.
+        let mut thick = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        let written = thick
+            .paint_rounded_rect(0, 0, 1, 1, 0, "纯黑", false, BrushSize::Two)
+            .unwrap();
+        assert_eq!(written, 9);
+        assert_eq!(
+            thick.codes(),
+            [
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+            ]
+        );
+    }
+
+    /// #68 (T5): `radius` 0 paints the plain `rect`, cell for cell, in both
+    /// modes and with any brush (reversed corners normalize the same way), and
+    /// the stamp semantics match the other shapes: one call that stamps at
+    /// least one cell records one undo step even when the picture does not
+    /// change, a fully clipped footprint records none, and out-of-range
+    /// coordinates / unknown colors reject before anything is written.
+    #[test]
+    fn paint_rounded_rect_radius_zero_matches_paint_rect_and_keeps_stamp_undo_rules() {
+        for fill in [true, false] {
+            for brush in [BrushSize::One, BrushSize::Four] {
+                let mut rect = Canvas::new(6, 5, PaletteMode::Colors24).unwrap();
+                rect.paint_rect(1, 0, 4, 3, "正红", fill, brush).unwrap();
+                let mut rounded = Canvas::new(6, 5, PaletteMode::Colors24).unwrap();
+                rounded
+                    .paint_rounded_rect(4, 3, 1, 0, 0, "正红", fill, brush)
+                    .unwrap();
+                assert_eq!(
+                    rounded.codes(),
+                    rect.codes(),
+                    "radius 0 must match rect (fill={fill})"
+                );
+                assert_eq!(rounded.undo_len(), rect.undo_len());
+            }
+        }
+
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        assert_eq!(
+            canvas
+                .paint_rounded_rect(200, 200, 210, 210, 2, "纯黑", true, BrushSize::One)
+                .unwrap(),
+            0
+        );
+        assert_eq!(canvas.undo_len(), 0, "a fully clipped call records no step");
+        // `radius` 1 keeps every cell of a 4×4 box: the smallest pixel circle
+        // is a square, so its quadrants cut nothing.
+        assert_eq!(
+            canvas
+                .paint_rounded_rect(0, 0, 3, 3, 1, "纯黑", true, BrushSize::One)
+                .unwrap(),
+            16
+        );
+        assert_eq!(canvas.undo_len(), 1);
+        // Restamping the same beads still counts as one stamp step.
+        canvas
+            .paint_rounded_rect(0, 0, 3, 3, 1, "纯黑", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(canvas.undo_len(), 2);
+
+        let err = canvas
+            .paint_rounded_rect(300, 0, 310, 10, 2, "纯黑", true, BrushSize::One)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("坐标超出允许范围"), "{err}");
+        let err = canvas
+            .paint_rounded_rect(0, 0, 3, 3, 1, "彩虹", true, BrushSize::One)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("最接近的候选"), "{err}");
+        assert_eq!(canvas.undo_len(), 2, "the rejected calls recorded nothing");
     }
 
     /// #66 (T3): the vertex contract is enforced at the canvas seam — 3 and
