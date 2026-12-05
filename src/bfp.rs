@@ -24,6 +24,9 @@ const FLAG_WIDE_CELL_INDEX: u8 = 0b0000_1000;
 /// `flags` bit `4`: a `background_color` entry follows the `pack_ids`.
 const FLAG_HAS_BACKGROUND: u8 = 0b0001_0000;
 
+/// Largest `used_color_count` the format allows: 8 packs × 255 colors.
+const MAX_USED_COLORS: usize = 2040;
+
 /// One decoded `.bfp` buffer: the final bead matrix plus the remembered
 /// background color, if the file carried one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,8 +79,7 @@ pub fn encode_bfp(
     palette.sort_unstable();
     palette.dedup();
     let k = palette.len();
-    let narrow_k =
-        u8::try_from(k).map_err(|_| format!("BFP1 used_color_count {k} 的宽索引尚未实现。"))?;
+    let wide = k > 255;
 
     let mut packs: Vec<u16> = palette.iter().map(|cell| cell.pack_id).collect();
     packs.sort_unstable();
@@ -108,8 +110,8 @@ pub fn encode_bfp(
                 }
             })
             .collect();
-        let raw = serialize_symbols(&symbols, false);
-        let rle = pack_bits(&symbols, false);
+        let raw = serialize_symbols(&symbols, wide);
+        let rle = pack_bits(&symbols, wide);
         if rle.len() < raw.len() {
             flags |= 0x01;
             rle
@@ -119,6 +121,9 @@ pub fn encode_bfp(
     };
     if compact {
         flags |= FLAG_COMPACT_SINGLE_PACK;
+    }
+    if wide {
+        flags |= FLAG_WIDE_CELL_INDEX;
     }
 
     let mut out = Vec::new();
@@ -131,7 +136,11 @@ pub fn encode_bfp(
     for pack_id in &pack_ids {
         out.extend_from_slice(&pack_id.to_le_bytes());
     }
-    out.push(narrow_k);
+    if wide {
+        out.extend_from_slice(&(k as u16).to_le_bytes());
+    } else {
+        out.push(k as u8);
+    }
     for bead in &palette {
         if compact {
             out.push(bead.color_idx);
@@ -176,6 +185,7 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
         }
     }
     let compact = flags & FLAG_COMPACT_SINGLE_PACK != 0;
+    let wide = flags & FLAG_WIDE_CELL_INDEX != 0;
     let width = reader.take_u16("width")?;
     let height = reader.take_u16("height")?;
     let pack_count = reader.take_u8("pack_count")?;
@@ -188,7 +198,17 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
     for _ in 0..pack_count {
         pack_ids.push(reader.take_u16("pack_ids 项")?);
     }
-    let k = usize::from(reader.take_u8("used_color_count")?);
+    let k = if wide {
+        let k = usize::from(reader.take_u16("used_color_count")?);
+        if k > MAX_USED_COLORS {
+            return Err(format!(
+                "BFP1 used_color_count 超出上限：{k} > {MAX_USED_COLORS}。"
+            ));
+        }
+        k
+    } else {
+        usize::from(reader.take_u8("used_color_count")?)
+    };
     let mut palette = Vec::with_capacity(k);
     for _ in 0..k {
         let bead = if compact {
@@ -226,17 +246,23 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
     }
     let symbols: Vec<u16> = if codec == 0 {
         // raw：整个尾部就是 payload，长度必须恰好是 width*height 个符号。
+        let expected = total * symbol_size(wide);
         let raw = reader.take(reader.rest().len(), "payload")?;
-        let expected = total;
         if raw.len() != expected {
             return Err(format!(
                 "BFP1 payload 长度与 K / codec 不自洽：raw 应为 {expected} 字节，实际 {} 字节。",
                 raw.len()
             ));
         }
-        raw.iter().map(|byte| u16::from(*byte)).collect()
+        if wide {
+            raw.chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect()
+        } else {
+            raw.iter().map(|byte| u16::from(*byte)).collect()
+        }
     } else {
-        unpack_bits(&mut reader, false, total)?
+        unpack_bits(&mut reader, wide, total)?
     };
     if symbols.len() != total {
         return Err(format!(
@@ -683,5 +709,50 @@ mod tests {
         let bytes = encode_bfp(2, 2, &checker, None).unwrap();
         assert_eq!(bytes[5] & FLAG_CODEC, 0, "棋盘格必须回退 raw：{:02X?}", bytes);
         assert_eq!(decode_bfp(&bytes).unwrap().cells, checker);
+    }
+
+    /// #79 (T2)：模拟 `2..=8` 个色卡包与 `K > 255` 的宽索引都能往返；`K` 恰
+    /// 好 255 时必须仍是窄索引（`wide_cell_index = 0`）。
+    #[test]
+    fn encoding_round_trips_multi_pack_canvases_and_wide_cell_indices() {
+        // 2..=8 个色包：每格一个不同包的豆，pack_ids 由矩阵派生。
+        for packs in 2..=8u16 {
+            let cells: Vec<BeadId> = (1..=packs)
+                .map(|pack_id| BeadId {
+                    pack_id,
+                    color_idx: pack_id as u8,
+                })
+                .collect();
+            let bytes = encode_bfp(packs, 1, &cells, None).unwrap();
+            let decoded = decode_bfp(&bytes).unwrap();
+            assert_eq!(decoded.cells, cells, "{packs} 个色卡包");
+        }
+
+        // K = 255：窄索引（wide_cell_index = 0）。
+        let narrow: Vec<BeadId> = (1..=255u8)
+            .map(|color_idx| BeadId {
+                pack_id: 1,
+                color_idx,
+            })
+            .collect();
+        let bytes = encode_bfp(255, 1, &narrow, None).unwrap();
+        assert_eq!(bytes[5] & FLAG_WIDE_CELL_INDEX, 0, "K=255 必须窄索引");
+        assert_eq!(decode_bfp(&bytes).unwrap().cells, narrow);
+
+        // K = 256：宽索引（wide_cell_index = 1、used_color_count 与格子索引
+        // 均为 u16 LE），照样往返。
+        let mut wide = narrow.clone();
+        wide.push(BeadId {
+            pack_id: 2,
+            color_idx: 1,
+        });
+        let bytes = encode_bfp(256, 1, &wide, None).unwrap();
+        assert_eq!(
+            bytes[5] & FLAG_WIDE_CELL_INDEX,
+            FLAG_WIDE_CELL_INDEX,
+            "K=256 必须宽索引：{:02X?}",
+            &bytes[..16]
+        );
+        assert_eq!(decode_bfp(&bytes).unwrap().cells, wide);
     }
 }
