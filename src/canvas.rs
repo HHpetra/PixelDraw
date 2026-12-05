@@ -1275,20 +1275,41 @@ impl Canvas {
             require_geometry_coord(x, y)?;
         }
         let cell = self.resolve_optional_cell(color)?;
-        let raster: Vec<(i32, i32)> = match points.len() {
-            2 => shapes::line_points(points[0].0, points[0].1, points[1].0, points[1].1),
-            3 => shapes::quadratic_bezier_points(
-                points[0].0,
-                points[0].1,
-                points[1].0,
-                points[1].1,
-                points[2].0,
-                points[2].1,
-            ),
-            4 => shapes::cubic_bezier_points(points[0], points[1], points[2], points[3]),
-            _ => shapes::catmull_rom_points(points),
-        };
+        let raster = shapes::curve_path_points(points);
         Ok(self.stamp_points(&raster, cell, brush.size()))
+    }
+
+    /// Closed fill of a smooth curve: the same sampled polyline as
+    /// [`Self::paint_curve`], closed head-to-tail and filled like
+    /// [`Self::paint_polygon`] — the even-odd cell-center fill of the sampled
+    /// loop plus every cell of the closed sampled outline (the polyline cells
+    /// and the closing edge's Bresenham cells), so a thin petal or tip never
+    /// drops out.
+    ///
+    /// A closed fill takes at least 3 path points; one or two points reject
+    /// the whole call before a single bead moves. Like every filled shape the
+    /// brush is ignored (the fill stamps 1×1) and `-` clears the covered cells
+    /// to 空格 (not an H2 bead). Stamp semantics like [`Self::paint`]: one
+    /// call that stamps at least one cell records one undo step even when the
+    /// picture does not change, and a footprint that clips down to zero cells
+    /// records no step.
+    pub fn paint_curve_fill(
+        &mut self,
+        points: &[(i32, i32)],
+        color: &str,
+        _brush: BrushSize,
+    ) -> Result<usize, CanvasError> {
+        if points.len() < 3 {
+            return Err(CanvasError::InvalidOp {
+                message: "曲线闭合填充至少需要 3 个路径点。".into(),
+            });
+        }
+        for &(x, y) in points {
+            require_geometry_coord(x, y)?;
+        }
+        let cell = self.resolve_optional_cell(color)?;
+        let raster = shapes::curve_fill_points_clipped(points, self.fill_clip());
+        Ok(self.stamp_points(&raster, cell, 1))
     }
 
     /// Stamp one `grid` character matrix with `(x, y)` as its top-left anchor.
@@ -3443,6 +3464,105 @@ mod tests {
             cells_with(&clipped, black()),
             (0..16u32).map(|x| (x, 0)).collect()
         );
+    }
+
+    /// #67 (T4): a closed curve fill needs at least 3 path points — one or two
+    /// points reject the call, name the closed-fill minimum and write nothing —
+    /// while three points stamp the hand-derived petal `#####` / `.###.` (the
+    /// same literal art the rasterizer tests lock) in one undo step.
+    #[test]
+    fn paint_curve_fill_rejects_under_three_path_points() {
+        let mut canvas = Canvas::new(5, 2, PaletteMode::Colors24).unwrap();
+        for points in [&[(0, 0)][..], &[(0, 0), (4, 0)][..]] {
+            let err = canvas
+                .paint_curve_fill(points, "纯黑", BrushSize::One)
+                .unwrap_err();
+            assert!(matches!(&err, CanvasError::InvalidOp { .. }));
+            let text = err.to_string();
+            assert!(text.contains("闭合填充"), "{text}");
+            assert!(text.contains("3 个路径点"), "{text}");
+        }
+        assert_eq!(canvas.undo_len(), 0);
+        assert!(canvas.codes().iter().all(|code| *code == Some("H2")));
+
+        let written = canvas
+            .paint_curve_fill(&[(0, 0), (2, 2), (4, 0)], "纯黑", BrushSize::One)
+            .unwrap();
+        assert_eq!(written, 8);
+        assert_eq!(canvas.undo_len(), 1);
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+            ]
+        );
+    }
+
+    /// #67 (T4): `color: "-"` clears the filled cells to 空格 (never an H2
+    /// bead) and the fill ignores `brush` like every filled shape — brush 8
+    /// stamps exactly the same eight petal cells as brush 1. Each fill is one
+    /// undo step like every stamp.
+    #[test]
+    fn paint_curve_fill_dash_clears_to_empty_and_ignores_the_brush() {
+        let petal = [(0, 0), (2, 2), (4, 0)];
+        let filled = [
+            Some("H7"),
+            Some("H7"),
+            Some("H7"),
+            Some("H7"),
+            Some("H7"),
+            Some("H2"),
+            Some("H7"),
+            Some("H7"),
+            Some("H7"),
+            Some("H2"),
+        ];
+
+        let mut thick = Canvas::new(5, 2, PaletteMode::Colors24).unwrap();
+        assert_eq!(
+            thick
+                .paint_curve_fill(&petal, "纯黑", BrushSize::Eight)
+                .unwrap(),
+            8
+        );
+        assert_eq!(thick.codes(), filled);
+        assert_eq!(thick.undo_len(), 1);
+
+        let mut cleared = Canvas::new(5, 2, PaletteMode::Colors24).unwrap();
+        cleared
+            .paint_rect(0, 0, 4, 1, "纯黑", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(
+            cleared
+                .paint_curve_fill(&petal, "-", BrushSize::Eight)
+                .unwrap(),
+            8
+        );
+        assert_eq!(
+            cleared.codes(),
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+            ]
+        );
+        assert_eq!(cleared.undo_len(), 2);
     }
 
     #[test]
