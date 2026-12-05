@@ -10,6 +10,251 @@ use std::fmt::Write as _;
 
 use crate::palette::BeadId;
 
+/// The 4-byte ASCII magic every `.bfp` buffer starts with: `BFP1`.
+const MAGIC: &[u8; 4] = b"BFP1";
+/// The only `BFP1` format version this codec speaks.
+const VERSION: u8 = 1;
+
+/// `flags` bits `0..=1`: the payload codec (`0` = raw, `1` = PackBits RLE).
+const FLAG_CODEC: u8 = 0b0000_0011;
+/// `flags` bit `2`: single-pack compact entries (1-byte `color_idx`).
+const FLAG_COMPACT_SINGLE_PACK: u8 = 0b0000_0100;
+/// `flags` bit `3`: 2-byte cell indices (`K > 255`).
+const FLAG_WIDE_CELL_INDEX: u8 = 0b0000_1000;
+/// `flags` bit `4`: a `background_color` entry follows the `pack_ids`.
+const FLAG_HAS_BACKGROUND: u8 = 0b0001_0000;
+
+/// One decoded `.bfp` buffer: the final bead matrix plus the remembered
+/// background color, if the file carried one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedBfp {
+    pub width: u16,
+    pub height: u16,
+    /// Row-major, `width * height` entries; [`BeadId::EMPTY`] is 空格.
+    pub cells: Vec<BeadId>,
+    /// `has_background = 1` 时头部记录的背景色；否则 `None`。
+    pub background: Option<BeadId>,
+}
+
+/// Encode one final bead matrix into its canonical `.bfp` bytes.
+///
+/// The output is deterministic: the same matrix always produces the same
+/// bytes, whatever order the caller painted it in. `pack_ids` and the local
+/// palette are derived from the matrix itself — packs and colors in strict
+/// `(pack_id, color_idx)` order, never in encounter order — the payload is
+/// row-major local indices and the codec only ever upgrades to PackBits RLE
+/// when it is strictly smaller than raw. `background` is the remembered
+/// background color of `has_background = 1`; pass `None` for 空格背景。
+pub fn encode_bfp(
+    width: u16,
+    height: u16,
+    cells: &[BeadId],
+    background: Option<BeadId>,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "BFP1 尺寸非法：width 与 height 必须在 1..=65535，实际 {width}x{height}。"
+        ));
+    }
+    let expected = usize::from(width) * usize::from(height);
+    if cells.len() != expected {
+        return Err(format!(
+            "BFP1 编码输入非法：格子数 {} 与 width*height={expected} 不符。",
+            cells.len()
+        ));
+    }
+    if background.is_some() {
+        return Err("BFP1 has_background 编码尚未实现。".to_string());
+    }
+
+    // 局部色表只收格子实际出现的颜色，按 (pack_id, color_idx) 升序去重。
+    let mut palette: Vec<BeadId> = cells
+        .iter()
+        .copied()
+        .filter(|cell| *cell != BeadId::EMPTY)
+        .collect();
+    palette.sort_unstable();
+    palette.dedup();
+    let k = palette.len();
+    let narrow_k =
+        u8::try_from(k).map_err(|_| format!("BFP1 used_color_count {k} 的宽索引尚未实现。"))?;
+
+    let mut packs: Vec<u16> = palette.iter().map(|cell| cell.pack_id).collect();
+    packs.sort_unstable();
+    packs.dedup();
+    let pack_ids = packs;
+    let compact = pack_ids.len() == 1;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.push(VERSION);
+    let mut flags = 0u8;
+    if compact {
+        flags |= FLAG_COMPACT_SINGLE_PACK;
+    }
+    out.push(flags);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.push(pack_ids.len() as u8);
+    for pack_id in &pack_ids {
+        out.extend_from_slice(&pack_id.to_le_bytes());
+    }
+    out.push(narrow_k);
+    for bead in &palette {
+        if compact {
+            out.push(bead.color_idx);
+        } else {
+            let slot = pack_ids
+                .iter()
+                .position(|pack_id| *pack_id == bead.pack_id)
+                .expect("palette beads always belong to a listed pack") as u8;
+            out.push(slot);
+            out.push(bead.color_idx);
+        }
+    }
+    for cell in cells {
+        let index = if *cell == BeadId::EMPTY {
+            0u8
+        } else {
+            let position = palette
+                .binary_search(cell)
+                .expect("cell beads are always in the palette") as u8
+                + 1;
+            position
+        };
+        out.push(index);
+    }
+    Ok(out)
+}
+
+/// Decode one `.bfp` buffer back into its final bead matrix.
+///
+/// Strict on purpose: anything the format contract rejects is answered with a
+/// clear reason naming the violation — never a panic, never an out-of-bounds
+/// read and never a silently corrected matrix.
+pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
+    let mut reader = Reader::new(bytes);
+    let magic = reader.take(MAGIC.len(), "magic")?;
+    if magic != MAGIC {
+        return Err(format!(
+            "BFP1 magic 非法：必须是 ASCII \"BFP1\"，实际 {magic:02X?}。"
+        ));
+    }
+    let version = reader.take_u8("version")?;
+    if version != VERSION {
+        return Err(format!("BFP1 version 非法：必须是 1，实际 {version}。"));
+    }
+    let flags = reader.take_u8("flags")?;
+    let codec = flags & FLAG_CODEC;
+    match codec {
+        0 => {}
+        1 => return Err("BFP1 PackBits RLE 解码尚未实现。".to_string()),
+        _ => {
+            return Err(format!(
+                "BFP1 codec 保留值 {codec}：只支持 0（raw）与 1（PackBits RLE）。"
+            ));
+        }
+    }
+    let compact = flags & FLAG_COMPACT_SINGLE_PACK != 0;
+    let width = reader.take_u16("width")?;
+    let height = reader.take_u16("height")?;
+    let pack_count = reader.take_u8("pack_count")?;
+    if compact && pack_count != 1 {
+        return Err(format!(
+            "BFP1 compact_single_pack=1 但 pack_count={pack_count}：单包紧凑模式仅 pack_count==1 可用。"
+        ));
+    }
+    let mut pack_ids = Vec::with_capacity(usize::from(pack_count));
+    for _ in 0..pack_count {
+        pack_ids.push(reader.take_u16("pack_ids 项")?);
+    }
+    let k = usize::from(reader.take_u8("used_color_count")?);
+    let mut palette = Vec::with_capacity(k);
+    for _ in 0..k {
+        let bead = if compact {
+            BeadId {
+                pack_id: pack_ids.first().copied().unwrap_or(0),
+                color_idx: reader.take_u8("local_palette 项")?,
+            }
+        } else {
+            let slot = reader.take_u8("local_palette 项")?;
+            let pack_id = *pack_ids
+                .get(usize::from(slot))
+                .ok_or_else(|| format!("BFP1 pack_slot 越界：{slot}（pack_count={pack_count}）。"))?;
+            BeadId {
+                pack_id,
+                color_idx: reader.take_u8("local_palette 项")?,
+            }
+        };
+        palette.push(bead);
+    }
+    let total = usize::from(width) * usize::from(height);
+    let raw = reader.rest();
+    let expected = total;
+    if raw.len() != expected {
+        return Err(format!(
+            "BFP1 payload 长度与 K / codec 不自洽：raw 应为 {expected} 字节，实际 {} 字节。",
+            raw.len()
+        ));
+    }
+    let mut cells = Vec::with_capacity(total);
+    for index in raw {
+        cells.push(if *index == 0 {
+            BeadId::EMPTY
+        } else {
+            let position = usize::from(*index);
+            palette.get(position - 1).copied().ok_or_else(|| {
+                format!("BFP1 格子索引越界：{index} > used_color_count {k}。")
+            })?
+        });
+    }
+    Ok(DecodedBfp {
+        width,
+        height,
+        cells,
+        background: None,
+    })
+}
+
+/// Bounds-checked cursor over one input buffer: every field read is explicit
+/// about what it needed, so a truncated file names the missing field instead
+/// of ever reading past the end.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    fn take(&mut self, count: usize, what: &str) -> Result<&'a [u8], String> {
+        let rest = self.bytes.len() - self.at;
+        if count > rest {
+            return Err(format!(
+                "BFP1 数据截断：读取{what}需要 {count} 字节，只剩 {rest} 字节。"
+            ));
+        }
+        let taken = &self.bytes[self.at..self.at + count];
+        self.at += count;
+        Ok(taken)
+    }
+
+    fn take_u8(&mut self, what: &str) -> Result<u8, String> {
+        Ok(self.take(1, what)?[0])
+    }
+
+    fn take_u16(&mut self, what: &str) -> Result<u16, String> {
+        let bytes = self.take(2, what)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn rest(&self) -> &'a [u8] {
+        &self.bytes[self.at..]
+    }
+}
+
 /// The 13-byte ASCII domain prefix of [`canvas_sha256`]: `BFP-CANON-V1\0`.
 const CANVAS_HASH_PREFIX: &[u8; 13] = b"BFP-CANON-V1\0";
 
@@ -85,5 +330,48 @@ mod tests {
             canvas_sha256(1, 1, &[BeadId { pack_id: 1, color_idx: 185 }]).unwrap(),
             "43c3c505ce60fc9dfcc3f42935a01f2b1d7fe38c1975af3d90fbbb4c0b3aff89"
         );
+    }
+
+    /// #79 (T2)：2×1 两颗豆的 `.bfp` 字节按格式契约手工推导逐字钉死，并能
+    /// 原样解码回逐格一致的矩阵。
+    ///
+    /// 手工推导（全部小端）：magic `BFP1` | `version=1` | `flags=0x04`
+    /// （codec=raw、`compact_single_pack=1`）| `width=2` | `height=1` |
+    /// `pack_count=1` | `pack_ids=[1]` | `K=2` | 局部色表两字节 `05 09`
+    /// （单包紧凑 = 各 1 字节 `color_idx`）| payload 两格 `01 02`（行优先，
+    /// 第 1 格取色表第 1 项、第 2 格取第 2 项）。色表按 `(pack_id,
+    /// color_idx)` 升序：`(1,5)` 在 `(1,9)` 之前。RLE 侧 2 个符号的字面段
+    /// 要 3 字节、不比 raw 的 2 字节小，所以 `codec=0`。
+    #[test]
+    fn a_two_bead_canvas_encodes_to_the_hand_derived_bytes_and_back() {
+        let expected: [u8; 18] = [
+            0x42, 0x46, 0x50, 0x31, // magic "BFP1"
+            0x01, // version
+            0x04, // flags: codec=0 (raw), compact_single_pack=1
+            0x02, 0x00, // width = 2
+            0x01, 0x00, // height = 1
+            0x01, // pack_count = 1
+            0x01, 0x00, // pack_ids[0] = 1
+            0x02, // used_color_count K = 2
+            0x05, 0x09, // local_palette: (1,5) → 05, (1,9) → 09
+            0x01, 0x02, // payload: 两格取色表第 1、2 项
+        ];
+        let cells = [
+            BeadId {
+                pack_id: 1,
+                color_idx: 5,
+            },
+            BeadId {
+                pack_id: 1,
+                color_idx: 9,
+            },
+        ];
+        let bytes = encode_bfp(2, 1, &cells, None).unwrap();
+        assert_eq!(bytes, expected, "2×1 两颗豆的 .bfp 字节");
+
+        let decoded = decode_bfp(&expected).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.cells, cells);
+        assert_eq!(decoded.background, None);
     }
 }
