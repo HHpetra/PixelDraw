@@ -1,0 +1,3 @@
+# 色卡包 JSON 是 palette_sha256 字节口径的唯一来源：强制 LF 检出，
+# 使 Windows（core.autocrlf=true）与 Linux/macOS 检出的字节逐字节一致。
+assets/*.json text eol=lf

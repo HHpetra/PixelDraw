@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 /// One MARD bead color exposed to the drawing tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +16,334 @@ impl Color {
         let [r, g, b] = self.rgb;
         format!("#{r:02X}{g:02X}{b:02X}")
     }
+}
+
+/// The frozen `mard-221` pack JSON, embedded at compile time.
+///
+/// This file is the single source of truth for the pack identity and every
+/// canonical code, Chinese name and `#RRGGBB`, and its LF-normalized UTF-8
+/// bytes are exactly what [`palette_sha256`] covers. Nothing is read from the
+/// working directory at runtime, so every client that starts the MCP server
+/// sees the same definition.
+pub const MARD_221_JSON: &str = include_str!("../assets/mard-221.json");
+
+/// One color row of an external pack JSON, before it is frozen into a
+/// [`PalettePack`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackColor {
+    /// Frozen 1-based index inside the pack (`color_idx`, `1..=255`).
+    pub idx: u8,
+    pub code: String,
+    pub name_zh: String,
+    pub rgb: [u8; 3],
+}
+
+/// A whole external pack JSON: identity plus its ordered color rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackTable {
+    pub pack_id: u16,
+    pub name: String,
+    pub version: String,
+    pub colors: Vec<PackColor>,
+}
+
+/// Parse one external pack JSON into its identity and ordered color rows.
+///
+/// The validation is strict on purpose — the pack JSON is the single source of
+/// truth every later artifact derives from, so a broken pack is refused with a
+/// clear reason instead of loading with silently shifted colors: the file must
+/// be an object carrying exactly `pack_id` / `name` / `version` / `colors`,
+/// `pack_id` must sit in `1..=65535`, the color rows must number `1..=255`
+/// with `idx` running `1..=n` without a gap, every code and Chinese name must
+/// be non-empty and unique, and every `hex` must be a literal `#RRGGBB`.
+pub fn parse_pack_json(text: &str) -> Result<PackTable, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|err| format!("色卡包 JSON 解析失败：{err}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "色卡包 JSON 顶层必须是对象。".to_string())?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "pack_id" | "name" | "version" | "colors") {
+            return Err(format!("色卡包含有未知字段「{key}」。"));
+        }
+    }
+    let pack_id = object
+        .get("pack_id")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "色卡包缺少字段 pack_id（或不是整数）。".to_string())?;
+    if !(1..=u64::from(u16::MAX)).contains(&pack_id) {
+        return Err(format!(
+            "色卡包 pack_id 无效：{pack_id}。必须在 1..=65535（0 保留给空格）。"
+        ));
+    }
+    let name = object
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "色卡包缺少字段 name（或不是字符串）。".to_string())?;
+    if name.trim().is_empty() {
+        return Err("色卡包 name 不能为空。".to_string());
+    }
+    let version = object
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "色卡包缺少字段 version（或不是字符串）。".to_string())?;
+    if version.trim().is_empty() {
+        return Err("色卡包 version 不能为空。".to_string());
+    }
+    let rows = object
+        .get("colors")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "色卡包缺少字段 colors（或不是数组）。".to_string())?;
+    if rows.is_empty() || rows.len() > usize::from(u8::MAX) {
+        return Err(format!(
+            "色卡包颜色条数无效：{}。必须在 1..=255（0 保留给空格）。",
+            rows.len()
+        ));
+    }
+    let mut codes = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut colors = Vec::with_capacity(rows.len());
+    for (position, row) in rows.iter().enumerate() {
+        let entry = position + 1;
+        let row = row
+            .as_object()
+            .ok_or_else(|| format!("色卡包第 {entry} 条颜色必须是对象。"))?;
+        for key in row.keys() {
+            if !matches!(key.as_str(), "idx" | "code" | "name_zh" | "hex") {
+                return Err(format!("色卡包第 {entry} 条颜色含有未知字段「{key}」。"));
+            }
+        }
+        let idx = row
+            .get("idx")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| format!("色卡包第 {entry} 条颜色缺少字段 idx（或不是整数）。"))?;
+        if idx != entry as u64 {
+            return Err(format!(
+                "色卡包颜色序号必须从 1 连续递增：第 {entry} 条的 idx 为 {idx}，应为 {entry}。"
+            ));
+        }
+        let code = row
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("色卡包第 {entry} 条颜色缺少字段 code（或不是字符串）。"))?;
+        let code = code.trim();
+        if code.is_empty() {
+            return Err(format!("色卡包第 {entry} 条颜色的色号不能为空。"));
+        }
+        if !codes.insert(code.to_ascii_uppercase()) {
+            return Err(format!("色卡包色号重复：「{code}」。"));
+        }
+        let name_zh = row.get("name_zh").and_then(serde_json::Value::as_str).ok_or_else(|| {
+            format!("色卡包第 {entry} 条颜色缺少字段 name_zh（或不是字符串）。")
+        })?;
+        let name_zh = name_zh.trim();
+        if name_zh.is_empty() {
+            return Err(format!("色卡包第 {entry} 条颜色的中文名不能为空。"));
+        }
+        if !names.insert(name_zh) {
+            return Err(format!("色卡包中文名重复：「{name_zh}」。"));
+        }
+        let hex = row
+            .get("hex")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("色卡包第 {entry} 条颜色缺少字段 hex（或不是字符串）。"))?;
+        let rgb = parse_pack_hex(entry, hex)?;
+        colors.push(PackColor {
+            idx: idx as u8,
+            code: code.to_string(),
+            name_zh: name_zh.to_string(),
+            rgb,
+        });
+    }
+    Ok(PackTable {
+        pack_id: pack_id as u16,
+        name: name.to_string(),
+        version: version.to_string(),
+        colors,
+    })
+}
+
+/// Parse one pack `hex` value: exactly `#` plus six ASCII hex digits, in any
+/// letter case. Anything else names the offending row and value.
+fn parse_pack_hex(entry: usize, hex: &str) -> Result<[u8; 3], String> {
+    let reject = || format!("色卡包第 {entry} 条颜色的 HEX 非法：「{hex}」。必须是 #RRGGBB 形式。");
+    let digits = hex.strip_prefix('#').ok_or_else(reject)?;
+    if digits.len() != 6 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(reject());
+    }
+    parse_hex_color(hex).map_err(|_| reject())
+}
+
+impl PackTable {
+    /// The frozen `mard-221` contract on top of the structural checks:
+    /// `pack_id = 1`, the name `mard-221` and exactly 221 colors. A pack is
+    /// only loaded as the built-in one when it satisfies all three.
+    pub fn check_mard_221_frozen(&self) -> Result<(), String> {
+        if self.pack_id != 1 {
+            return Err(format!(
+                "mard-221 色卡包契约不符：pack_id 必须为 1，当前为 {}。",
+                self.pack_id
+            ));
+        }
+        if self.name != "mard-221" {
+            return Err(format!(
+                "mard-221 色卡包契约不符：name 必须为 mard-221，当前为「{}」。",
+                self.name
+            ));
+        }
+        if self.colors.len() != 221 {
+            return Err(format!(
+                "mard-221 色卡包契约不符：必须恰好 221 条颜色，当前 {} 条。",
+                self.colors.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The stable identity of one placed bead: its color-card pack and the
+/// frozen 1-based index inside that pack.
+///
+/// `(0, 0)` is the empty cell (空格): `pack_id = 0` and `color_idx = 0` are
+/// reserved for it and never allocated to a color (`pack_id` runs `1..=65535`,
+/// `color_idx` runs `1..=255`). Today only `pack_id = 1` (`mard-221`,
+/// `color_idx 1..=221`) exists, but every boundary that stores or serializes
+/// a bead speaks this pair instead of a bare palette slot, so a second pack
+/// never re-maps old data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BeadId {
+    pub pack_id: u16,
+    pub color_idx: u8,
+}
+
+impl BeadId {
+    /// The empty cell (空格): no bead at all.
+    pub const EMPTY: Self = Self {
+        pack_id: 0,
+        color_idx: 0,
+    };
+}
+
+/// One color-card pack, locked onto a canvas at creation time.
+///
+/// The colors are kept in their frozen `color_idx` order (`color_idx` is
+/// `position + 1`, guaranteed by the loader's continuity check). A canvas
+/// cell stores exactly that `color_idx` while the canvas carries this pack's
+/// `pack_id` — together the stable `(pack_id, color_idx)` bead identity of
+/// every grid cell, with `(0, 0)` reserved for 空格.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PalettePack {
+    pub pack_id: u16,
+    pub name: &'static str,
+    pub version: &'static str,
+    sha256: &'static str,
+    colors: &'static [Color],
+}
+
+impl PalettePack {
+    /// Every color of the pack, in frozen `color_idx` order.
+    pub fn colors(&self) -> &'static [Color] {
+        self.colors
+    }
+
+    /// The pack's deterministic [`palette_sha256`], 64 lowercase hex digits.
+    pub fn sha256(&self) -> &'static str {
+        self.sha256
+    }
+
+    /// The pack entry at one frozen `color_idx`, or `None` for the reserved
+    /// `color_idx = 0` (空格) and anything past the pack's last color.
+    pub fn color_at(&self, color_idx: u8) -> Option<&'static Color> {
+        self.colors.get(usize::from(color_idx.checked_sub(1)?))
+    }
+
+    /// Resolve a Chinese name or MARD code — trimmed, code ASCII-case-
+    /// insensitive — to its frozen pack index and entry. The index is the
+    /// `color_idx` half of the stable `(pack_id, color_idx)` bead identity.
+    pub fn resolve(&self, input: &str) -> Option<(u8, &'static Color)> {
+        let input = input.trim();
+        self.colors
+            .iter()
+            .enumerate()
+            .find(|(_, color)| color.name == input || color.code.eq_ignore_ascii_case(input))
+            .map(|(position, color)| (position as u8 + 1, color))
+    }
+
+    /// The stable bead identity behind one frozen `color_idx` of this pack;
+    /// `color_idx = 0` is the reserved 空格 identity [`BeadId::EMPTY`].
+    pub fn bead_id(&self, color_idx: u8) -> BeadId {
+        if color_idx == 0 {
+            BeadId::EMPTY
+        } else {
+            BeadId {
+                pack_id: self.pack_id,
+                color_idx,
+            }
+        }
+    }
+}
+
+/// Freeze a validated pack table into the `&'static` runtime form every
+/// boundary reads: the strings and color rows are leaked once per pack, so
+/// cell read-backs return `&'static` entries without any per-cell lookup.
+fn freeze_pack(table: PackTable, sha256: String) -> PalettePack {
+    let colors: &'static [Color] = Box::leak(
+        table
+            .colors
+            .into_iter()
+            .map(|row| Color {
+                name: Box::leak(row.name_zh.into_boxed_str()),
+                code: Box::leak(row.code.into_boxed_str()),
+                rgb: row.rgb,
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    PalettePack {
+        pack_id: table.pack_id,
+        name: Box::leak(table.name.into_boxed_str()),
+        version: Box::leak(table.version.into_boxed_str()),
+        sha256: Box::leak(sha256.into_boxed_str()),
+        colors,
+    }
+}
+
+/// The deterministic `palette_sha256` of one pack JSON: SHA-256 over the
+/// UTF-8 bytes of the file normalized to LF line endings (every CRLF and
+/// every lone CR becomes one LF) with no BOM, rendered as 64 lowercase hex
+/// digits. Normalizing first makes the digest byte-identical across checkouts
+/// — Windows `core.autocrlf=true` included — so the same frozen pack always
+/// reports the same hash.
+pub fn palette_sha256(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(normalized.as_bytes()) {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+static MARD_221_PACK: OnceLock<Result<PalettePack, String>> = OnceLock::new();
+
+/// Load the built-in `mard-221` pack from the embedded JSON, validating it
+/// exactly once. A broken pack answers with its clear reason instead of a
+/// silently shifted palette — the server refuses to start on it.
+pub fn load_mard_221() -> Result<&'static PalettePack, String> {
+    let built = MARD_221_PACK.get_or_init(|| {
+        let table = parse_pack_json(MARD_221_JSON)?;
+        table.check_mard_221_frozen()?;
+        Ok(freeze_pack(table, palette_sha256(MARD_221_JSON)))
+    });
+    match built {
+        Ok(pack) => Ok(pack),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+/// The one built-in color-card pack, `mard-221` (`pack_id = 1`).
+pub fn mard_221() -> &'static PalettePack {
+    load_mard_221().unwrap_or_else(|err| panic!("内置 mard-221 色卡包无效：{err}"))
 }
 
 /// Palette locked onto a canvas at creation time.
@@ -1191,5 +1521,231 @@ mod tests {
         ];
         assert_eq!(nearest_colors(&palette, [0, 0, 0], 10).len(), 2);
         assert_eq!(nearest_colors(COLORS_24, [0, 0, 0], 10).len(), 10);
+    }
+
+    /// #78 (T1): the external pack JSON is the single source of truth for the
+    /// pack identity (`pack_id` / `name` / `version`) and every color row's
+    /// frozen 1-based pack index, canonical code, Chinese name and `#RRGGBB`.
+    /// The hand-checked rows come from independent sources: the spec's frozen
+    /// index mapping (`A1 = 1`, `H2 = 185`, `M15 = 221`) and the published
+    /// MARD chart values pinned since spec #18 (`雪白 H2 #FEFFFF`).
+    #[test]
+    fn pack_json_parses_the_frozen_identity_and_colors() {
+        let table = parse_pack_json(MARD_221_JSON).expect("assets/mard-221.json must parse");
+        assert_eq!(table.pack_id, 1);
+        assert_eq!(table.name, "mard-221");
+        assert_eq!(table.version, "1.0.0");
+        assert_eq!(table.colors.len(), 221);
+        let first = &table.colors[0];
+        assert_eq!(
+            (first.idx, first.code.as_str(), first.name_zh.as_str(), first.rgb),
+            (1, "A1", "淡鹅黄", [0xFA, 0xF4, 0xC8])
+        );
+        let white = &table.colors[184];
+        assert_eq!(
+            (white.idx, white.code.as_str(), white.name_zh.as_str(), white.rgb),
+            (185, "H2", "雪白", [0xFE, 0xFF, 0xFF])
+        );
+        let last = &table.colors[220];
+        assert_eq!(
+            (last.idx, last.code.as_str(), last.name_zh.as_str()),
+            (221, "M15", "莫兰迪中灰")
+        );
+    }
+
+    /// #78 (T1): a broken pack is refused with a clear reason naming what is
+    /// wrong — unparseable JSON, an unknown or missing field, an out-of-range
+    /// `pack_id`, a wrong color count, a non-continuous index run, a duplicate
+    /// code, a duplicate Chinese name, an empty code and a malformed
+    /// `#RRGGBB` each report their own clause, so a corrupted pack can never
+    /// load with silently shifted colors.
+    #[test]
+    fn pack_json_rejects_broken_input_with_a_clear_reason() {
+        let broken: Vec<(String, &str)> = vec![
+            ("{ 不是 JSON".to_string(), "解析失败"),
+            (
+                MARD_221_JSON.replace(", \"hex\": \"#FEFFFF\" }", " }"),
+                "缺少字段 hex",
+            ),
+            (
+                MARD_221_JSON.replace("\"pack_id\": 1", "\"pack_id\": 70000"),
+                "pack_id",
+            ),
+            (
+                MARD_221_JSON.replace("\"version\": \"1.0.0\"", "\"extra\": 1"),
+                "未知字段",
+            ),
+            (
+                r#"{"pack_id":1,"name":"mard-221","version":"1.0.0","colors":[]}"#.to_string(),
+                "条数",
+            ),
+            (
+                MARD_221_JSON.replace("\"idx\": 185", "\"idx\": 186"),
+                "连续",
+            ),
+            (
+                MARD_221_JSON.replace("\"code\": \"H3\"", "\"code\": \"H2\""),
+                "色号重复",
+            ),
+            (
+                MARD_221_JSON.replace("\"name_zh\": \"浅灰\"", "\"name_zh\": \"雪白\""),
+                "中文名重复",
+            ),
+            (
+                MARD_221_JSON.replace("\"code\": \"H2\"", "\"code\": \"\""),
+                "色号不能为空",
+            ),
+            (
+                MARD_221_JSON.replace("\"hex\": \"#FEFFFF\"", "\"hex\": \"#FEFFF\""),
+                "HEX",
+            ),
+            (
+                MARD_221_JSON.replace("\"hex\": \"#FEFFFF\"", "\"hex\": \"FEFFFF\""),
+                "HEX",
+            ),
+        ];
+        for (text, reason) in broken {
+            let err = parse_pack_json(&text).unwrap_err();
+            assert!(err.contains(reason), "{reason} missing from: {err}");
+        }
+    }
+
+    /// #78 (T1): a pack only becomes the built-in `mard-221` when it meets
+    /// the frozen contract — `pack_id = 1`, name `mard-221` and exactly 221
+    /// colors — and a table that breaks any of the three is refused with a
+    /// clear reason before it can be locked onto a canvas.
+    #[test]
+    fn pack_load_rejects_a_table_breaking_the_mard_221_contract() {
+        let good = parse_pack_json(MARD_221_JSON).unwrap();
+        assert!(good.check_mard_221_frozen().is_ok());
+        let mut wrong_id = good.clone();
+        wrong_id.pack_id = 2;
+        assert!(wrong_id.check_mard_221_frozen().unwrap_err().contains("pack_id"));
+        let mut wrong_name = good.clone();
+        wrong_name.name = "mard-24".to_string();
+        assert!(
+            wrong_name
+                .check_mard_221_frozen()
+                .unwrap_err()
+                .contains("mard-221")
+        );
+        let mut short = good.clone();
+        short.colors.pop();
+        let err = short.check_mard_221_frozen().unwrap_err();
+        assert!(err.contains("221"), "{err}");
+    }
+
+    /// #78 (T1): `mard_221()` is the one built-in pack (`mard-221`,
+    /// `pack_id = 1`) and every canonical code sits at its permanently frozen
+    /// 1-based pack index — `A1..A26 → 1..26`、`B1..B32 → 27..58`、
+    /// `C1..C29 → 59..87`、`D1..D26 → 88..113`、`E1..E24 → 114..137`、
+    /// `F1..F25 → 138..162`、`G1..G21 → 163..183`、`H1..H23 → 184..206`
+    /// (`H2 = 185`)、`M1..M15 → 207..221`. The expectation is computed from
+    /// the frozen rule itself, so every one of the 221 rows is checked
+    /// against the spec's mapping and read back through `color_at`.
+    #[test]
+    fn mard_221_freezes_every_code_to_its_pack_index() {
+        let pack = mard_221();
+        assert_eq!(
+            (pack.pack_id, pack.name, pack.version),
+            (1, "mard-221", "1.0.0")
+        );
+        assert_eq!(pack.colors().len(), 221);
+        for color in pack.colors() {
+            let (series, number) = color.code.split_at(1);
+            let base = match series {
+                "A" => 0u8,
+                "B" => 26,
+                "C" => 58,
+                "D" => 87,
+                "E" => 113,
+                "F" => 137,
+                "G" => 162,
+                "H" => 183,
+                "M" => 206,
+                other => panic!("unexpected MARD series {other}"),
+            };
+            let expected = base + number.parse::<u8>().unwrap();
+            assert_eq!(
+                pack.resolve(color.code).map(|(idx, _)| idx),
+                Some(expected),
+                "{} must sit at its frozen index",
+                color.code
+            );
+            assert_eq!(
+                pack.color_at(expected).map(|found| found.code),
+                Some(color.code)
+            );
+        }
+        assert_eq!(pack.resolve("H2").map(|(idx, _)| idx), Some(185));
+        assert_eq!(pack.resolve(" 雪白 ").map(|(idx, _)| idx), Some(185));
+        assert_eq!(pack.color_at(0), None, "color_idx 0 is reserved for 空格");
+    }
+
+    /// 一次性迁移核对（随旧内联表一起删除）：外置 JSON 加载出的 221 条与
+    /// `COLORS_221` 旧主表逐条 1:1（顺序、code、中文名、RGB 全等）。
+    #[test]
+    fn migration_cross_check_against_the_retired_inline_table() {
+        let pack = mard_221();
+        assert_eq!(pack.colors().len(), COLORS_221.len());
+        for (position, (fresh, retired)) in
+            pack.colors().iter().zip(COLORS_221.iter()).enumerate()
+        {
+            assert_eq!(
+                (fresh.name, fresh.code, fresh.rgb),
+                (retired.name, retired.code, retired.rgb),
+                "row {} diverges",
+                position + 1
+            );
+        }
+    }
+
+    /// #78 (T1): `palette_sha256` is the SHA-256 over the pack JSON's UTF-8
+    /// bytes normalized to LF line endings (no BOM), rendered as 64 lowercase
+    /// hex digits. The pinned digest was computed independently over the
+    /// checked-in `assets/mard-221.json`, and the very same digest comes out
+    /// of a CRLF or lone-CR rendering of the same text — so a Windows
+    /// checkout (`core.autocrlf=true`) can never drift from a Linux one.
+    #[test]
+    fn palette_sha256_is_stable_across_line_endings() {
+        const PINNED: &str = "a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a";
+        assert_eq!(palette_sha256(MARD_221_JSON), PINNED);
+        assert_eq!(
+            palette_sha256(&MARD_221_JSON.replace('\n', "\r\n")),
+            PINNED,
+            "CRLF must normalize to the same bytes"
+        );
+        assert_eq!(
+            palette_sha256(&MARD_221_JSON.replace('\n', "\r")),
+            PINNED,
+            "lone CR must normalize to the same bytes"
+        );
+        assert_eq!(mard_221().sha256(), PINNED);
+    }
+
+    /// #78 (T1): a bead's stable identity is the `(pack_id, color_idx)` pair,
+    /// with `(0, 0)` permanently reserved for 空格 and never allocated to a
+    /// color. In the one built-in pack `雪白 H2` is `(1, 185)`; every canvas
+    /// cell and every later artifact (`.bfp`, logs) speaks this pair instead
+    /// of a palette slot, so a second pack needs no re-mapping of old data.
+    #[test]
+    fn bead_identity_is_the_pack_index_pair() {
+        let pack = mard_221();
+        assert_eq!(
+            BeadId::EMPTY,
+            BeadId {
+                pack_id: 0,
+                color_idx: 0
+            }
+        );
+        let (idx, _) = pack.resolve("H2").unwrap();
+        assert_eq!(
+            pack.bead_id(idx),
+            BeadId {
+                pack_id: 1,
+                color_idx: 185
+            }
+        );
+        assert_eq!(pack.bead_id(0), BeadId::EMPTY, "color_idx 0 is 空格");
     }
 }
