@@ -1914,8 +1914,9 @@ mod tests {
         let expected = response_png(&create(&server).await);
         for (pixels, brush) in [
             ("0 0 F5 2 2 invalid".into(), Some(2)),
-            ("0 0 F5 4 0 H7".into(), Some(2)),
-            ("0 0 F5 1 0 H7".into(), Some(2)),
+            // #60 (T5): unaligned landings and footprints that clip at the edge
+            // are legal now — only malformed payloads, illegal brushes, unknown
+            // colors and over-budget payloads still reject the whole batch.
             ("0 0 F5".into(), Some(3)),
             ("0 0 F5 1".into(), None),
             ("0 0 纯白".into(), None),
@@ -2294,8 +2295,8 @@ mod tests {
             let blank = canvas.codes();
             for i in 0..crate::canvas::MAX_UNDO {
                 let update = PixelUpdate {
-                    x: (i as u32) % 128,
-                    y: (i as u32) / 128,
+                    x: (i % 128) as i32,
+                    y: (i / 128) as i32,
                     color: if i % 2 == 0 { "正红" } else { "纯黑" }.into(),
                 };
                 canvas.paint(&[update], BrushSize::One).unwrap();
@@ -2382,8 +2383,8 @@ mod tests {
             let canvas = guard.as_mut().unwrap();
             for i in 0..crate::canvas::MAX_UNDO {
                 let update = PixelUpdate {
-                    x: (i as u32) % 8,
-                    y: (i as u32) / 8,
+                    x: (i % 8) as i32,
+                    y: (i / 8) as i32,
                     color: if i % 2 == 0 { "H2" } else { "纯黑" }.into(),
                 };
                 canvas.paint(&[update], BrushSize::One).unwrap();

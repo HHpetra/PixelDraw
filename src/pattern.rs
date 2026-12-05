@@ -1529,8 +1529,8 @@ mod tests {
             .take(180)
             .enumerate()
             .map(|(i, color)| PixelUpdate {
-                x: (i % 12) as u32,
-                y: (i / 12) as u32,
+                x: (i % 12) as i32,
+                y: (i / 12) as i32,
                 color: color.code.to_string(),
             })
             .collect();
@@ -1636,8 +1636,8 @@ mod tests {
         let colors = mode.colors();
         let updates: Vec<PixelUpdate> = (0..(width * height))
             .map(|i| PixelUpdate {
-                x: i % width,
-                y: i / width,
+                x: (i % width) as i32,
+                y: (i / width) as i32,
                 color: colors[(i as usize) % used].code.to_string(),
             })
             .collect();
@@ -1871,8 +1871,8 @@ mod tests {
         let (gx, gy) = (6u32, 6u32);
         c.paint(
             &[PixelUpdate {
-                x: gx,
-                y: gy,
+                x: gx as i32,
+                y: gy as i32,
                 color: "A12".into(),
             }],
             BrushSize::One,

@@ -48,8 +48,8 @@ impl BrushSize {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PixelUpdate {
-    pub x: u32,
-    pub y: u32,
+    pub x: i32,
+    pub y: i32,
     pub color: String,
 }
 
@@ -74,21 +74,6 @@ pub enum CanvasError {
     CoordinateOutOfRange {
         x: i32,
         y: i32,
-    },
-    /// `draw_pixels` with a thick brush whose top-left corner is on the canvas
-    /// and aligned, but whose `brush`×`brush` footprint runs past the right or
-    /// bottom edge.
-    BrushFootprintOutOfCanvas {
-        x: u32,
-        y: u32,
-        brush: u32,
-        width: u32,
-        height: u32,
-    },
-    Unaligned {
-        x: u32,
-        y: u32,
-        brush: u32,
     },
     UnknownColor {
         color: String,
@@ -127,27 +112,6 @@ impl std::fmt::Display for CanvasError {
                 write!(
                     f,
                     "坐标超出允许范围：({x}, {y})。几何图元坐标必须在 {COORD_MIN}..={COORD_MAX} 之间；范围内的负坐标与右下越界自动裁剪，范围外整次拒绝、画布不变。"
-                )
-            }
-            Self::BrushFootprintOutOfCanvas {
-                x,
-                y,
-                brush,
-                width,
-                height,
-            } => {
-                write!(
-                    f,
-                    "笔刷 {brush}×{brush} 足迹 ({x}..{}, {y}..{}) 超出画布 0..{width} x 0..{height}。请把落点移到能被完整覆盖的网格交点上，或改用更小的笔刷。",
-                    x.saturating_add(*brush),
-                    y.saturating_add(*brush)
-                )
-            }
-            Self::Unaligned { x, y, brush } => {
-                write!(
-                    f,
-                    "坐标未对齐：({x}, {y})。笔刷 {brush} 只能落在 0,{brush},{}… 的网格交点上，且 {brush}×{brush} 方块必须完全在图纸内。",
-                    brush.saturating_mul(2)
                 )
             }
             Self::UnknownColor { color, mode } => {
@@ -792,11 +756,12 @@ impl Canvas {
     /// Validate the whole batch, then paint. Any invalid stamp rejects everything.
     /// Returns how many distinct canvas cells were written.
     ///
-    /// Unaligned landing points are rejected first. A thick brush whose landing
-    /// point is on the canvas but whose footprint runs past the right or bottom
-    /// edge reports [`CanvasError::BrushFootprintOutOfCanvas`] with the brush
-    /// size and footprint range; brush 1 keeps the short
-    /// [`CanvasError::OutOfBounds`] wording.
+    /// Every landing point is a bounded signed coordinate inside
+    /// `COORD_MIN..=COORD_MAX` (one outside rejects the whole call), and a
+    /// thick brush stamps the same `N×N` square down-right from the landing
+    /// point that a stroke stamp covers there — no grid alignment is required,
+    /// and a footprint that hangs past the right or bottom edge (or lands
+    /// outside the canvas) is clipped instead of rejected.
     ///
     /// A cell that already holds the same bead code still counts as written, so
     /// any call that stamps at least one cell records one undo step even when
@@ -812,43 +777,8 @@ impl Canvas {
         let n = brush.size();
         let mut resolved = Vec::with_capacity(updates.len());
         for update in updates {
-            if update.x % n != 0 || update.y % n != 0 {
-                return Err(CanvasError::Unaligned {
-                    x: update.x,
-                    y: update.y,
-                    brush: n,
-                });
-            }
-            // A landing point inside the canvas with a footprint that only
-            // overflows right/bottom is a thick-brush problem, not a landing
-            // point problem: name the brush and the footprint range.
-            if n > 1
-                && update.x < self.width
-                && update.y < self.height
-                && (update.x.saturating_add(n) > self.width
-                    || update.y.saturating_add(n) > self.height)
-            {
-                return Err(CanvasError::BrushFootprintOutOfCanvas {
-                    x: update.x,
-                    y: update.y,
-                    brush: n,
-                    width: self.width,
-                    height: self.height,
-                });
-            }
-            if update.x.saturating_add(n) > self.width || update.y.saturating_add(n) > self.height {
-                return Err(CanvasError::OutOfBounds {
-                    x: update.x,
-                    y: update.y,
-                    width: self.width,
-                    height: self.height,
-                });
-            }
-            let cell = if update.color.trim() == "-" {
-                None
-            } else {
-                self.resolve_cell(&update.color)?
-            };
+            require_geometry_coord(update.x, update.y)?;
+            let cell = self.resolve_optional_cell(&update.color)?;
             resolved.push((update.x, update.y, cell));
         }
         if resolved.is_empty() {
@@ -858,16 +788,7 @@ impl Canvas {
         let mut touched = vec![false; self.cells.len()];
         let mut written = 0usize;
         for (x, y, cell) in resolved {
-            for dy in 0..n {
-                for dx in 0..n {
-                    let index = ((y + dy) * self.width + (x + dx)) as usize;
-                    self.write_cell(index, cell);
-                    if !touched[index] {
-                        touched[index] = true;
-                        written += 1;
-                    }
-                }
-            }
+            written += self.stamp_block(x, y, cell, n, &mut touched);
         }
         if written > 0 {
             self.commit_undo(snapshot);
@@ -1571,7 +1492,7 @@ mod tests {
                         .iter()
                         .enumerate()
                         .filter(|(_, rgb)| **rgb == red.rgb)
-                        .map(|(i, _)| stamp(i as u32 % 9, i as u32 / 9, "f5"))
+                        .map(|(i, _)| stamp((i % 9) as i32, (i / 9) as i32, "f5"))
                         .collect();
                     assert!(!updates.is_empty());
                     expected.paint(&updates, BrushSize::One).unwrap();
@@ -1681,9 +1602,15 @@ mod tests {
                     }
 
                     let mut via_pixels = Canvas::new(8, 8, mode).unwrap();
-                    let updates: Vec<_> = cells.iter().map(|&(x, y)| stamp(x, y, "H7")).collect();
+                    let updates: Vec<_> = cells
+                        .iter()
+                        .map(|&(x, y)| stamp(x as i32, y as i32, "H7"))
+                        .collect();
                     via_pixels.paint(&updates, BrushSize::One).unwrap();
-                    let clears: Vec<_> = cells.iter().map(|&(x, y)| stamp(x, y, "-")).collect();
+                    let clears: Vec<_> = cells
+                        .iter()
+                        .map(|&(x, y)| stamp(x as i32, y as i32, "-"))
+                        .collect();
                     via_pixels.paint(&clears, BrushSize::One).unwrap();
                     assert_eq!(painted.codes(), via_pixels.codes(), "{name} fill={fill}");
                     assert_eq!(rgbs(&painted), rgbs(&via_pixels), "{name} fill={fill}");
@@ -1981,7 +1908,7 @@ mod tests {
         let mut c = Canvas::new_empty(128, 2, PaletteMode::Colors221).unwrap();
         for (i, color) in PaletteMode::Colors221.colors().iter().enumerate() {
             c.paint(
-                &[stamp(i as u32 % 128, i as u32 / 128, color.code)],
+                &[stamp((i % 128) as i32, (i / 128) as i32, color.code)],
                 BrushSize::One,
             )
             .unwrap();
@@ -2016,7 +1943,9 @@ mod tests {
             .unwrap();
         assert_eq!(ok, 1);
 
-        let err = canvas
+        // #60 (T5): a landing point past the edge no longer rejects the call —
+        // its footprint clips to zero cells and the canvas stays untouched.
+        let clipped = canvas
             .paint(
                 &[PixelUpdate {
                     x: 4,
@@ -2025,8 +1954,9 @@ mod tests {
                 }],
                 BrushSize::One,
             )
-            .unwrap_err();
-        assert!(matches!(err, CanvasError::OutOfBounds { x: 4, y: 0, .. }));
+            .unwrap();
+        assert_eq!(clipped, 0);
+        assert_eq!(canvas.codes()[0], Some("H2"));
     }
 
     #[test]
@@ -2160,7 +2090,7 @@ mod tests {
         assert_eq!(img.get_pixel(8, 0), &Rgb([254, 255, 255]));
     }
 
-    fn stamp(x: u32, y: u32, color: &str) -> PixelUpdate {
+    fn stamp(x: i32, y: i32, color: &str) -> PixelUpdate {
         PixelUpdate {
             x,
             y,
@@ -2201,7 +2131,7 @@ mod tests {
         let mut canvas = Canvas::new(20, 1, PaletteMode::Colors221).unwrap();
         for i in 0..17u32 {
             canvas
-                .paint(&[stamp(i, 0, "正红")], BrushSize::One)
+                .paint(&[stamp(i as i32, 0, "正红")], BrushSize::One)
                 .unwrap();
         }
         // 17 recorded steps overflow the 16-step cap, so the oldest step — the
@@ -2331,7 +2261,7 @@ mod tests {
             let x = (i % 16) as u32;
             let y = ((i / 16) % 16) as u32;
             canvas
-                .paint(&[stamp(x, y, "正红")], BrushSize::One)
+                .paint(&[stamp(x as i32, y as i32, "正红")], BrushSize::One)
                 .unwrap();
         }
         assert_eq!(canvas.undo_len(), MAX_UNDO);
@@ -2357,7 +2287,7 @@ mod tests {
         for i in 0..MAX_UNDO {
             canvas
                 .paint(
-                    &[stamp((i % 8) as u32, (i / 8) as u32, "H7")],
+                    &[stamp((i % 8) as i32, (i / 8) as i32, "H7")],
                     BrushSize::One,
                 )
                 .unwrap();
@@ -2407,7 +2337,9 @@ mod tests {
             let x = (i as u32) % width;
             let y = (i as u32) / width;
             let color = if i % 2 == 0 { "正红" } else { "纯黑" };
-            canvas.paint(&[stamp(x, y, color)], BrushSize::One).unwrap();
+            canvas
+                .paint(&[stamp(x as i32, y as i32, color)], BrushSize::One)
+                .unwrap();
         }
         assert_eq!(canvas.undo_len(), MAX_UNDO);
     }
@@ -2775,24 +2707,6 @@ mod tests {
     }
 
     #[test]
-    fn brush_two_rejects_unaligned_without_painting() {
-        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
-        let err = canvas
-            .paint(&[stamp(0, 0, "正红"), stamp(1, 0, "纯黑")], BrushSize::Two)
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            CanvasError::Unaligned {
-                x: 1,
-                y: 0,
-                brush: 2
-            }
-        ));
-        assert!(err.to_string().contains("笔刷 2"));
-        assert_eq!(rgbs(&canvas)[0], PaletteMode::Colors221.white_rgb());
-    }
-
-    #[test]
     fn shape_stroke_uses_brush_thickness_without_alignment() {
         let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
         let written = canvas
@@ -2830,6 +2744,146 @@ mod tests {
             .paint_line(0, 0, 0, 0, "纯黑", BrushSize::Four)
             .unwrap();
         assert_eq!(rgbs(&via_pixels4), rgbs(&via_stroke4));
+
+        // #60 (T5): unaligned and edge-hugging landing points keep the same
+        // 同坐标同 brush 覆盖相同格子 rule — `pixels` and a stroke stamp agree
+        // cell for cell.
+        for (x, y, brush) in [
+            (1, 3, BrushSize::Two),
+            (6, 6, BrushSize::Four),
+            (7, 7, BrushSize::Eight),
+        ] {
+            let mut via_pixels = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+            via_pixels.paint(&[stamp(x, y, "纯黑")], brush).unwrap();
+            let mut via_stroke = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+            via_stroke.paint_line(x, y, x, y, "纯黑", brush).unwrap();
+            assert_eq!(via_pixels.codes(), via_stroke.codes(), "{x},{y},{brush:?}");
+        }
+    }
+
+    /// #60 (T5): a thick `pixels` brush needs no grid alignment and never
+    /// refuses a landing point whose `N×N` footprint hangs past the right or
+    /// bottom edge — the square extends down-right from the landing point and
+    /// clips at the canvas. Expected squares are hand-counted from the ticket
+    /// rule 「一律从落点向右下铺 N×N 并裁剪到画布」.
+    #[test]
+    fn pixels_brush_footprints_clip_down_right_without_grid_alignment() {
+        // Unaligned landing (1, 3) with brush 2 paints exactly the 2×2 square.
+        let mut unaligned = Canvas::new(6, 6, PaletteMode::Colors24).unwrap();
+        assert_eq!(
+            unaligned
+                .paint(&[stamp(1, 3, "纯黑")], BrushSize::Two)
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            cells_with(&unaligned, [0, 0, 0]),
+            HashSet::from([(1, 3), (2, 3), (1, 4), (2, 4)])
+        );
+
+        // Brush 4 landing at (6, 6) of an 8×8 canvas keeps only the overlapping
+        // corner of its 4×4 square: columns 6..=7 and rows 6..=7.
+        let mut corner = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        assert_eq!(
+            corner
+                .paint(&[stamp(6, 6, "纯黑")], BrushSize::Four)
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            cells_with(&corner, [0, 0, 0]),
+            HashSet::from([(6, 6), (7, 6), (6, 7), (7, 7)])
+        );
+
+        // Brush 8 landing at (7, 7) keeps a single cell of its 8×8 square.
+        let mut tiny = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        assert_eq!(
+            tiny.paint(&[stamp(7, 7, "纯黑")], BrushSize::Eight)
+                .unwrap(),
+            1
+        );
+        assert_eq!(cells_with(&tiny, [0, 0, 0]), HashSet::from([(7, 7)]));
+    }
+
+    /// #60 (T5): a landing point whose whole `N×N` footprint misses the canvas
+    /// writes nothing and records no undo step — the clipping rule taken to its
+    /// zero-cell end. A full history keeps its oldest step through such calls
+    /// (行为保持：快照先取后提交), so a fully clipped stamp can never evict one.
+    #[test]
+    fn pixels_clip_fully_clipped_landings_without_recording_undo() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        // (8, 0) brush 1 lands one cell past the right edge …
+        assert_eq!(
+            canvas
+                .paint(&[stamp(8, 0, "纯黑")], BrushSize::One)
+                .unwrap(),
+            0
+        );
+        // … (-2, 0) brush 2 keeps nothing of its (−2..0)×(0..2) square …
+        assert_eq!(
+            canvas
+                .paint(&[stamp(-2, 0, "纯黑")], BrushSize::Two)
+                .unwrap(),
+            0
+        );
+        // … and a mixed call still paints only the overlapping stamp. The
+        // fully clipped one adds neither cells nor a step.
+        assert_eq!(
+            canvas
+                .paint(&[stamp(-2, 0, "纯黑"), stamp(0, 0, "纯黑")], BrushSize::One)
+                .unwrap(),
+            1
+        );
+        assert_eq!(canvas.undo_len(), 1);
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.undo_len(), 0);
+        assert!(canvas.codes().iter().all(|code| *code == Some("H2")));
+
+        // A full history is untouched by fully clipped stamps.
+        paint_full_undo_history(&mut canvas);
+        assert_eq!(canvas.undo_len(), MAX_UNDO);
+        assert_eq!(
+            canvas
+                .paint(&[stamp(-128, 7, "纯黑")], BrushSize::Eight)
+                .unwrap(),
+            0
+        );
+        assert_eq!(canvas.undo_len(), MAX_UNDO);
+    }
+
+    /// #60 (T5): `pixels` landing points share the bounded signed coordinate
+    /// range with the geometry primitives — `-128..=256` — and one coordinate
+    /// outside it rejects the whole call before a single cell is written.
+    #[test]
+    fn pixels_reject_coordinates_out_of_the_signed_range() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        for bad in [
+            stamp(-129, 0, "纯黑"),
+            stamp(0, -129, "纯黑"),
+            stamp(257, 0, "纯黑"),
+            stamp(0, 257, "纯黑"),
+        ] {
+            let err = canvas
+                .paint(&[stamp(0, 0, "纯黑"), bad.clone()], BrushSize::One)
+                .unwrap_err();
+            assert!(
+                matches!(err, CanvasError::CoordinateOutOfRange { .. }),
+                "{bad:?}: {err}"
+            );
+            assert_eq!(canvas.undo_len(), 0);
+            assert!(canvas.codes().iter().all(|code| *code == Some("H2")));
+        }
+        // The range endpoints themselves are legal and clip to zero cells.
+        assert_eq!(
+            canvas
+                .paint(
+                    &[stamp(-128, -128, "纯黑"), stamp(256, 256, "纯黑")],
+                    BrushSize::One
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(canvas.undo_len(), 0);
     }
 
     #[test]
@@ -3423,8 +3477,11 @@ mod tests {
         assert_eq!(canvas.undo_len(), 0);
     }
 
+    /// #60 (T5): the two stamps land in one call — the mixed batch paints both
+    /// squares and the whole call records one undo step, where the retired
+    /// alignment rule used to reject the second stamp outright.
     #[test]
-    fn brush_four_and_eight_align_and_overflow() {
+    fn brush_four_and_eight_fill_their_aligned_squares() {
         let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
         assert_eq!(
             canvas
@@ -3432,15 +3489,18 @@ mod tests {
                 .unwrap(),
             16
         );
-        let err = canvas
-            .paint(&[stamp(2, 0, "纯黑")], BrushSize::Four)
-            .unwrap_err();
-        assert!(matches!(err, CanvasError::Unaligned { brush: 4, .. }));
-
-        let overflow = canvas
-            .paint(&[stamp(8, 0, "纯黑")], BrushSize::Eight)
-            .unwrap_err();
-        assert!(matches!(overflow, CanvasError::OutOfBounds { x: 8, .. }));
+        assert_eq!(
+            canvas
+                .paint(&[stamp(0, 0, "正红"), stamp(2, 0, "纯黑")], BrushSize::Four)
+                .unwrap(),
+            24
+        );
+        assert_eq!(
+            canvas
+                .paint(&[stamp(0, 4, "正红")], BrushSize::Eight)
+                .unwrap(),
+            32
+        );
 
         let mut small = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
         assert_eq!(
@@ -3449,116 +3509,95 @@ mod tests {
                 .unwrap(),
             64
         );
-        let mut tight = Canvas::new(5, 5, PaletteMode::Colors221).unwrap();
-        let err = tight
-            .paint(&[stamp(4, 0, "正红")], BrushSize::Four)
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            CanvasError::BrushFootprintOutOfCanvas {
-                x: 4,
-                y: 0,
-                brush: 4,
-                ..
-            }
-        ));
-        assert_eq!(rgbs(&tight)[0], PaletteMode::Colors221.white_rgb());
     }
 
+    /// #60 (T5): the landing points that used to report a footprint-overflow
+    /// error now clip — each thick brush paints exactly the part of its
+    /// down-right `N×N` square that overlaps the canvas. The expected cell
+    /// sets are the hand-clipped squares of the old footprint ranges (e.g.
+    /// brush 4 at (8, 0) of a 10×10 canvas keeps columns 8..=9, rows 0..=3).
     #[test]
-    fn brush_footprint_overflow_names_the_footprint() {
-        // 10×10 canvas, brush 4 at (8, 0): the top-left corner is on the canvas
-        // and aligned, but the 4×4 footprint runs past the right edge. The error
-        // has to name the brush size and the footprint, not just the landing
-        // point, so the caller can see what overflowed.
-        let mut canvas = Canvas::new(10, 10, PaletteMode::Colors24).unwrap();
-        let err = canvas
-            .paint(&[stamp(8, 0, "正红")], BrushSize::Four)
-            .unwrap_err();
-        let text = err.to_string();
-        assert!(
-            matches!(
-                err,
-                CanvasError::BrushFootprintOutOfCanvas {
-                    x: 8,
-                    y: 0,
-                    brush: 4,
-                    ..
-                }
-            ),
-            "{text}"
+    fn thick_brush_footprints_clip_at_the_right_and_bottom_edges() {
+        // (8..12, 0..4) clipped to (8..10, 0..4): 8 cells past the right edge.
+        let mut right = Canvas::new(10, 10, PaletteMode::Colors24).unwrap();
+        assert_eq!(
+            right
+                .paint(&[stamp(8, 0, "纯黑")], BrushSize::Four)
+                .unwrap(),
+            8
         );
-        assert!(text.contains("4×4"), "{text}");
-        assert!(text.contains("(8..12, 0..4)"), "{text}");
-        assert!(text.contains("0..10 x 0..10"), "{text}");
+        assert_eq!(
+            cells_with(&right, [0, 0, 0]),
+            HashSet::from([
+                (8, 0),
+                (9, 0),
+                (8, 1),
+                (9, 1),
+                (8, 2),
+                (9, 2),
+                (8, 3),
+                (9, 3),
+            ])
+        );
 
-        // The bottom edge gets the same treatment.
-        let err = canvas
-            .paint(&[stamp(0, 8, "正红")], BrushSize::Four)
-            .unwrap_err();
-        let text = err.to_string();
-        assert!(text.contains("(0..4, 8..12)"), "{text}");
+        // (0..4, 8..12) clipped to (0..4, 8..10): 8 cells past the bottom edge.
+        let mut bottom = Canvas::new(10, 10, PaletteMode::Colors24).unwrap();
+        assert_eq!(
+            bottom
+                .paint(&[stamp(0, 8, "纯黑")], BrushSize::Four)
+                .unwrap(),
+            8
+        );
+        assert_eq!(
+            cells_with(&bottom, [0, 0, 0]),
+            HashSet::from([
+                (0, 8),
+                (1, 8),
+                (2, 8),
+                (3, 8),
+                (0, 9),
+                (1, 9),
+                (2, 9),
+                (3, 9),
+            ])
+        );
 
-        // Brush 2 on a 9×9 canvas: (8, 0) is aligned and on the canvas, but the
-        // 2×2 footprint ends one cell past the right edge.
+        // Brush 2 at (8, 0) of a 9×9 canvas keeps one column.
         let mut narrow = Canvas::new(9, 9, PaletteMode::Colors24).unwrap();
-        let err = narrow
-            .paint(&[stamp(8, 0, "正红")], BrushSize::Two)
-            .unwrap_err();
-        let text = err.to_string();
-        assert!(
-            matches!(
-                err,
-                CanvasError::BrushFootprintOutOfCanvas {
-                    x: 8,
-                    y: 0,
-                    brush: 2,
-                    ..
-                }
-            ),
-            "{text}"
+        assert_eq!(
+            narrow
+                .paint(&[stamp(8, 0, "纯黑")], BrushSize::Two)
+                .unwrap(),
+            2
         );
-        assert!(text.contains("2×2"), "{text}");
-        assert!(text.contains("(8..10, 0..2)"), "{text}");
-        assert!(text.contains("0..9 x 0..9"), "{text}");
-
-        // Brush 8 on the 10×10 canvas: aligned at (8, 0) with a footprint that
-        // overflows the right and bottom edges at once.
-        let err = canvas
-            .paint(&[stamp(8, 0, "正红")], BrushSize::Eight)
-            .unwrap_err();
-        let text = err.to_string();
-        assert!(
-            matches!(
-                err,
-                CanvasError::BrushFootprintOutOfCanvas {
-                    x: 8,
-                    y: 0,
-                    brush: 8,
-                    ..
-                }
-            ),
-            "{text}"
+        assert_eq!(
+            cells_with(&narrow, [0, 0, 0]),
+            HashSet::from([(8, 0), (8, 1)])
         );
-        assert!(text.contains("8×8"), "{text}");
-        assert!(text.contains("(8..16, 0..8)"), "{text}");
-        assert!(text.contains("0..10 x 0..10"), "{text}");
 
-        // Brush 1 keeps the short coordinate-only wording with no footprint.
-        let err = canvas
-            .paint(&[stamp(10, 0, "纯黑")], BrushSize::One)
-            .unwrap_err();
-        let text = err.to_string();
-        assert!(matches!(err, CanvasError::OutOfBounds { x: 10, y: 0, .. }));
-        assert!(text.contains("坐标越界"), "{text}");
-        assert!(!text.contains('×'), "{text}");
-
-        assert_eq!(canvas.undo_len(), 0);
-        assert!(
-            rgbs(&canvas)
-                .iter()
-                .all(|pixel| *pixel == PaletteMode::Colors24.white_rgb())
+        // Brush 8 at (8, 0) of the 10×10 canvas clips at the right and bottom
+        // edges at once: (8..16) × (0..8) keeps (8..10) × (0..8), 16 cells.
+        let mut both = Canvas::new(10, 10, PaletteMode::Colors24).unwrap();
+        assert_eq!(
+            both.paint(&[stamp(8, 0, "纯黑")], BrushSize::Eight)
+                .unwrap(),
+            16
         );
+        for x in 8..10 {
+            for y in 0..8 {
+                assert_eq!(cell(&both, x, y), Some("H7"), "{x},{y}");
+            }
+        }
+        for x in 0..10 {
+            for y in 8..10 {
+                assert_eq!(cell(&both, x, y), Some("H2"), "{x},{y}");
+            }
+        }
+        for x in 0..8 {
+            for y in 0..8 {
+                assert_eq!(cell(&both, x, y), Some("H2"), "{x},{y}");
+            }
+        }
     }
 
     // --- Drawing quality on the canvas: gaps and unnecessary bulk ---
@@ -3942,7 +3981,10 @@ mod tests {
         assert_eq!(canvas.undo_len(), 1);
         let cells = cells_with(&canvas, black());
         let mut via_pixels = Canvas::new(16, 16, PaletteMode::Colors24).unwrap();
-        let updates: Vec<_> = cells.iter().map(|&(x, y)| stamp(x, y, "H7")).collect();
+        let updates: Vec<_> = cells
+            .iter()
+            .map(|&(x, y)| stamp(x as i32, y as i32, "H7"))
+            .collect();
         via_pixels.paint(&updates, BrushSize::One).unwrap();
         assert_eq!(canvas.codes(), via_pixels.codes());
         assert_eq!(rgbs(&canvas), rgbs(&via_pixels));

@@ -563,12 +563,8 @@ pub(crate) fn parse_pixels(raw: &str) -> Result<Vec<PixelUpdate>, String> {
     }
     let mut updates = Vec::with_capacity(tokens.len() / 3);
     for &[x_raw, y_raw, color] in tokens.as_chunks::<3>().0 {
-        let x = x_raw
-            .parse::<u32>()
-            .map_err(|_| format!("无效的 X 坐标「{}」，必须是非负整数。", x_raw))?;
-        let y = y_raw
-            .parse::<u32>()
-            .map_err(|_| format!("无效的 Y 坐标「{}」，必须是非负整数。", y_raw))?;
+        let x = parse_pixel_coord(x_raw, 'X')?;
+        let y = parse_pixel_coord(y_raw, 'Y')?;
         updates.push(PixelUpdate {
             x,
             y,
@@ -576,6 +572,19 @@ pub(crate) fn parse_pixels(raw: &str) -> Result<Vec<PixelUpdate>, String> {
         });
     }
     Ok(updates)
+}
+
+/// One signed `pixels` coordinate inside `COORD_MIN..=COORD_MAX`.
+///
+/// The text form carries a sign (`-2 0 F2` is a legal triplet); a non-integer
+/// or an out-of-range value names the accepted bounds and rejects the payload.
+fn parse_pixel_coord(raw: &str, axis: char) -> Result<i32, String> {
+    raw.parse::<i32>()
+        .ok()
+        .filter(|value| (COORD_MIN..=COORD_MAX).contains(value))
+        .ok_or_else(|| {
+            format!("无效的 {axis} 坐标「{raw}」，必须是 {COORD_MIN}..={COORD_MAX} 范围内的整数。")
+        })
 }
 
 /// One `pixels` payload parsed up front: either its updates or the untouched
@@ -929,11 +938,43 @@ mod tests {
         assert!(parse_pixels("  \n\t ").unwrap().is_empty());
     }
 
+    /// #60 (T5): `pixels` text carries bounded signed coordinates — the ticket
+    /// example `-2 0 F2` parses — while malformed triplet structure and
+    /// non-integer coordinates keep rejecting the payload.
     #[test]
-    fn parse_pixels_rejects_incomplete_or_invalid_coords() {
+    fn parse_pixels_accepts_signed_coordinate_text() {
+        let parsed = parse_pixels("-2 0 F2\n0 -1 纯黑").unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                PixelUpdate {
+                    x: -2,
+                    y: 0,
+                    color: "F2".into(),
+                },
+                PixelUpdate {
+                    x: 0,
+                    y: -1,
+                    color: "纯黑".into(),
+                },
+            ]
+        );
         assert!(parse_pixels("0 0 正红 1").is_err());
         assert!(parse_pixels("a 0 正红").is_err());
-        assert!(parse_pixels("0 -1 正红").is_err());
+        assert!(parse_pixels("0 b 正红").is_err());
+    }
+
+    /// #60 (T5): `pixels` text coordinates share the bounded signed range with
+    /// the geometry primitives (`-128..=256`); a coordinate outside it is named
+    /// in the rejection message together with both bounds.
+    #[test]
+    fn parse_pixels_rejects_coordinates_out_of_the_signed_range() {
+        assert_eq!(parse_pixels("-128 -128 F2 256 256 F2").unwrap().len(), 2);
+        for raw in ["-129 0 F2", "0 -129 F2", "257 0 F2", "0 257 F2"] {
+            let err = parse_pixels(raw).unwrap_err();
+            assert!(err.contains("-128"), "{raw}: {err}");
+            assert!(err.contains("256"), "{raw}: {err}");
+        }
     }
 
     /// The `draw_batch` aggregate `pixels` budget is a second layer over the

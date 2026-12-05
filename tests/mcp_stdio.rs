@@ -1931,8 +1931,14 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
     );
 }
 
+/// #60 (T5): a thick `pixels` brush needs no grid alignment and clips its
+/// down-right `N×N` footprint at the canvas edges — the same cells a stroke
+/// stamp at the same landing point would cover. Landing points may also carry
+/// bounded signed coordinates (`-1 5`), where the footprint clips at the left
+/// edge. Expected squares are hand-counted from the ticket rule 「一律从落点向
+/// 右下铺 N×N 并裁剪到画布」.
 #[test]
-fn stdio_draw_pixels_names_thick_brush_footprint_overflow() {
+fn stdio_pixels_brush_footprints_clip_without_grid_alignment() {
     let output = tempfile::tempdir().unwrap();
     let mut process = Process::spawn(
         output.path(),
@@ -1957,31 +1963,43 @@ fn stdio_draw_pixels_names_thick_brush_footprint_overflow() {
         json!({"name":"create_canvas","arguments":{"width":10,"height":10,"palette":"24"}}),
     );
 
-    // The landing point (8, 0) is inside the 10×10 canvas and aligned to the
-    // 4×4 grid, but the 4×4 footprint runs to x=12. The tool error must name
-    // the brush and the footprint, not just report the landing point as
-    // out of bounds.
-    let failed = process.request(
+    // Brush 4 at (8, 0) keeps (8..10)×(0..4) of its square, brush 2 at the
+    // unaligned (1, 3) paints (1..3)×(3..5), and brush 2 at (-1, 5) keeps
+    // (0, 5) and (0, 6) of its square. 8 + 4 + 2 = 14 cells in one batch.
+    let drawn = process.request(
         3,
         "tools/call",
-        one_op("pixels", json!({"pixels":"8 0 正红","brush":4})),
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":"8 0 F5","brush":4},
+            {"type":"pixels","pixels":"1 3 纯黑","brush":2},
+            {"type":"pixels","pixels":"-1 5 A4","brush":2}
+        ]}}),
     );
-    assert_eq!(failed["isError"], true, "{failed}");
-    let text = failed["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("4×4"), "{text}");
-    assert!(text.contains("(8..12, 0..4)"), "{text}");
-    assert!(text.contains("0..10 x 0..10"), "{text}");
-
-    // Brush 1 still gets the short coordinate-only wording.
-    let thin = process.request(
-        4,
-        "tools/call",
-        one_op("pixels", json!({"pixels":"10 0 正红","brush":1})),
-    );
-    assert_eq!(thin["isError"], true, "{thin}");
-    let text = thin["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("坐标越界"), "{text}");
-    assert!(!text.contains('×'), "{text}");
+    assert!(!tool_failed(&drawn), "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("共绘制 14 个格"), "{text}");
+    let img = image::load_from_memory(&tool_png(&drawn))
+        .unwrap()
+        .to_rgb8();
+    let red = [0xE7, 0x00, 0x2F];
+    let black = [0, 0, 0];
+    let yellow = [0xFB, 0xED, 0x56];
+    let white = [254, 255, 255];
+    for x in 8..10u32 {
+        for y in 0..4u32 {
+            assert_eq!(cell(&img, x, y), red, "brush4 {x},{y}");
+        }
+    }
+    for (x, y) in [(1, 3), (2, 3), (1, 4), (2, 4)] {
+        assert_eq!(cell(&img, x, y), black, "brush2 {x},{y}");
+    }
+    for (x, y) in [(0, 5), (0, 6)] {
+        assert_eq!(cell(&img, x, y), yellow, "clipped {x},{y}");
+    }
+    // The clipped-away columns and rows stay untouched.
+    for (x, y) in [(7, 0), (8, 4), (0, 3), (1, 5), (0, 4), (3, 3)] {
+        assert_eq!(cell(&img, x, y), white, "outside {x},{y}");
+    }
 }
 
 /// #35, highest seam: the cap and the file contract hold through the MCP stdio
