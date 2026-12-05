@@ -1,7 +1,9 @@
 mod canvas;
+mod export;
 mod motif;
 mod palette;
 mod pattern;
+mod schema;
 mod server;
 mod shapes;
 
