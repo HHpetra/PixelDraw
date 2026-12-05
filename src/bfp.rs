@@ -251,8 +251,21 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
         usize::from(reader.take_u8("used_color_count")?)
     };
     let mut palette = Vec::with_capacity(k);
-    for _ in 0..k {
-        palette.push(read_bead_entry(&mut reader, compact, &pack_ids, pack_count)?);
+    for index in 0..k {
+        let bead = read_bead_entry(&mut reader, compact, &pack_ids, pack_count)?;
+        if let Some(&previous) = palette.last() {
+            if bead <= previous {
+                return Err(format!(
+                    "BFP1 local_palette 未按 (pack_id, color_idx) 严格升序：第 {} 项 ({},{}) 不大于前一项 ({},{})。",
+                    index + 1,
+                    bead.pack_id,
+                    bead.color_idx,
+                    previous.pack_id,
+                    previous.color_idx
+                ));
+            }
+        }
+        palette.push(bead);
     }
     let total = usize::from(width) * usize::from(height);
     if k == 0 {
@@ -405,19 +418,31 @@ fn read_bead_entry(
     pack_ids: &[u16],
     pack_count: u8,
 ) -> Result<BeadId, String> {
+    let color_index = |reader: &mut Reader<'_>| -> Result<u8, String> {
+        let color_idx = reader.take_u8("色表项")?;
+        if color_idx == 0 {
+            return Err("BFP1 color_idx 为保留值 0（0 保留给空格，不是色表颜色）。".to_string());
+        }
+        Ok(color_idx)
+    };
     if compact {
         Ok(BeadId {
             pack_id: pack_ids.first().copied().unwrap_or(0),
-            color_idx: reader.take_u8("色表项")?,
+            color_idx: color_index(reader)?,
         })
     } else {
         let slot = reader.take_u8("色表项")?;
+        if slot & 0b1110_0000 != 0 {
+            return Err(format!(
+                "BFP1 pack_slot 高 5 位非零：0x{slot:02X}（pack_slot 只允许 0..=7）。"
+            ));
+        }
         let pack_id = *pack_ids
             .get(usize::from(slot))
             .ok_or_else(|| format!("BFP1 pack_slot 越界：{slot}（pack_count={pack_count}）。"))?;
         Ok(BeadId {
             pack_id,
-            color_idx: reader.take_u8("色表项")?,
+            color_idx: color_index(reader)?,
         })
     }
 }
@@ -985,6 +1010,66 @@ mod tests {
         broken[10] = 2;
         broken.extend([0x02, 0x00, 0x01, 0x00]);
         cases.push((broken, "pack_ids 未严格升序"));
+
+        for (bytes, reason) in cases {
+            let err = decode_bfp(&bytes).unwrap_err();
+            assert!(
+                err.contains(reason),
+                "{reason} 缺失于：{err}（字节 {:02X?}）",
+                bytes
+            );
+        }
+        assert!(decode_bfp(&base).is_ok(), "基础向量本身必须可解码");
+    }
+
+    /// #79 (T2)：严格拒绝矩阵·色表项一侧——`background_color` 与
+    /// `local_palette` 共用同一套项格式，违规各自点名原因。
+    #[test]
+    fn decode_rejects_broken_palette_and_background_entries_with_its_own_reason() {
+        // 21 字节背景色基础向量（手工推导见上文）：布局偏移 15-16 是背景色项
+        // [pack_slot=1, color_idx=7]，18-19 是色表项 [pack_slot=0, color_idx=5]。
+        let base: [u8; 21] = [
+            0x42, 0x46, 0x50, 0x31, 0x01, 0x10, 0x01, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00, 0x02,
+            0x00, 0x01, 0x07, 0x01, 0x00, 0x05, 0x01,
+        ];
+        let mut cases: Vec<(Vec<u8>, &str)> = Vec::new();
+
+        // 背景色项：pack_slot 越界 / 高 5 位非零 / color_idx 为 0。
+        let mut broken = base.to_vec();
+        broken[15] = 0x03;
+        cases.push((broken, "pack_slot 越界"));
+        let mut broken = base.to_vec();
+        broken[15] = 0x20;
+        cases.push((broken, "pack_slot 高 5 位非零"));
+        let mut broken = base.to_vec();
+        broken[16] = 0x00;
+        cases.push((broken, "color_idx 为保留值 0"));
+        // 色表项：同样三项。
+        let mut broken = base.to_vec();
+        broken[18] = 0x05;
+        cases.push((broken, "pack_slot 越界"));
+        let mut broken = base.to_vec();
+        broken[18] = 0x40;
+        cases.push((broken, "pack_slot 高 5 位非零"));
+        let mut broken = base.to_vec();
+        broken[19] = 0x00;
+        cases.push((broken, "color_idx 为保留值 0"));
+
+        // local_palette 必须按 (pack_id, color_idx) 严格升序：重复、逆序（同
+        // 包反色序）与跨包逆序都被拒。
+        for entries in [
+            [0x00, 0x05, 0x00, 0x05], // (1,5) 重复
+            [0x00, 0x05, 0x00, 0x04], // (1,5) → (1,4) 同包逆序
+            [0x01, 0x01, 0x00, 0x02], // (2,1) → (1,2) 跨包逆序
+        ] {
+            let mut unordered: Vec<u8> = base[..15].to_vec();
+            unordered[5] = 0x00; // 无背景
+            unordered[6] = 0x02; // width = 2
+            unordered.push(0x02); // K = 2
+            unordered.extend(entries);
+            unordered.extend([0x01, 0x02]); // payload 2 格
+            cases.push((unordered, "local_palette 未按 (pack_id, color_idx) 严格升序"));
+        }
 
         for (bytes, reason) in cases {
             let err = decode_bfp(&bytes).unwrap_err();
