@@ -198,6 +198,65 @@ pub struct Canvas {
     batch_wrote: bool,
 }
 
+/// Read-only snapshot of the current frame, without undo history or batch state.
+///
+/// [`Canvas::frame`] copies the current grid into this type so an export path
+/// can drop the canvas lock and encode afterwards. It stores the same cell
+/// values as [`Canvas`] (a locked-palette index plus one), so [`Self::code_at`]
+/// and [`Self::rgb_at`] are O(1) reads through the same locked palette with no
+/// per-cell color lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasFrame {
+    width: u32,
+    height: u32,
+    mode: PaletteMode,
+    /// Remembered background bead, copied with the grid.
+    background: Cell,
+    cells: Vec<Cell>,
+}
+
+impl CanvasFrame {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn mode(&self) -> PaletteMode {
+        self.mode
+    }
+
+    /// Canonical bead code stored in one cell, or `None` for an empty cell.
+    pub fn code_at(&self, index: usize) -> Option<&'static str> {
+        self.color_at(index).map(|color| color.code)
+    }
+
+    /// RGB of the bead stored in one cell, or `None` for an empty cell.
+    pub fn rgb_at(&self, index: usize) -> Option<[u8; 3]> {
+        self.color_at(index).map(|color| color.rgb)
+    }
+
+    fn color_at(&self, index: usize) -> Option<&'static Color> {
+        self.cells
+            .get(index)
+            .copied()
+            .and_then(|cell| color_of_cell(self.mode, cell))
+    }
+
+    /// Render this frame at [`SCALE`] with nearest-neighbor scaling.
+    pub fn encode_png_8x(&self) -> Result<Vec<u8>, image::ImageError> {
+        encode_png_8x_from(self.width, self.height, |index| self.rgb_at(index))
+    }
+}
+
+/// Locked palette entry behind a stored cell, or `None` for an empty cell.
+fn color_of_cell(mode: PaletteMode, cell: Cell) -> Option<&'static Color> {
+    let stored = usize::from(u8::from(cell?));
+    mode.colors().get(stored - 1)
+}
+
 /// Validated grid length. The size is checked before any color is resolved or
 /// any grid is allocated.
 fn cell_count(width: u32, height: u32) -> Result<usize, CanvasError> {
@@ -272,6 +331,9 @@ impl Canvas {
     /// Canonical bead code stored in one cell, or `None` for an empty cell.
     ///
     /// O(1): the cell holds the locked palette index, so no color lookup runs.
+    /// Export paths read a [`CanvasFrame`] instead, so it never copies the undo
+    /// history; this per-cell seam stays for tests.
+    #[cfg(test)]
     pub fn code_at(&self, index: usize) -> Option<&'static str> {
         self.color_at(index).map(|color| color.code)
     }
@@ -299,8 +361,7 @@ impl Canvas {
 
     /// Locked palette entry behind a stored cell, or `None` for an empty cell.
     fn color_of(&self, cell: Cell) -> Option<&'static Color> {
-        let stored = usize::from(u8::from(cell?));
-        self.mode.colors().get(stored - 1)
+        color_of_cell(self.mode, cell)
     }
 
     /// Locked palette entry at a cell index, or `None` for an empty cell.
@@ -346,6 +407,21 @@ impl Canvas {
                 Some(color) => format!("{}（{}）", color.name, color.code),
                 None => code.to_string(),
             },
+        }
+    }
+
+    /// Copy the current frame for export.
+    ///
+    /// The copy holds the width, height, locked palette, remembered background
+    /// color and current cells, but no undo history and no batch state. Export
+    /// paths can therefore release the canvas lock before encoding.
+    pub fn frame(&self) -> CanvasFrame {
+        CanvasFrame {
+            width: self.width,
+            height: self.height,
+            mode: self.mode,
+            background: self.background,
+            cells: self.cells.clone(),
         }
     }
 
@@ -419,6 +495,25 @@ impl Canvas {
         if self.batch_wrote {
             self.push_snapshot(snapshot);
         }
+        self.batch_wrote = false;
+    }
+
+    /// Abort an atomic multi-op drawing step started by [`Canvas::begin_batch`].
+    ///
+    /// Restores the cells and remembered background color captured by
+    /// [`Canvas::begin_batch`], then clears the batch state. This is the failure
+    /// path counterpart of [`Canvas::end_batch`]: it discards every write made
+    /// since the batch began instead of committing them as one step. The undo
+    /// history is left untouched — no step is pushed for the aborted batch and
+    /// no existing step is evicted. Safe no-op when no batch is active.
+    ///
+    /// [`Canvas::begin_batch`]: Self::begin_batch
+    pub fn abort_batch(&mut self) {
+        let Some(snapshot) = self.pending_batch.take() else {
+            return;
+        };
+        self.cells = snapshot.cells;
+        self.background = snapshot.background;
         self.batch_wrote = false;
     }
 
@@ -1104,24 +1199,30 @@ impl Canvas {
     }
 
     pub fn encode_png_8x(&self) -> Result<Vec<u8>, image::ImageError> {
-        let img = ImageBuffer::from_fn(self.width, self.height, |x, y| {
-            let index = (y * self.width + x) as usize;
-            // Empty cells are transparent; H2 beads are opaque snow white.
-            match self.rgb_at(index) {
-                Some([r, g, b]) => Rgba([r, g, b, 255]),
-                None => Rgba([0, 0, 0, 0]),
-            }
-        });
-        let scaled = image::imageops::resize(
-            &img,
-            self.width * SCALE,
-            self.height * SCALE,
-            FilterType::Nearest,
-        );
-        let mut buf = Vec::new();
-        DynamicImage::ImageRgba8(scaled).write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)?;
-        Ok(buf)
+        encode_png_8x_from(self.width, self.height, |index| self.rgb_at(index))
     }
+}
+
+/// Render one frame at [`SCALE`] with nearest-neighbor scaling.
+///
+/// Empty cells become transparent pixels; beads become opaque. The accessor
+/// keeps the render shared between a live canvas and an export frame.
+fn encode_png_8x_from(
+    width: u32,
+    height: u32,
+    rgb_at: impl Fn(usize) -> Option<[u8; 3]>,
+) -> Result<Vec<u8>, image::ImageError> {
+    let img = ImageBuffer::from_fn(width, height, |x, y| {
+        let index = (y * width + x) as usize;
+        match rgb_at(index) {
+            Some([r, g, b]) => Rgba([r, g, b, 255]),
+            None => Rgba([0, 0, 0, 0]),
+        }
+    });
+    let scaled = image::imageops::resize(&img, width * SCALE, height * SCALE, FilterType::Nearest);
+    let mut buf = Vec::new();
+    DynamicImage::ImageRgba8(scaled).write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)?;
+    Ok(buf)
 }
 
 enum RegionAddress {
@@ -1244,12 +1345,12 @@ mod tests {
                         expected.encode_png_8x().unwrap()
                     );
                     assert_eq!(
-                        crate::pattern::counts(&canvas),
-                        crate::pattern::counts(&expected)
+                        crate::pattern::counts(&canvas.frame()),
+                        crate::pattern::counts(&expected.frame())
                     );
                     assert_eq!(
-                        crate::pattern::encode_png(&canvas).unwrap(),
-                        crate::pattern::encode_png(&expected).unwrap()
+                        crate::pattern::encode_png(&canvas.frame()).unwrap(),
+                        crate::pattern::encode_png(&expected.frame()).unwrap()
                     );
                 }
             }
@@ -1348,7 +1449,7 @@ mod tests {
             assert_eq!(c.flood_fill(1, 0, "F5").unwrap(), 2);
             assert_eq!(c.codes(), &[Some("F5"), Some("F5"), None]);
             assert_eq!(c.flood_fill(2, 0, "F5").unwrap(), 1);
-            assert_eq!(crate::pattern::counts(&c).get("F5"), Some(&3));
+            assert_eq!(crate::pattern::counts(&c.frame()).get("F5"), Some(&3));
         }
     }
 
@@ -1838,6 +1939,91 @@ mod tests {
     }
 
     #[test]
+    fn abort_batch_restores_the_pre_batch_state_and_keeps_undo() {
+        // Aborting must roll the cells and the remembered background back to
+        // the snapshot taken by begin_batch, and must not add or evict a step.
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes().to_vec();
+        assert_eq!(canvas.undo_len(), 1);
+
+        canvas.begin_batch();
+        canvas
+            .paint(&[stamp(1, 1, "明黄")], BrushSize::One)
+            .unwrap();
+        canvas.fill_background("正红").unwrap();
+        assert_eq!(canvas.background_code(), Some("F2"));
+        assert_eq!(canvas.codes()[4 + 1], Some("F2"));
+
+        canvas.abort_batch();
+        assert_eq!(canvas.codes(), before.as_slice());
+        assert_eq!(canvas.background_code(), Some("H2"));
+        assert_eq!(canvas.undo_len(), 1);
+
+        // The one earlier step is still the only reachable step.
+        canvas.undo(1).unwrap();
+        assert!(canvas.codes().iter().all(|code| *code == Some("H2")));
+
+        // Without an active batch, aborting is a safe no-op.
+        canvas.abort_batch();
+        assert_eq!(canvas.undo_len(), 0);
+    }
+
+    #[test]
+    fn abort_batch_leaves_a_full_history_and_reaches_the_blank_canvas() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
+        let blank = canvas.codes().to_vec();
+        paint_full_undo_history(&mut canvas);
+        let full = canvas.codes().to_vec();
+
+        canvas.begin_batch();
+        canvas.paint_line(0, 0, 7, 0, "F5", BrushSize::One).unwrap();
+        canvas.fill_background("纯黑").unwrap();
+        canvas.abort_batch();
+
+        assert_eq!(canvas.undo_len(), MAX_UNDO);
+        assert_eq!(canvas.codes(), full.as_slice());
+        assert_eq!(canvas.background_code(), Some("H2"));
+
+        // All 64 earlier steps survive, so undoing them lands on the blank
+        // canvas the history started from.
+        canvas.undo(MAX_UNDO).unwrap();
+        assert_eq!(canvas.codes(), blank.as_slice());
+        assert_eq!(canvas.undo_len(), 0);
+    }
+
+    #[test]
+    fn frame_copies_the_current_grid_without_history_or_batch_state() {
+        let mut canvas = Canvas::new(3, 2, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "H2"), stamp(2, 1, "F2")], BrushSize::One)
+            .unwrap();
+        let frame = canvas.frame();
+        assert_eq!(frame.width(), 3);
+        assert_eq!(frame.height(), 2);
+        assert_eq!(frame.mode(), PaletteMode::Colors221);
+        for index in 0..6 {
+            assert_eq!(frame.code_at(index), canvas.code_at(index));
+            assert_eq!(frame.rgb_at(index), canvas.rgb_at(index));
+        }
+        assert_eq!(
+            frame.encode_png_8x().unwrap(),
+            canvas.encode_png_8x().unwrap()
+        );
+        let counts = crate::pattern::counts(&frame);
+        assert_eq!(counts.get("H2"), Some(&5));
+        assert_eq!(counts.get("F2"), Some(&1));
+
+        // The frame is a copy: later draws do not reach it, and it carries no
+        // undo history to replay.
+        canvas.paint(&[stamp(1, 0, "H7")], BrushSize::One).unwrap();
+        assert_eq!(frame.code_at(1), Some("H2"));
+        assert_eq!(canvas.code_at(1), Some("H7"));
+    }
+
+    #[test]
     fn transplant_changed_agrees_with_written() {
         let mut canvas = Canvas::new(6, 6, PaletteMode::Colors221).unwrap();
         // A uniform background block copied onto the same background changes no
@@ -2148,7 +2334,10 @@ mod tests {
             assert_eq!(canvas.background_code(), Some("F2"));
             assert_eq!(canvas.background_label(), "正红（F2）");
             assert_eq!(canvas.undo_len(), undo_before + 1);
-            assert_eq!(crate::pattern::counts(&canvas).get("F2"), Some(&area));
+            assert_eq!(
+                crate::pattern::counts(&canvas.frame()).get("F2"),
+                Some(&area)
+            );
 
             assert_eq!(canvas.fill_background("正红").unwrap(), 0);
             assert_eq!(canvas.fill_background("F2").unwrap(), 0);
@@ -2796,8 +2985,8 @@ mod tests {
             via_pixels.encode_png_8x().unwrap()
         );
         assert_eq!(
-            crate::pattern::counts(&canvas),
-            crate::pattern::counts(&via_pixels)
+            crate::pattern::counts(&canvas.frame()),
+            crate::pattern::counts(&via_pixels.frame())
         );
 
         let expected: HashSet<(u32, u32)> = shapes::diamond_fill_points(6, 5, 3, 2)
@@ -3407,8 +3596,8 @@ mod tests {
             via_pixels.encode_png_8x().unwrap()
         );
         assert_eq!(
-            crate::pattern::counts(&canvas),
-            crate::pattern::counts(&via_pixels)
+            crate::pattern::counts(&canvas.frame()),
+            crate::pattern::counts(&via_pixels.frame())
         );
 
         let scaled = canvas
@@ -3492,7 +3681,7 @@ mod tests {
     #[test]
     fn motif_clear_is_not_h2_and_background_stays() {
         let mut cleared = Canvas::new(5, 5, PaletteMode::Colors24).unwrap();
-        let before_counts = crate::pattern::counts(&cleared);
+        let before_counts = crate::pattern::counts(&cleared.frame());
         assert_eq!(before_counts["H2"], 25);
         let written = cleared.paint_motif("十字", 1, 1, "-", None, None).unwrap();
         assert_eq!(written, 5);
@@ -3506,7 +3695,7 @@ mod tests {
             Some("H2"),
             "the gap stays a white bead"
         );
-        let counts = crate::pattern::counts(&cleared);
+        let counts = crate::pattern::counts(&cleared.frame());
         assert_eq!(counts["H2"], 20);
         assert_eq!(counts.len(), 1);
         let png = image::load_from_memory(&cleared.encode_png_8x().unwrap())
@@ -3524,7 +3713,7 @@ mod tests {
             assert_eq!(cell(&beads, x, y), Some("H2"));
         }
         assert_eq!(cell(&beads, 1, 1), None);
-        assert_eq!(crate::pattern::counts(&beads)["H2"], 5);
+        assert_eq!(crate::pattern::counts(&beads.frame())["H2"], 5);
         let bead_png = image::load_from_memory(&beads.encode_png_8x().unwrap())
             .unwrap()
             .to_rgba8();

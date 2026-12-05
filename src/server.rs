@@ -15,7 +15,7 @@ use serde::Deserialize;
 use tempfile::NamedTempFile;
 use tokio::sync::Mutex;
 
-use crate::canvas::{BrushSize, Canvas, CanvasError, PixelUpdate, RegionOutcome};
+use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, PixelUpdate, RegionOutcome};
 use crate::palette::{self, PaletteMode};
 use crate::pattern;
 
@@ -898,14 +898,13 @@ impl PixelDraw {
                 "尚未创建图纸。请先调用 create_canvas。",
             )]));
         };
-        let backup = canvas.clone();
         canvas.begin_batch();
         let mut total = 0usize;
         for (index, op) in ops.iter().enumerate() {
             match apply_draw_op(canvas, op) {
                 Ok(count) => total += count,
                 Err(err) => {
-                    *canvas = backup;
+                    canvas.abort_batch();
                     return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                         "批量第 {} 步失败，整批已拒绝：{err}",
                         index + 1
@@ -957,11 +956,14 @@ impl PixelDraw {
         &self,
         Parameters(SaveImageRequest { filename, output }): Parameters<SaveImageRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let snapshot = self.canvas.lock().await.clone();
-        let Some(canvas) = snapshot else {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "尚未创建图纸。请先调用 create_canvas。",
-            )]));
+        let frame = {
+            let guard = self.canvas.lock().await;
+            let Some(canvas) = guard.as_ref() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            canvas.frame()
         };
 
         let name = match filename.as_deref().map(sanitize_filename).transpose() {
@@ -972,7 +974,7 @@ impl PixelDraw {
         };
         let mut exports = Vec::new();
         if matches!(output, ExportOutput::Pixel | ExportOutput::Both) {
-            exports.push((name.clone(), encode_or_internal(&canvas)?));
+            exports.push((name.clone(), encode_frame_or_internal(&frame)?));
         }
         if matches!(output, ExportOutput::Pattern | ExportOutput::Both) {
             let pattern_name = if matches!(output, ExportOutput::Both) {
@@ -983,7 +985,7 @@ impl PixelDraw {
             } else {
                 name
             };
-            let png = pattern::encode_png(&canvas).map_err(|err| {
+            let png = pattern::encode_png(&frame).map_err(|err| {
                 McpError::internal_error(format!("图纸 PNG 编码失败: {err}"), None)
             })?;
             exports.push((pattern_name, png));
@@ -994,8 +996,8 @@ impl PixelDraw {
         };
         let mut content = vec![ContentBlock::text(format!(
             "已保存 {}x{}，output={output:?}：{}",
-            canvas.width(),
-            canvas.height(),
+            frame.width(),
+            frame.height(),
             paths
                 .iter()
                 .map(|p| p.display().to_string())
@@ -1260,6 +1262,12 @@ fn apply_draw_op(canvas: &mut Canvas, op: &DrawOp) -> Result<usize, CanvasError>
 
 fn encode_or_internal(canvas: &Canvas) -> Result<Vec<u8>, McpError> {
     canvas
+        .encode_png_8x()
+        .map_err(|err| McpError::internal_error(format!("PNG 编码失败: {err}"), None))
+}
+
+fn encode_frame_or_internal(frame: &CanvasFrame) -> Result<Vec<u8>, McpError> {
+    frame
         .encode_png_8x()
         .map_err(|err| McpError::internal_error(format!("PNG 编码失败: {err}"), None))
 }
@@ -3919,5 +3927,142 @@ mod tests {
         assert!(tool_text(&bad_move).contains("目标区域越界"));
         assert_eq!(server.canvas.lock().await.as_ref().unwrap().codes(), before);
         assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn draw_batch_failure_rolls_back_a_full_canvas_and_keeps_its_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                background: Background::White,
+                background_color: None,
+                width: 128,
+                height: 128,
+                palette: Some("24".into()),
+            }))
+            .await
+            .unwrap();
+        let (blank, full) = {
+            let mut guard = server.canvas.lock().await;
+            let canvas = guard.as_mut().unwrap();
+            let blank = canvas.codes();
+            for i in 0..crate::canvas::MAX_UNDO {
+                let update = PixelUpdate {
+                    x: (i as u32) % 128,
+                    y: (i as u32) / 128,
+                    color: if i % 2 == 0 { "正红" } else { "纯黑" }.into(),
+                };
+                canvas.paint(&[update], BrushSize::One).unwrap();
+            }
+            assert_eq!(canvas.undo_len(), crate::canvas::MAX_UNDO);
+            (blank, canvas.codes())
+        };
+
+        let failed = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                ops: vec![
+                    DrawOp::FillBackground {
+                        color: "明黄".into(),
+                    },
+                    DrawOp::Pixels {
+                        pixels: "0 0 纯黑".into(),
+                        brush: Some(1),
+                    },
+                    DrawOp::Line {
+                        x0: 0,
+                        y0: 0,
+                        x1: 3,
+                        y1: 3,
+                        color: "彩虹".into(),
+                        brush: None,
+                    },
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(failed.is_error, Some(true));
+        assert!(
+            tool_text(&failed).contains("批量第 3 步失败，整批已拒绝"),
+            "{}",
+            tool_text(&failed)
+        );
+
+        {
+            let guard = server.canvas.lock().await;
+            let canvas = guard.as_ref().unwrap();
+            // Cells and the remembered background color both rolled back to
+            // the pre-batch state, and the failed batch added no undo step.
+            assert_eq!(canvas.codes(), full);
+            assert_eq!(canvas.background_code(), Some("H2"));
+            assert_eq!(canvas.undo_len(), crate::canvas::MAX_UNDO);
+        }
+
+        // The oldest snapshot is intact too: replaying all 64 steps lands on
+        // the blank canvas the history started from.
+        server
+            .undo(Parameters(UndoRequest { steps: Some(64) }))
+            .await
+            .unwrap();
+        let guard = server.canvas.lock().await;
+        let canvas = guard.as_ref().unwrap();
+        assert_eq!(canvas.codes(), blank);
+        assert_eq!(canvas.undo_len(), 0);
+        assert_eq!(canvas.background_code(), Some("H2"));
+    }
+
+    #[tokio::test]
+    async fn save_image_exports_a_light_frame_with_a_full_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                background: Background::Empty,
+                background_color: None,
+                width: 8,
+                height: 8,
+                palette: Some("24".into()),
+            }))
+            .await
+            .unwrap();
+        {
+            let mut guard = server.canvas.lock().await;
+            let canvas = guard.as_mut().unwrap();
+            for i in 0..crate::canvas::MAX_UNDO {
+                let update = PixelUpdate {
+                    x: (i as u32) % 8,
+                    y: (i as u32) / 8,
+                    color: if i % 2 == 0 { "H2" } else { "纯黑" }.into(),
+                };
+                canvas.paint(&[update], BrushSize::One).unwrap();
+            }
+            assert_eq!(canvas.undo_len(), crate::canvas::MAX_UNDO);
+        }
+
+        let frame = {
+            let guard = server.canvas.lock().await;
+            guard.as_ref().unwrap().frame()
+        };
+        let result = server
+            .save_image(Parameters(SaveImageRequest {
+                filename: Some("frame".into()),
+                output: ExportOutput::Both,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(
+            fs::read(dir.path().join("frame.png")).unwrap(),
+            frame.encode_png_8x().unwrap()
+        );
+        assert_eq!(
+            fs::read(dir.path().join("frame-pattern.png")).unwrap(),
+            crate::pattern::encode_png(&frame).unwrap()
+        );
+        // Export copies the current frame only; the history is untouched.
+        assert_eq!(
+            server.canvas.lock().await.as_ref().unwrap().undo_len(),
+            crate::canvas::MAX_UNDO
+        );
     }
 }

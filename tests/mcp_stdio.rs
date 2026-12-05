@@ -1658,3 +1658,177 @@ fn stdio_motif_null_fields_reject_without_touching_history() {
         }
     }
 }
+
+#[test]
+fn stdio_batch_failure_keeps_a_full_undo_history_and_restores_cells() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"batch-rollback-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let mut id = 2;
+    let created = process.request(
+        id,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let blank = response_png(&created);
+
+    // One bead per step fills the 64-step undo history.
+    for i in 0..64u32 {
+        id += 1;
+        let x = i % 8;
+        let y = i / 8;
+        let color = if i % 2 == 0 { "正红" } else { "纯黑" };
+        let response = process.request(
+            id,
+            "tools/call",
+            json!({"name":"draw_pixels","arguments":{"pixels":format!("{x} {y} {color}")}}),
+        );
+        assert_ne!(response["isError"], true, "{response}");
+    }
+
+    // The first op paints every cell and changes the remembered background;
+    // the second is invalid, so the whole batch must roll back.
+    id += 1;
+    let failed = process.request(
+        id,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"fill_background","color":"明黄"},
+            {"type":"line","x0":0,"y0":0,"x1":7,"y1":7,"color":"彩虹"}
+        ]}}),
+    );
+    assert_eq!(failed["isError"], true, "{failed}");
+    let text = failed["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("批量第 2 步失败，整批已拒绝"), "{text}");
+
+    // Exporting now shows the pre-batch picture: the red bead from the first
+    // step, not the yellow fill the failed batch had already painted.
+    id += 1;
+    let saved = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"after-failure","output":"pixel"}}),
+    );
+    let img = image::load_from_memory(&tool_png(&saved))
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(img.get_pixel(0, 0).0, [0xFC, 0x3D, 0x46, 255]);
+    assert_eq!(img.get_pixel(8, 0).0, [0, 0, 0, 255]);
+
+    // All 64 earlier steps are still there: undoing them lands on the blank
+    // canvas the history started from, and no step is left.
+    id += 1;
+    let undone = process.request(
+        id,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":64}}),
+    );
+    assert_eq!(response_png(&undone), blank);
+    id += 1;
+    let none = process.exchange(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&none), "{none}");
+}
+
+#[test]
+fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"frame-export-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let mut id = 2;
+    process.request(
+        id,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"background":"empty"}}),
+    );
+    id += 1;
+    // A canvas with no beads has no legend block.
+    let blank_chart = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"blank-chart","output":"pattern"}}),
+    );
+    let blank_chart = image::load_from_memory(&tool_png(&blank_chart)).unwrap();
+
+    id += 1;
+    let drawn = process.request(
+        id,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 H2 1 0 H2 2 0 F5"}}),
+    );
+    let preview = tool_png(&drawn);
+
+    id += 1;
+    let pixel = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"frame-pixel","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&pixel), preview);
+    assert_eq!(
+        std::fs::read(output.path().join("frame-pixel.png")).unwrap(),
+        preview
+    );
+
+    id += 1;
+    let chart = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"frame-pattern","output":"pattern"}}),
+    );
+    let chart_bytes = tool_png(&chart);
+    assert_eq!(
+        std::fs::read(output.path().join("frame-pattern.png")).unwrap(),
+        chart_bytes
+    );
+
+    id += 1;
+    let both = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"frame-both","output":"both"}}),
+    );
+    let both_images: Vec<_> = both["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|block| block["type"] == "image")
+        .collect();
+    assert_eq!(both_images.len(), 2);
+    assert_eq!(
+        std::fs::read(output.path().join("frame-both.png")).unwrap(),
+        preview
+    );
+    assert_eq!(
+        std::fs::read(output.path().join("frame-both-pattern.png")).unwrap(),
+        chart_bytes
+    );
+
+    // Empty cells stay transparent, H2 beads stay opaque.
+    let pixels = image::load_from_memory(&preview).unwrap().to_rgba8();
+    assert_eq!(pixels.get_pixel(0, 0).0, [254, 255, 255, 255]);
+    assert_eq!(pixels.get_pixel(8, 0).0, [254, 255, 255, 255]);
+    assert_eq!(pixels.get_pixel(16, 0).0, [0xE7, 0x00, 0x2F, 255]);
+    assert_eq!(pixels.get_pixel(24, 0).0[3], 0);
+
+    // H2 is a bead, not a blank cell: the sheet grows a legend/count block.
+    let chart = image::load_from_memory(&chart_bytes).unwrap();
+    assert!(chart.height() > blank_chart.height());
+    assert_ne!(
+        chart_bytes,
+        std::fs::read(output.path().join("blank-chart.png")).unwrap()
+    );
+}

@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use fontdue::{Font, Metrics};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 
-use crate::canvas::Canvas;
+use crate::canvas::CanvasFrame;
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/SheetFont.ttf");
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../assets/xiaohongshu-logo.png");
@@ -39,24 +39,24 @@ const INDEX_PX_RATIO: f32 = 0.58;
 const INDEX_PX_MAX: f32 = 28.0;
 const LEGEND_PX_RATIO: f32 = 0.36;
 
-pub fn counts(canvas: &Canvas) -> BTreeMap<&'static str, usize> {
+pub fn counts(frame: &CanvasFrame) -> BTreeMap<&'static str, usize> {
     let mut counts = BTreeMap::new();
-    let cells = (canvas.width() as usize) * (canvas.height() as usize);
+    let cells = (frame.width() as usize) * (frame.height() as usize);
     for index in 0..cells {
-        if let Some(code) = canvas.code_at(index) {
+        if let Some(code) = frame.code_at(index) {
             *counts.entry(code).or_default() += 1;
         }
     }
     counts
 }
 
-pub fn encode_png(canvas: &Canvas) -> Result<Vec<u8>, image::ImageError> {
-    let counts = counts(canvas);
+pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
+    let counts = counts(frame);
     let font = sheet_font();
     let mut glyphs = GlyphCache::default();
-    let grid_w = canvas.width();
-    let grid_h = canvas.height();
-    let used: Vec<_> = canvas
+    let grid_w = frame.width();
+    let grid_h = frame.height();
+    let used: Vec<_> = frame
         .mode()
         .colors()
         .iter()
@@ -76,7 +76,7 @@ pub fn encode_png(canvas: &Canvas) -> Result<Vec<u8>, image::ImageError> {
     let brand_px = (HEADER_H as f32 * 0.48).clamp(14.0, 24.0);
     let header = format!(
         "尺寸 {grid_w}\u{00D7}{grid_h}  /  色板 MARD {}  /  总颜色数 {}  /  总拼豆数 {}",
-        canvas.mode().as_str(),
+        frame.mode().as_str(),
         counts.len(),
         counts.values().sum::<usize>()
     );
@@ -172,8 +172,8 @@ pub fn encode_png(canvas: &Canvas) -> Result<Vec<u8>, image::ImageError> {
             let y = gy - 1;
             // Read the stored cell directly: O(1) canonical code and RGB.
             let index = (y * grid_w + x) as usize;
-            let code = canvas.code_at(index);
-            let fill = canvas.rgb_at(index).unwrap_or(PAGE_RGB);
+            let code = frame.code_at(index);
+            let fill = frame.rgb_at(index).unwrap_or(PAGE_RGB);
             fill_rect(&mut image, x0, y0, x0 + cell, y0 + cell, fill);
             if let Some(code) = code {
                 let code_px = fit_code_px(font, code, cell);
@@ -625,7 +625,7 @@ fn fill_rect(image: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, rgb: [u8;
 mod tests {
     use super::*;
     use crate::{
-        canvas::{BrushSize, PixelUpdate},
+        canvas::{BrushSize, Canvas, PixelUpdate},
         palette::PaletteMode,
     };
 
@@ -640,14 +640,20 @@ mod tests {
         // Issue #3: primitives used to leave codes as H2/empty, so charts were wrong.
         let mut white = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
         white.paint_line(0, 0, 7, 0, "F5", BrushSize::One).unwrap();
-        assert_eq!(counts(&white), BTreeMap::from([("F5", 8), ("H2", 56)]));
+        assert_eq!(
+            counts(&white.frame()),
+            BTreeMap::from([("F5", 8), ("H2", 56)])
+        );
 
         let mut empty = Canvas::new_empty(8, 8, PaletteMode::Colors221).unwrap();
         empty.paint_line(0, 0, 7, 0, "F5", BrushSize::One).unwrap();
-        assert_eq!(counts(&empty), BTreeMap::from([("F5", 8)]));
+        assert_eq!(counts(&empty.frame()), BTreeMap::from([("F5", 8)]));
 
         empty.flood_fill(0, 1, "H2").unwrap();
-        assert_eq!(counts(&empty), BTreeMap::from([("F5", 8), ("H2", 56)]));
+        assert_eq!(
+            counts(&empty.frame()),
+            BTreeMap::from([("F5", 8), ("H2", 56)])
+        );
     }
 
     #[test]
@@ -669,8 +675,8 @@ mod tests {
             BrushSize::One,
         )
         .unwrap();
-        assert_eq!(counts(&c), BTreeMap::from([("H2", 1), ("H7", 1)]));
-        let im = image::load_from_memory(&encode_png(&c).unwrap())
+        assert_eq!(counts(&c.frame()), BTreeMap::from([("H2", 1), ("H7", 1)]));
+        let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
             .unwrap()
             .to_rgb8();
         let (cell, pad, origin_y) = origins(3, 1);
@@ -701,7 +707,7 @@ mod tests {
             BrushSize::One,
         )
         .unwrap();
-        assert_eq!(counts(&c), BTreeMap::from([("H2", 1)]));
+        assert_eq!(counts(&c.frame()), BTreeMap::from([("H2", 1)]));
     }
 
     #[test]
@@ -723,7 +729,7 @@ mod tests {
             BrushSize::One,
         )
         .unwrap();
-        let im = image::load_from_memory(&encode_png(&c).unwrap())
+        let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
             .unwrap()
             .to_rgb8();
         let (cell, pad, origin_y) = origins(3, 1);
@@ -776,12 +782,12 @@ mod tests {
         assert_eq!(contrast_text_rgb([0; 3]), [255; 3]);
         assert_eq!(contrast_text_rgb([255; 3]), [0; 3]);
         let c = Canvas::new_empty(1, 1, PaletteMode::Colors24).unwrap();
-        let im = image::load_from_memory(&encode_png(&c).unwrap())
+        let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
             .unwrap()
             .to_rgb8();
         let (cell, pad, _) = origins(1, 1);
         assert!(im.width() > (1 + 2) * cell + pad);
-        assert!(counts(&c).is_empty());
+        assert!(counts(&c.frame()).is_empty());
         assert!((0..im.width()).any(|x| {
             (pad..pad + HEADER_H).any(|y| {
                 let p = im.get_pixel(x, y).0;
@@ -800,7 +806,7 @@ mod tests {
         // Typical XHS grid: 104×104 with a full legend.
         let mut c = Canvas::new(104, 104, PaletteMode::Colors221).unwrap();
         c.paint_line(0, 0, 103, 0, "F5", BrushSize::One).unwrap();
-        let im = image::load_from_memory(&encode_png(&c).unwrap())
+        let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
             .unwrap()
             .to_rgb8();
         assert!(im.width() <= MAX_SHEET_SIDE);
@@ -820,7 +826,7 @@ mod tests {
         // Full-size canvas must still produce a printable sheet under the cap.
         let mut c = Canvas::new(128, 128, PaletteMode::Colors221).unwrap();
         c.paint_line(0, 0, 127, 0, "F5", BrushSize::One).unwrap();
-        let im = image::load_from_memory(&encode_png(&c).unwrap())
+        let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
             .unwrap()
             .to_rgb8();
         assert!(im.width() <= MAX_SHEET_SIDE);
