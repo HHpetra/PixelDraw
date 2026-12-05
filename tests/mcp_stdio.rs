@@ -1503,7 +1503,8 @@ fn stdio_diamond_uses_the_bounding_box_with_odd_and_even_sizes() {
     }
 
     // The old center/half-axis parameters are rejected and the canvas stays
-    // exactly as it was.
+    // exactly as it was. The error names the retired parameters and the
+    // bounding box that replaced them.
     let retired = process.exchange(
         12,
         "tools/call",
@@ -1513,6 +1514,14 @@ fn stdio_diamond_uses_the_bounding_box_with_odd_and_even_sizes() {
         ),
     );
     assert!(tool_failed(&retired), "{retired}");
+    let text = failure_text(&retired);
+    for name in ["cx", "cy", "rx", "ry"] {
+        assert!(text.contains(name), "{text}");
+    }
+    assert!(text.contains("废弃"), "{text}");
+    assert!(text.contains("外接矩形"), "{text}");
+    assert!(text.contains("width"), "{text}");
+    assert!(text.contains("height"), "{text}");
     let mixed = process.exchange(
         13,
         "tools/call",
@@ -1522,6 +1531,9 @@ fn stdio_diamond_uses_the_bounding_box_with_odd_and_even_sizes() {
         ),
     );
     assert!(tool_failed(&mixed), "{mixed}");
+    let text = failure_text(&mixed);
+    assert!(text.contains("ry"), "{text}");
+    assert!(text.contains("外接矩形"), "{text}");
     let still = process.request(
         14,
         "tools/call",

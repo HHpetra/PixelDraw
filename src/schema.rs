@@ -230,7 +230,12 @@ pub(crate) struct DrawEllipseRequest {
 
 /// The single `diamond` request and the `draw_batch` `diamond` op payload (the
 /// op wraps this very struct).
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+///
+/// `Deserialize` is hand-written (see below) so the retired `cx`/`cy`/`rx`/`ry`
+/// fail by name instead of as generic unknown fields; strictness and the error
+/// text for ordinary typos stay exactly the derive's. The `deny_unknown_fields`
+/// attribute keeps `additionalProperties: false` in the JSON Schema.
+#[derive(Debug, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawDiamondRequest {
     /// 外接矩形左上角 X。与 circle/ellipse 一样按左上角锚定；足迹越出画布的部分裁剪
@@ -251,6 +256,113 @@ pub(crate) struct DrawDiamondRequest {
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
+}
+
+impl DrawDiamondRequest {
+    /// The wire field set, shared by the deserializer and its error texts.
+    const FIELDS: &'static [&'static str] = &["x", "y", "width", "height", "color", "fill", "brush"];
+    /// The retired center/half-axis parameters that must fail by name.
+    const RETIRED: &'static [&'static str] = &["cx", "cy", "rx", "ry"];
+}
+
+/// Field-by-field map visitor: the retired `cx`/`cy`/`rx`/`ry` produce the
+/// "retired parameter" error naming the bounding-box replacement, ordinary
+/// unknown fields and missing fields keep the derive's standard wording.
+struct DrawDiamondVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DrawDiamondVisitor {
+    type Value = DrawDiamondRequest;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("diamond 参数对象（x、y、width、height、color、fill、brush）")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        use serde::de::Error as _;
+        let mut x = None;
+        let mut y = None;
+        let mut width = None;
+        let mut height = None;
+        let mut color = None;
+        let mut fill = None;
+        let mut brush = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "x" => {
+                    if x.is_some() {
+                        return Err(A::Error::duplicate_field("x"));
+                    }
+                    x = Some(map.next_value::<i32>()?);
+                }
+                "y" => {
+                    if y.is_some() {
+                        return Err(A::Error::duplicate_field("y"));
+                    }
+                    y = Some(map.next_value::<i32>()?);
+                }
+                "width" => {
+                    if width.is_some() {
+                        return Err(A::Error::duplicate_field("width"));
+                    }
+                    width = Some(map.next_value::<u32>()?);
+                }
+                "height" => {
+                    if height.is_some() {
+                        return Err(A::Error::duplicate_field("height"));
+                    }
+                    height = Some(map.next_value::<u32>()?);
+                }
+                "color" => {
+                    if color.is_some() {
+                        return Err(A::Error::duplicate_field("color"));
+                    }
+                    color = Some(map.next_value::<String>()?);
+                }
+                "fill" => {
+                    if fill.is_some() {
+                        return Err(A::Error::duplicate_field("fill"));
+                    }
+                    fill = Some(map.next_value::<bool>()?);
+                }
+                "brush" => {
+                    if brush.is_some() {
+                        return Err(A::Error::duplicate_field("brush"));
+                    }
+                    brush = Some(map.next_value::<Option<u32>>()?);
+                }
+                other if DrawDiamondRequest::RETIRED.contains(&other) => {
+                    return Err(A::Error::custom(format!(
+                        "diamond 的旧参数 {} 已废弃、不可再传入（本次传入：{other}）；\
+                         diamond 现用左上角外接矩形 x、y、width、height 指定：\
+                         宽和高至少 1，超过 512 按 512，奇数与偶数宽高都支持。",
+                        DrawDiamondRequest::RETIRED.join("、")
+                    )));
+                }
+                other => return Err(A::Error::unknown_field(other, DrawDiamondRequest::FIELDS)),
+            }
+        }
+        Ok(DrawDiamondRequest {
+            x: x.ok_or_else(|| A::Error::missing_field("x"))?,
+            y: y.ok_or_else(|| A::Error::missing_field("y"))?,
+            width: width.ok_or_else(|| A::Error::missing_field("width"))?,
+            height: height.ok_or_else(|| A::Error::missing_field("height"))?,
+            color: color.ok_or_else(|| A::Error::missing_field("color"))?,
+            fill: fill.ok_or_else(|| A::Error::missing_field("fill"))?,
+            brush: brush.flatten(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for DrawDiamondRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_struct("DrawDiamondRequest", Self::FIELDS, DrawDiamondVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
@@ -671,6 +783,54 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// #59 (T4): the retired diamond parameters `cx`/`cy`/`rx`/`ry` fail by
+    /// name — the error points at the retired parameter and says the diamond
+    /// now takes the top-left bounding box `x`/`y`/`width`/`height`, because a
+    /// generic unknown-field error alone never tells the caller the parameter
+    /// was retired rather than mistyped.
+    #[test]
+    fn diamond_names_the_retired_parameters_in_the_error() {
+        for json in [
+            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true}"#,
+            r#"{"x":1,"y":1,"width":5,"height":5,"color":"纯黑","fill":true,"cx":0}"#,
+            r#"{"x":1,"y":1,"width":5,"height":5,"color":"纯黑","fill":true,"cy":0}"#,
+            r#"{"x":1,"y":1,"width":5,"height":5,"color":"纯黑","fill":true,"rx":2}"#,
+            r#"{"x":1,"y":1,"width":5,"height":5,"color":"纯黑","fill":true,"ry":2}"#,
+        ] {
+            let err = serde_json::from_str::<DrawDiamondRequest>(json)
+                .unwrap_err()
+                .to_string();
+            for name in ["cx", "cy", "rx", "ry"] {
+                assert!(err.contains(name), "{json}: {err}");
+            }
+            assert!(err.contains("废弃"), "{json}: {err}");
+            assert!(err.contains("外接矩形"), "{json}: {err}");
+            for name in ["x", "y", "width", "height"] {
+                assert!(err.contains(name), "{json}: {err}");
+            }
+        }
+        // The batch payload reports the same error text as the single request.
+        let single = serde_json::from_value::<DrawDiamondRequest>(serde_json::json!({
+            "x": 1, "y": 1, "width": 5, "height": 5, "color": "纯黑", "fill": true, "rx": 2
+        }))
+        .unwrap_err()
+        .to_string();
+        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "diamond", "x": 1, "y": 1, "width": 5, "height": 5, "color": "纯黑", "fill": true, "rx": 2
+        }))
+        .unwrap_err()
+        .to_string();
+        assert_eq!(batch, single);
+        // An ordinary typo keeps the standard unknown-field rejection.
+        let err = serde_json::from_str::<DrawDiamondRequest>(
+            r#"{"x":1,"y":1,"width":5,"height":5,"color":"纯黑","fill":true,"radius":2}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(err.contains("radius"), "{err}");
     }
 
     fn find_properties_with<'a>(
