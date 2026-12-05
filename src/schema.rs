@@ -62,7 +62,7 @@ pub(crate) struct CreateCanvasRequest {
     /// 背景：white（默认，H2 白豆）或 empty（空格，不放豆）。
     #[serde(default)]
     pub(crate) background: Background,
-    /// 可选背景颜色（当前色表的中文名或 MARD 色号）。省略则沿用 background。指定后整张铺该色豆，并记为当前背景色。不能与 background 为 empty 同时使用。
+    /// 可选铺底颜色（当前色表的中文名或 MARD 色号）。省略则沿用 background。指定后整张铺该色豆。不能与 background 为 empty 同时使用。
     #[serde(default)]
     pub(crate) background_color: Option<String>,
 }
@@ -337,7 +337,7 @@ pub(crate) enum DrawOp {
     Curve(DrawCurveRequest),
     /// 油漆桶
     FloodFill(FloodFillRequest),
-    /// 无状态换色：把 from 目标的格子整图或区域内替换为 to，不改变记住的背景色
+    /// 无状态换色：把 from 目标的格子整图或区域内替换为 to
     ReplaceColor(ReplaceColorRequest),
     /// 复制区域：源矩形整块覆盖目标，源区域保留
     CopyRegion(RegionRequest),

@@ -404,8 +404,14 @@ fn stdio_batch_shape_ops_export_the_same_state_as_pixels() {
     }
 }
 
+/// #57: `create_canvas`'s `background` / `background_color` only choose the
+/// initial cell fill — `white` lays H2 beads, `empty` leaves empty cells and
+/// `background_color` lays that bead over the whole sheet. The creation fill is
+/// ordinary cell state: a drawing op rewrites it like any other cell, `undo`
+/// restores the creation grid exactly, and no response ever reports a
+/// remembered background.
 #[test]
-fn stdio_create_canvas_background_color_is_optional_and_fills_the_sheet() {
+fn stdio_create_canvas_initial_fills_are_cells_and_responses_report_no_background() {
     let output = tempfile::tempdir().unwrap();
     let mut process = Process::spawn(
         output.path(),
@@ -420,7 +426,7 @@ fn stdio_create_canvas_background_color_is_optional_and_fills_the_sheet() {
         json!({
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "background-color-test", "version": "1"}
+            "clientInfo": {"name": "initial-fill-test", "version": "1"}
         }),
     );
     process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
@@ -442,6 +448,7 @@ fn stdio_create_canvas_background_color_is_optional_and_fills_the_sheet() {
         "background_color must stay optional: {required:?}"
     );
 
+    // background_color lays that bead over the whole sheet.
     let created = process.request(
         3,
         "tools/call",
@@ -451,35 +458,77 @@ fn stdio_create_canvas_background_color_is_optional_and_fills_the_sheet() {
         }),
     );
     assert_ne!(created["isError"], true, "{created}");
-    assert!(
-        created["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("背景为 正红（F2）")
-    );
-    let red = image::load_from_memory(&response_png(&created))
-        .unwrap()
-        .to_rgb8();
+    let created_text = created["content"][0]["text"].as_str().unwrap();
+    assert!(created_text.contains("已锁定 24 色模式"), "{created_text}");
+    assert!(!created_text.contains("背景"), "{created_text}");
+    let filled = response_png(&created);
+    let red = image::load_from_memory(&filled).unwrap().to_rgb8();
     assert!(red.pixels().all(|pixel| pixel.0 == [0xFC, 0x3D, 0x46]));
 
-    let omitted = process.request(
+    // The fill is plain cells: a drawing op rewrites it and one undo restores
+    // the creation grid exactly.
+    let replaced = process.request(
         4,
+        "tools/call",
+        one_op("replace_color", json!({"from": "正红", "to": "纯黑"})),
+    );
+    let replaced_text = replaced["content"][0]["text"].as_str().unwrap();
+    assert!(replaced_text.contains("共绘制 64 个格"), "{replaced_text}");
+    assert!(!replaced_text.contains("背景"), "{replaced_text}");
+    let black = image::load_from_memory(&response_png(&replaced))
+        .unwrap()
+        .to_rgb8();
+    assert!(black.pixels().all(|pixel| pixel.0 == [0, 0, 0]));
+    let undone = process.request(5, "tools/call", json!({"name": "undo", "arguments": {}}));
+    let undone_text = undone["content"][0]["text"].as_str().unwrap();
+    assert!(undone_text.contains("已撤回 1 步"), "{undone_text}");
+    assert!(!undone_text.contains("背景"), "{undone_text}");
+    assert_eq!(response_png(&undone), filled);
+
+    // background: white (the default) lays H2 beads over the whole sheet.
+    let white = process.request(
+        6,
         "tools/call",
         json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
     );
-    assert!(
-        omitted["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("背景为 雪白（H2）")
-    );
-    let white = image::load_from_memory(&response_png(&omitted))
+    let white_text = white["content"][0]["text"].as_str().unwrap();
+    assert!(!white_text.contains("背景"), "{white_text}");
+    let white_img = image::load_from_memory(&response_png(&white))
         .unwrap()
         .to_rgb8();
-    assert!(white.pixels().all(|pixel| pixel.0 == [254, 255, 255]));
+    assert!(white_img.pixels().all(|pixel| pixel.0 == [254, 255, 255]));
+
+    // background: empty leaves empty cells: the 8x preview is fully transparent.
+    let empty = process.request(
+        7,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty"}}),
+    );
+    let empty_text = empty["content"][0]["text"].as_str().unwrap();
+    assert!(!empty_text.contains("背景"), "{empty_text}");
+    let empty_img = image::load_from_memory(&response_png(&empty))
+        .unwrap()
+        .to_rgba8();
+    assert!(empty_img.pixels().all(|pixel| pixel.0[3] == 0));
+}
+
+/// #57: `background: empty` and `background_color` describe two different
+/// initial fills, so passing both is rejected as a whole call — without
+/// touching the current sheet — and the error text says the two are mutually
+/// exclusive.
+#[test]
+fn stdio_create_canvas_rejects_empty_with_background_color_as_mutually_exclusive() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = handshake(output.path());
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background_color":"正红"}}),
+    );
+    let filled = response_png(&created);
 
     let rejected = process.request(
-        5,
+        3,
         "tools/call",
         json!({
             "name": "create_canvas",
@@ -493,6 +542,16 @@ fn stdio_create_canvas_background_color_is_optional_and_fills_the_sheet() {
         }),
     );
     assert_eq!(rejected["isError"], true, "{rejected}");
+    let text = rejected["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("互斥"), "{text}");
+
+    // The rejection leaves the current sheet untouched.
+    let saved = process.request(
+        4,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-sheet","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&saved), filled);
 }
 
 fn tool_failed(response: &Value) -> bool {
@@ -989,8 +1048,8 @@ fn stdio_batch_failure_keeps_a_full_undo_history_and_restores_cells() {
     );
     let blank = response_png(&created);
 
-    // One bead per step fills the 64-step undo history.
-    for i in 0..64u32 {
+    // One bead per step fills the 16-step undo history.
+    for i in 0..16u32 {
         id += 1;
         let x = i % 8;
         let y = i / 8;
@@ -1032,13 +1091,13 @@ fn stdio_batch_failure_keeps_a_full_undo_history_and_restores_cells() {
     assert_eq!(img.get_pixel(0, 0).0, [0xFC, 0x3D, 0x46, 255]);
     assert_eq!(img.get_pixel(8, 0).0, [0, 0, 0, 255]);
 
-    // All 64 earlier steps are still there: undoing them lands on the blank
+    // All 16 earlier steps are still there: undoing them lands on the blank
     // canvas the history started from, and no step is left.
     id += 1;
     let undone = process.request(
         id,
         "tools/call",
-        json!({"name":"undo","arguments":{"steps":64}}),
+        json!({"name":"undo","arguments":{"steps":16}}),
     );
     assert_eq!(response_png(&undone), blank);
     id += 1;
@@ -1227,7 +1286,7 @@ fn stdio_large_multi_code_pattern_exports_stay_within_the_cap() {
         json!({"name":"create_canvas","arguments":{"width":128,"height":128,"palette":"221"}}),
     );
     // 48 distinct canonical codes as 2px-wide full-height stripes; the columns
-    // they do not cover stay on the H2 background bead (49 codes total).
+    // they do not cover stay on the H2 white bead (49 codes total).
     let codes: Vec<String> = (1..=26)
         .map(|n| format!("A{n}"))
         .chain((1..=22).map(|n| format!("B{n}")))
@@ -2684,8 +2743,8 @@ fn stdio_replace_color_rewrites_whole_canvas_regions_and_empty_cells() {
     assert_eq!(cell(&region_img, 6, 6), [0, 0, 0]);
     assert_eq!(cell(&region_img, 7, 7), [0x41, 0xCC, 0xFF]);
 
-    // A one-cell replace of exactly the remembered background bead changes
-    // only that cell.
+    // A one-cell replace of exactly the white bead the sheet was filled with
+    // changes only that cell.
     let background_replace = process.request(
         9,
         "tools/call",

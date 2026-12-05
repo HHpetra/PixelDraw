@@ -41,7 +41,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "创建指定尺寸的像素图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明，不计豆数）。可选 background_color 为当前色表的中文名或 MARD 色号：整张铺该色豆，并记为当前背景色；省略时与只传 background 相同。background 为 empty 时不能同时传 background_color。宽和高必须在 1 到 128 之间。(0,0) 为左上角。palette 为色表模式：\"24\"、\"144\" 或 \"221\"，默认 \"221\"。色表在创建时锁定，绘制中途不可更改；要换色表请重新 create_canvas（会覆盖当前图纸）。颜色非法时不创建、不覆盖已有图纸。创建后用 draw_batch 作画，画错可用 undo 撤回。返回放大 8 倍后的 PNG。",
+        description = "创建指定尺寸的像素图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明，不计豆数）。可选 background_color 为当前色表的中文名或 MARD 色号：整张铺该色豆；省略时与只传 background 相同。background 为 empty 时不能同时传 background_color。宽和高必须在 1 到 128 之间。(0,0) 为左上角。palette 为色表模式：\"24\"、\"144\" 或 \"221\"，默认 \"221\"。色表在创建时锁定，绘制中途不可更改；要换色表请重新 create_canvas（会覆盖当前图纸）。颜色非法时不创建、不覆盖已有图纸。创建后用 draw_batch 作画，画错可用 undo 撤回。返回放大 8 倍后的 PNG。",
         annotations(
             title = "新建像素图纸",
             read_only_hint = false,
@@ -72,7 +72,7 @@ impl PixelDraw {
             .filter(|color| !color.is_empty());
         if matches!(background, Background::Empty) && background_color.is_some() {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "background 为 empty 时不能同时指定 background_color。empty 表示不放豆；要设置背景颜色请传入 background_color，并省略 background 或设为 white。",
+                "background 为 empty 与 background_color 互斥，不能同时传入：empty 表示不放豆（留空格）；要整张铺色豆请只传 background_color，并省略 background 或设为 white。",
             )]));
         }
         let canvas = match background_color {
@@ -90,7 +90,6 @@ impl PixelDraw {
                 )]));
             }
         };
-        let label = canvas.background_label();
         let frame = canvas.frame();
         // The critical section only stores the new canvas; the preview encodes
         // from the snapshot after the lock is gone.
@@ -101,7 +100,7 @@ impl PixelDraw {
         let png = encode_preview(frame).await?;
         image_result(
             format!(
-                "已创建 {width}x{height} 像素图纸，背景为 {label}，已锁定 {} 色模式。多笔绘制请用 draw_batch 一次提交（原子、顺序执行，只回最终预览），尽量用 pixels 散点落豆、大面积再用图元；需要查色时再 list_colors（可按 series 过滤色系）。画完可查看返回的预览图，再继续修改和调整；画错可用 undo 撤回。绘制中途不能切换色表。",
+                "已创建 {width}x{height} 像素图纸，已锁定 {} 色模式。多笔绘制请用 draw_batch 一次提交（原子、顺序执行，只回最终预览），尽量用 pixels 散点落豆、大面积再用图元；需要查色时再 list_colors（可按 series 过滤色系）。画完可查看返回的预览图，再继续修改和调整；画错可用 undo 撤回。绘制中途不能切换色表。",
                 mode.as_str()
             ),
             png,
@@ -602,13 +601,11 @@ async fn persist_exports_on_disk(
 #[allow(dead_code)]
 fn inspect_message(outcome: &InspectOutcome) -> String {
     let mut text = format!(
-        "画布 {}x{}，色表 {}（已锁定），背景色 {}，可撤回 {} 步、可重做 {} 步，已用颜色 {} 种、豆子共 {} 颗。\n",
+        "画布 {}x{}，色表 {}（已锁定），可撤回 {} 步，已用颜色 {} 种、豆子共 {} 颗。\n",
         outcome.width,
         outcome.height,
         outcome.mode.as_str(),
-        outcome.background,
         outcome.undo_steps,
-        outcome.redo_steps,
         outcome.used_colors,
         outcome.total_beads,
     );
@@ -1758,26 +1755,23 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(created.is_error, Some(true));
-        assert!(
-            created.content[0]
-                .as_text()
-                .unwrap()
-                .text
-                .contains("背景为 正红（F2）")
-        );
+        let created_text = &created.content[0].as_text().unwrap().text;
+        assert!(!created_text.contains("背景"), "{created_text}");
+        assert!(created_text.contains("已锁定 24 色模式"), "{created_text}");
         let img = image::load_from_memory(&response_png(&created))
             .unwrap()
             .to_rgb8();
         assert!(img.pixels().all(|pixel| pixel.0 == [0xFC, 0x3D, 0x46]));
-        assert_eq!(
+        assert!(
             server
                 .canvas
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .background_code(),
-            Some("F2")
+                .codes()
+                .iter()
+                .all(|code| *code == Some("F2"))
         );
         assert_eq!(
             server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
@@ -1794,22 +1788,19 @@ mod tests {
             }))
             .await
             .unwrap();
+        let white_text = &white.content[0].as_text().unwrap().text;
+        assert!(!white_text.contains("背景"), "{white_text}");
+        assert!(white_text.contains("已锁定 24 色模式"), "{white_text}");
         assert!(
-            white.content[0]
-                .as_text()
-                .unwrap()
-                .text
-                .contains("背景为 雪白（H2）")
-        );
-        assert_eq!(
             server
                 .canvas
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .background_code(),
-            Some("H2")
+                .codes()
+                .iter()
+                .all(|code| *code == Some("H2"))
         );
 
         let rejected = server
@@ -1830,15 +1821,16 @@ mod tests {
                 .text
                 .contains("未知颜色")
         );
-        assert_eq!(
+        assert!(
             server
                 .canvas
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .background_code(),
-            Some("H2")
+                .codes()
+                .iter()
+                .all(|code| *code == Some("H2"))
         );
 
         let conflict = server
@@ -1859,15 +1851,16 @@ mod tests {
                 .text
                 .contains("background_color")
         );
-        assert_eq!(
+        assert!(
             server
                 .canvas
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .background_code(),
-            Some("H2")
+                .codes()
+                .iter()
+                .all(|code| *code == Some("H2"))
         );
 
         let blank = server
@@ -1881,22 +1874,18 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(blank.is_error, Some(true));
+        let blank_text = &blank.content[0].as_text().unwrap().text;
+        assert!(!blank_text.contains("背景"), "{blank_text}");
         assert!(
-            blank.content[0]
-                .as_text()
-                .unwrap()
-                .text
-                .contains("背景为 空格")
-        );
-        assert_eq!(
             server
                 .canvas
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .background_code(),
-            None
+                .codes()
+                .iter()
+                .all(Option::is_none)
         );
 
         server
@@ -1909,20 +1898,64 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(
+        assert!(
             server
                 .canvas
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .background_code(),
-            Some("F2")
+                .codes()
+                .iter()
+                .all(|code| *code == Some("F2"))
         );
     }
 
     fn tool_text(result: &CallToolResult) -> &str {
         &result.content[0].as_text().unwrap().text
+    }
+
+    /// #57: the canvas summary describes cells and the one-way undo history
+    /// only — the remembered background color is gone, so the text never
+    /// mentions one.
+    #[test]
+    fn inspect_message_reports_the_summary_without_background_state() {
+        let mut canvas = Canvas::new_with_color(2, 2, PaletteMode::Colors24, "正红").unwrap();
+        canvas
+            .paint(
+                &[PixelUpdate {
+                    x: 0,
+                    y: 0,
+                    color: "纯黑".into(),
+                }],
+                BrushSize::One,
+            )
+            .unwrap();
+        let text = inspect_message(&canvas.inspect(None, None, None, None).unwrap());
+        assert!(text.contains("画布 2x2，色表 24（已锁定）"), "{text}");
+        assert!(text.contains("H7: 1"), "{text}");
+        assert!(text.contains("F2: 3"), "{text}");
+        assert!(!text.contains("背景"), "{text}");
+    }
+
+    /// #57: with no redo path left, the summary reports only the remaining
+    /// undo steps and never mentions a redo counter.
+    #[test]
+    fn inspect_message_counts_only_undo_steps() {
+        let mut canvas = Canvas::new(2, 1, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(
+                &[PixelUpdate {
+                    x: 0,
+                    y: 0,
+                    color: "纯黑".into(),
+                }],
+                BrushSize::One,
+            )
+            .unwrap();
+        let text = inspect_message(&canvas.inspect(None, None, None, None).unwrap());
+        assert!(text.contains("可撤回 1 步"), "{text}");
+        assert!(!text.contains("重做"), "{text}");
     }
 
     #[tokio::test]
@@ -1993,24 +2026,22 @@ mod tests {
         {
             let guard = server.canvas.lock().unwrap();
             let canvas = guard.as_ref().unwrap();
-            // Cells and the remembered background color both rolled back to
-            // the pre-batch state, and the failed batch added no undo step.
+            // Cells rolled back to the pre-batch state, and the failed batch
+            // added no undo step.
             assert_eq!(canvas.codes(), full);
-            assert_eq!(canvas.background_code(), Some("H2"));
             assert_eq!(canvas.undo_len(), crate::canvas::MAX_UNDO);
         }
 
-        // The oldest snapshot is intact too: replaying all 64 steps lands on
+        // The oldest snapshot is intact too: replaying all 16 steps lands on
         // the blank canvas the history started from.
         server
-            .undo(Parameters(UndoRequest { steps: Some(64) }))
+            .undo(Parameters(UndoRequest { steps: Some(16) }))
             .await
             .unwrap();
         let guard = server.canvas.lock().unwrap();
         let canvas = guard.as_ref().unwrap();
         assert_eq!(canvas.codes(), blank);
         assert_eq!(canvas.undo_len(), 0);
-        assert_eq!(canvas.background_code(), Some("H2"));
     }
 
     #[tokio::test]
