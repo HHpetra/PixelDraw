@@ -184,9 +184,13 @@ fn stdio_draws_and_saves_outside_the_working_directory() {
             "draw_rect",
             "draw_triangle",
             "fill_background",
+            "flip_region",
             "flood_fill",
+            "inspect_canvas",
             "list_colors",
             "move_region",
+            "redo",
+            "replace_color",
             "save_image",
             "undo"
         ]
@@ -717,7 +721,7 @@ fn stdio_move_region_changes_preview_and_pattern_codes() {
 
     let listed = process.request(2, "tools/list", json!({}));
     let tools = listed["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 22);
     let move_tool = tools
         .iter()
         .find(|tool| tool["name"] == "move_region")
@@ -2073,7 +2077,7 @@ fn tool<'a>(listed: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{name} tool"))
 }
 
-/// The 13 `draw_batch` op payload schemas, resolved inside the `inputSchema`.
+/// The `draw_batch` op payload schemas, resolved inside the `inputSchema`.
 fn batch_ops(input: &Value) -> Vec<&Value> {
     let ops = resolve(input, &input["properties"]["ops"]);
     let items = resolve(input, &ops["items"]);
@@ -2104,7 +2108,7 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let listed = process.request(2, "tools/list", json!({}));
     let input = &tool(&listed, "draw_batch")["inputSchema"];
     let variants = batch_ops(input);
-    assert_eq!(variants.len(), 13, "{input}");
+    assert_eq!(variants.len(), 15, "{input}");
 
     // The wire names of the op discriminators stay frozen.
     let single_tools = [
@@ -2117,6 +2121,8 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
         ("curve", "draw_curve"),
         ("flood_fill", "flood_fill"),
         ("fill_background", "fill_background"),
+        ("replace_color", "replace_color"),
+        ("flip_region", "flip_region"),
         ("move_region", "move_region"),
         ("copy_region", "copy_region"),
         ("pixels", "draw_pixels"),
@@ -2193,6 +2199,23 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
         );
     }
 
+    // #46: `list_colors` publishes the `series` filter with its nine legal MARD
+    // letters and a Chinese field description, and `deny_unknown_fields` stays
+    // `additionalProperties: false`.
+    let list_colors = &tool(&listed, "list_colors")["inputSchema"];
+    let series = resolve(list_colors, &list_colors["properties"]["series"]);
+    assert_eq!(series["type"], "string", "{series}");
+    assert_eq!(
+        series["enum"],
+        json!(["A", "B", "C", "D", "E", "F", "G", "H", "M"]),
+        "{series}"
+    );
+    assert!(
+        has_chinese(series["description"].as_str().unwrap_or_default()),
+        "{series}"
+    );
+    assert_eq!(list_colors["additionalProperties"], false, "{list_colors}");
+
     let create = &tool(&listed, "create_canvas")["inputSchema"];
     for name in ["width", "height"] {
         let side = &create["properties"][name];
@@ -2239,11 +2262,117 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
 
     let steps = &tool(&listed, "undo")["inputSchema"]["properties"]["steps"];
     assert_eq!(steps["minimum"], 1, "{steps}");
+    // #47: `redo` publishes the same `steps >= 1` bound and strict fields.
+    let redo = &tool(&listed, "redo")["inputSchema"];
+    let steps = &redo["properties"]["steps"];
+    assert_eq!(steps["minimum"], 1, "{steps}");
+    assert_eq!(redo["additionalProperties"], false, "{redo}");
+
+    // #48: `replace_color` publishes required `from` / `to` color strings, the
+    // four optional region coordinates and strict fields, and its batch
+    // payload carries the same shape.
+    let replace = &tool(&listed, "replace_color")["inputSchema"];
+    for name in ["from", "to"] {
+        let field = resolve(replace, &replace["properties"][name]);
+        assert_eq!(field["type"], "string", "{name}: {field}");
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "{name}: {field}"
+        );
+        assert!(
+            replace["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item == name),
+            "{name} must be required: {replace}"
+        );
+    }
+    for name in ["x0", "y0", "x1", "y1"] {
+        let field = resolve(replace, &replace["properties"][name]);
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "{name}: {field}"
+        );
+        assert!(
+            replace["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item != name),
+            "{name} must stay optional: {replace}"
+        );
+    }
+    assert_eq!(replace["additionalProperties"], false, "{replace}");
+    assert_eq!(
+        op_variant(&batch_ops(batch), "replace_color")["additionalProperties"],
+        false
+    );
+
+    // #49: `flip_region` publishes the four required region coordinates and
+    // the `axis` enum with Chinese field descriptions, strict fields, and its
+    // batch payload carries the same shape and enum.
+    let flip = &tool(&listed, "flip_region")["inputSchema"];
+    for name in ["x0", "y0", "x1", "y1", "axis"] {
+        let field = resolve(flip, &flip["properties"][name]);
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "{name}: {field}"
+        );
+        assert!(
+            flip["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item == name),
+            "{name} must be required: {flip}"
+        );
+    }
+    let axis = resolve(flip, &flip["properties"]["axis"]);
+    assert_eq!(axis["type"], "string", "{axis}");
+    assert_eq!(axis["enum"], json!(["horizontal", "vertical"]), "{axis}");
+    assert_eq!(flip["additionalProperties"], false, "{flip}");
+    let flip_op = op_variant(&batch_ops(batch), "flip_region");
+    assert_eq!(flip_op["additionalProperties"], false, "{flip_op}");
+    assert_eq!(
+        flip_op["properties"]["axis"]["enum"],
+        json!(["horizontal", "vertical"]),
+        "{flip_op}"
+    );
+
+    // #50: `inspect_canvas` publishes the four optional region coordinates as
+    // 0..=127 integers and `grid_preview` as a boolean defaulting to `false`,
+    // all with Chinese field descriptions and strict fields.
+    let inspect = &tool(&listed, "inspect_canvas")["inputSchema"];
+    for name in ["x0", "y0", "x1", "y1"] {
+        let field = resolve(inspect, &inspect["properties"][name]);
+        assert_eq!(field["type"], "integer", "{name}: {field}");
+        assert_eq!(field["minimum"], 0, "{name}: {field}");
+        assert_eq!(field["maximum"], 127, "{name}: {field}");
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "{name}: {field}"
+        );
+        assert!(
+            inspect["required"]
+                .as_array()
+                .is_none_or(|items| items.iter().all(|item| item != name)),
+            "{name} must stay optional: {inspect}"
+        );
+    }
+    let grid_preview = resolve(inspect, &inspect["properties"]["grid_preview"]);
+    assert_eq!(grid_preview["type"], "boolean", "{grid_preview}");
+    assert_eq!(grid_preview["default"], false, "{grid_preview}");
+    assert!(
+        has_chinese(grid_preview["description"].as_str().unwrap_or_default()),
+        "{grid_preview}"
+    );
+    assert_eq!(inspect["additionalProperties"], false, "{inspect}");
 
     // `DrawOp` reuses the single-tool request structs, so the batch payloads
     // publish the same bounds and `draw_motif` keeps its untouched ranges.
     let variants = batch_ops(batch);
-    assert_eq!(variants.len(), 13, "{batch}");
+    assert_eq!(variants.len(), 15, "{batch}");
     let circle_op = op_variant(&variants, "circle");
     assert_eq!(circle_op["properties"]["diameter"]["minimum"], 1);
     for name in ["width", "height"] {
@@ -2310,11 +2439,12 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert!(text.contains("色表参数无效"), "{text}");
 }
 
-/// #41: all 17 tools (18 on the wire — `move_region` and `copy_region` share
-/// one request struct but are separate tools) carry standard MCP Tool
-/// Annotations: `list_colors` is the single read-only tool, `create_canvas` /
-/// `fill_background` / `undo` are destructive, every drawing and transplant
-/// tool is non-idempotent, and only `save_image` reaches outside the canvas.
+/// #41: all 21 request structs (22 tools on the wire — `move_region` and
+/// `copy_region` share one request struct but are separate tools) carry
+/// standard MCP Tool Annotations: `list_colors` and `inspect_canvas` are the
+/// read-only tools, `create_canvas` / `fill_background` / `undo` / `redo` are
+/// destructive, every drawing and transplant tool is non-idempotent, and only
+/// `save_image` reaches outside the canvas.
 #[test]
 fn stdio_every_tool_declares_standard_mcp_annotations() {
     let output = tempfile::tempdir().expect("output directory");
@@ -2322,9 +2452,10 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
     let listed = process.request(2, "tools/list", json!({}));
 
     // name, title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint
-    let expected: [(&str, &str, bool, bool, bool, bool); 18] = [
+    let expected: [(&str, &str, bool, bool, bool, bool); 22] = [
         ("create_canvas", "新建像素图纸", false, true, false, false),
         ("list_colors", "查询色表", true, false, true, false),
+        ("inspect_canvas", "只读画布检查", true, false, true, false),
         ("draw_pixels", "像素落点绘制", false, false, false, false),
         ("draw_line", "绘制直线", false, false, false, false),
         ("draw_rect", "绘制矩形", false, false, false, false),
@@ -2336,10 +2467,13 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         ("draw_curve", "绘制曲线", false, false, false, false),
         ("flood_fill", "油漆桶填充", false, false, false, false),
         ("fill_background", "覆盖背景色", false, true, false, false),
+        ("replace_color", "无状态换色", false, false, false, false),
+        ("flip_region", "无状态区域镜像", false, false, false, false),
         ("move_region", "移动矩形区域", false, false, false, false),
         ("copy_region", "复制矩形区域", false, false, false, false),
         ("draw_batch", "批量有序绘制", false, false, false, false),
         ("undo", "撤回绘制步骤", false, true, false, false),
+        ("redo", "重做绘制步骤", false, true, false, false),
         ("save_image", "导出 PNG 图像", false, false, false, true),
     ];
     let tools = listed["tools"].as_array().expect("tools array");
@@ -2358,12 +2492,17 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         assert_eq!(annotations["openWorldHint"], open_world, "{name}");
     }
 
-    let read_only: Vec<_> = tools
+    let mut read_only: Vec<_> = tools
         .iter()
         .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
+        .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
-    assert_eq!(read_only.len(), 1, "{read_only:?}");
-    assert_eq!(read_only[0]["name"], "list_colors");
+    read_only.sort_unstable();
+    assert_eq!(
+        read_only,
+        ["inspect_canvas", "list_colors"],
+        "{read_only:?}"
+    );
     let open_world: Vec<_> = tools
         .iter()
         .filter(|tool| tool["annotations"]["openWorldHint"] == true)
@@ -2378,7 +2517,7 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
     destructive.sort_unstable();
     assert_eq!(
         destructive,
-        ["create_canvas", "fill_background", "undo"],
+        ["create_canvas", "fill_background", "redo", "undo"],
         "{destructive:?}"
     );
     let mut idempotent: Vec<_> = tools
@@ -2387,7 +2526,11 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
     idempotent.sort_unstable();
-    assert_eq!(idempotent, ["list_colors"], "{idempotent:?}");
+    assert_eq!(
+        idempotent,
+        ["inspect_canvas", "list_colors"],
+        "{idempotent:?}"
+    );
 }
 
 /// A typo'd or retired parameter must fail the whole single-tool call with an
@@ -2425,6 +2568,11 @@ fn stdio_single_tools_reject_unknown_fields_without_touching_the_canvas() {
             "bg_color",
         ),
         ("list_colors", json!({"format":"hex"}), "format"),
+        (
+            "inspect_canvas",
+            json!({"grid_preview":true,"grid":true}),
+            "grid",
+        ),
         (
             "draw_pixels",
             json!({"pixels":"1 0 正红","width":2}),
@@ -2471,6 +2619,7 @@ fn stdio_single_tools_reject_unknown_fields_without_touching_the_canvas() {
             "width",
         ),
         ("undo", json!({"count":1}), "count"),
+        ("redo", json!({"count":1}), "count"),
         (
             "flood_fill",
             json!({"x":0,"y":0,"color":"正红","tolerance":2}),
@@ -2480,6 +2629,16 @@ fn stdio_single_tools_reject_unknown_fields_without_touching_the_canvas() {
             "fill_background",
             json!({"color":"正红","bg_color":"正红"}),
             "bg_color",
+        ),
+        (
+            "replace_color",
+            json!({"from":"正红","to":"纯黑","tolerance":2}),
+            "tolerance",
+        ),
+        (
+            "flip_region",
+            json!({"x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","direction":"left"}),
+            "direction",
         ),
         (
             "move_region",
@@ -2564,7 +2723,7 @@ fn stdio_batch_ops_reject_unknown_fields_without_touching_the_canvas() {
     let circle = r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"正红","fill":true"#;
     let ellipse =
         r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":4,"color":"正红","fill":true"#;
-    let bad: [(&str, &str); 21] = [
+    let bad: [(&str, &str); 25] = [
         (
             r#"{"type":"line","x0":0,"y0":0,"x1":3,"y1":0,"color":"正红","width":2}"#,
             "width",
@@ -2602,6 +2761,22 @@ fn stdio_batch_ops_reject_unknown_fields_without_touching_the_canvas() {
         (
             r#"{"type":"fill_background","color":"正红","bg_color":"正红"}"#,
             "bg_color",
+        ),
+        (
+            r#"{"type":"replace_color","from":"正红","to":"纯黑","tolerance":2}"#,
+            "tolerance",
+        ),
+        (
+            r#"{"type":"replace_color","from":"正红","to":"纯黑","src":"正红"}"#,
+            "src",
+        ),
+        (
+            r#"{"type":"flip_region","x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","brush":1}"#,
+            "brush",
+        ),
+        (
+            r#"{"type":"flip_region","x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","direction":"left"}"#,
+            "direction",
         ),
         (
             r#"{"type":"move_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}"#,
@@ -2670,6 +2845,139 @@ fn stdio_batch_ops_reject_unknown_fields_without_touching_the_canvas() {
     assert_eq!(response_png(&undone), blank);
     let empty = process.exchange(id, "tools/call", json!({"name":"undo","arguments":{}}));
     assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #46: `list_colors` appends each bead's uppercase `#RRGGBB` value after the
+/// unchanged `{name} {code}` prefix, and the optional `series` filter — trimmed
+/// and case-insensitive — lists exactly one MARD series of the palette in use.
+/// An illegal series (`Z`, an empty value) is a tool error naming the legal
+/// series, and the `tools/list` description and schema advertise the same
+/// contract.
+#[test]
+fn stdio_list_colors_reports_hex_and_filters_by_series() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    let listed = process.request(2, "tools/list", json!({}));
+    let description = tool(&listed, "list_colors")["description"]
+        .as_str()
+        .expect("list_colors description")
+        .to_string();
+    assert!(description.contains("#RRGGBB"), "{description}");
+    assert!(description.contains("series"), "{description}");
+    assert!(
+        description.contains("A、B、C、D、E、F、G、H、M"),
+        "{description}"
+    );
+
+    /// The `{code}` of every `{name} {code} #RRGGBB` line, header excluded.
+    fn color_codes(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|line| line.contains(" #"))
+            .map(|line| line.split_whitespace().nth(1).expect("code"))
+            .collect()
+    }
+
+    // Without a canvas the 221 palette is listed: name, code and uppercase hex.
+    let all = process.request(
+        3,
+        "tools/call",
+        json!({"name": "list_colors", "arguments": {}}),
+    );
+    assert_ne!(all["isError"], true, "{all}");
+    let text = all["content"][0]["text"].as_str().unwrap();
+    for literal in [
+        "纯白 H1 #FDFBFF",
+        "雪白 H2 #FEFFFF",
+        "乳白 H18 #FFFDF0",
+        "暖白 H19 #F6EFE2",
+    ] {
+        assert!(text.contains(literal), "{literal} missing from {text}");
+    }
+    assert_eq!(color_codes(text).len(), 221, "{text}");
+
+    // Each MARD series filters to exactly that series, tolerating case and
+    // surrounding whitespace on the way in.
+    let mut id = 4u64;
+    for (series, count) in [
+        ("A", 26),
+        ("B", 32),
+        ("C", 29),
+        ("D", 26),
+        ("E", 24),
+        ("F", 25),
+        ("G", 21),
+        ("H", 23),
+        ("M", 15),
+    ] {
+        let listed = process.request(
+            id,
+            "tools/call",
+            json!({
+                "name": "list_colors",
+                "arguments": {"series": format!("  {}  ", series.to_ascii_lowercase())}
+            }),
+        );
+        id += 1;
+        assert_ne!(listed["isError"], true, "series {series}: {listed}");
+        let text = listed["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&format!("色系 {series}")), "{text}");
+        let codes = color_codes(text);
+        assert_eq!(codes.len(), count, "series {series}: {codes:?}");
+        assert!(
+            codes.iter().all(|code| code.starts_with(series)),
+            "series {series} leaked: {codes:?}"
+        );
+    }
+
+    // The padded lowercase listing is byte-identical to the uppercase one.
+    let mut texts = Vec::new();
+    for series in ["H", " h "] {
+        let listed = process.request(
+            id,
+            "tools/call",
+            json!({"name": "list_colors", "arguments": {"series": series}}),
+        );
+        id += 1;
+        texts.push(listed["content"][0]["text"].as_str().unwrap().to_string());
+    }
+    assert_eq!(texts[0], texts[1], "{texts:?}");
+
+    // An illegal series is a tool error naming the legal ones.
+    for bad in ["Z", "", "   ", "AA"] {
+        let response = process.exchange(
+            id,
+            "tools/call",
+            json!({"name": "list_colors", "arguments": {"series": bad}}),
+        );
+        id += 1;
+        assert!(tool_failed(&response), "{bad} -> {response}");
+        let text = failure_text(&response);
+        assert!(
+            text.contains("A、B、C、D、E、F、G、H、M"),
+            "{bad} must name the legal series: {text}"
+        );
+    }
+
+    // On a canvas the filter follows the locked palette and ignores `palette`.
+    process.request(
+        id,
+        "tools/call",
+        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "24"}}),
+    );
+    id += 1;
+    let locked = process.request(
+        id,
+        "tools/call",
+        json!({"name": "list_colors", "arguments": {"palette": "221", "series": "F"}}),
+    );
+    id += 1;
+    assert_ne!(locked["isError"], true, "{locked}");
+    let text = locked["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("当前图纸已锁定以下色表。"), "{text}");
+    assert!(text.contains("中国红 F5 #E7002F"), "{text}");
+    assert_eq!(color_codes(text), ["F5", "F2", "F11"], "{text}");
+    let _ = id;
 }
 
 /// #40: `draw_curve` accepts at most 1024 path points, in the single tool and
@@ -2896,6 +3204,730 @@ fn stdio_undo_rejects_zero_steps_without_reverting_anything() {
     assert!(tool_failed(&empty), "{empty}");
 }
 
+/// #47: `undo` → `redo` over the wire closes the loop — every replayed frame is
+/// the byte-identical preview (cells and the background-derived source fill
+/// included), the text reports both remaining counts, `steps: 0` and an empty
+/// redo stack are tool errors, zero-change calls and a rejected batch keep the
+/// redo history, and a new effective draw drops it.
+#[test]
+fn stdio_undo_redo_round_trip_restores_the_painted_frame() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let blank = response_png(&process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    ));
+    let filled = response_png(&process.request(
+        3,
+        "tools/call",
+        json!({"name":"fill_background","arguments":{"color":"正红"}}),
+    ));
+    let drawn = response_png(&process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 纯黑"}}),
+    ));
+    // Moving the black bead off (0,0) fills the source with the remembered
+    // background bead, so this preview also locks the restored background.
+    let moved = response_png(&process.request(
+        5,
+        "tools/call",
+        json!({"name":"move_region","arguments":{"x0":0,"y0":0,"x1":0,"y1":0,"tx":2,"ty":2}}),
+    ));
+    assert_ne!(moved, drawn);
+    let moved_img = image::load_from_memory(&moved).unwrap().to_rgb8();
+    assert_eq!(cell(&moved_img, 0, 0), [0xFC, 0x3D, 0x46]);
+    assert_eq!(cell(&moved_img, 2, 2), [0, 0, 0]);
+
+    let undone = process.request(
+        6,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":3}}),
+    );
+    assert_eq!(response_png(&undone), blank);
+
+    // The default replays exactly one step in chronological order.
+    let one = process.request(7, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert_eq!(response_png(&one), filled);
+    let text = one["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("已重做 1 步"), "{text}");
+    assert!(text.contains("剩余可重做 2 步"), "{text}");
+    assert!(text.contains("剩余可撤回 1 步"), "{text}");
+
+    // Over-asking replays every remaining step and reports zero redo left.
+    let rest = process.request(
+        8,
+        "tools/call",
+        json!({"name":"redo","arguments":{"steps":5}}),
+    );
+    assert_eq!(response_png(&rest), moved);
+    let text = rest["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("已重做 2 步"), "{text}");
+    assert!(text.contains("剩余可重做 0 步"), "{text}");
+    assert!(text.contains("剩余可撤回 3 步"), "{text}");
+
+    let empty = process.exchange(9, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+    assert!(failure_text(&empty).contains("没有可重做"));
+    let zero = process.exchange(
+        10,
+        "tools/call",
+        json!({"name":"redo","arguments":{"steps":0}}),
+    );
+    assert!(tool_failed(&zero), "{zero}");
+    assert!(failure_text(&zero).contains("大于等于 1"));
+
+    // A zero-change call records no step and keeps the redo step replayable.
+    process.request(11, "tools/call", json!({"name":"undo","arguments":{}}));
+    let noop = process.request(
+        12,
+        "tools/call",
+        json!({"name":"flood_fill","arguments":{"x":5,"y":5,"color":"正红"}}),
+    );
+    assert_ne!(noop["isError"], true, "{noop}");
+    let replay = process.request(13, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert_eq!(response_png(&replay), moved);
+
+    // A rejected batch rolls back through abort_batch and keeps it too ...
+    process.request(14, "tools/call", json!({"name":"undo","arguments":{}}));
+    let bad = process.exchange(
+        15,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[{"type":"line","x0":0,"y0":0,"x1":1,"y1":0,"color":"彩虹"}]}}),
+    );
+    assert!(tool_failed(&bad), "{bad}");
+    let replay = process.request(16, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert_eq!(response_png(&replay), moved);
+
+    // The replayed frames carry the remembered background color: moving the
+    // black bead again refills its source with the F2 background bead.
+    let shifted = process.request(
+        17,
+        "tools/call",
+        json!({"name":"move_region","arguments":{"x0":2,"y0":2,"x1":2,"y1":2,"tx":4,"ty":4}}),
+    );
+    let shifted_img = image::load_from_memory(&response_png(&shifted))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(cell(&shifted_img, 2, 2), [0xFC, 0x3D, 0x46]);
+    assert_eq!(cell(&shifted_img, 4, 4), [0, 0, 0]);
+
+    // ... while a batch that writes commits one step and drops the history.
+    process.request(18, "tools/call", json!({"name":"undo","arguments":{}}));
+    let batch = process.request(
+        19,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[{"type":"pixels","pixels":"7 7 纯黑"}]}}),
+    );
+    assert_ne!(batch["isError"], true, "{batch}");
+    let empty = process.exchange(20, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #48: `replace_color` over the wire rewrites whole-canvas and region scopes —
+/// Chinese names, MARD codes and `-` on both sides, reversed region endpoints
+/// normalized in the answer text — keeps the remembered background color (even
+/// when `from` is exactly that bead, proven by the source refill of a later
+/// `move_region`), and rejects an unknown color, a partial region and an
+/// out-of-canvas endpoint as whole-call errors that leave the canvas and the
+/// undo history untouched.
+#[test]
+fn stdio_replace_color_rewrites_whole_canvas_regions_and_empty_cells() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({
+            "name": "draw_pixels",
+            "arguments": {"pixels": "0 0 正红 1 0 正红 3 0 纯黑 0 2 F5 0 3 -"}
+        }),
+    );
+    let painted = response_png(&drawn);
+    let painted_img = image::load_from_memory(&painted).unwrap();
+    // (2,2) keeps its white bead while (0,3) was cleared to an empty cell.
+    assert_eq!(cell(&painted_img.to_rgb8(), 2, 2), [254, 255, 255]);
+    assert_eq!(painted_img.to_rgba8().get_pixel(0, 24).0[3], 0);
+
+    // Whole canvas: a Chinese name resolves as `from`, a code as `to`.
+    let replaced = process.request(
+        4,
+        "tools/call",
+        json!({"name":"replace_color","arguments":{"from":"正红","to":"明黄"}}),
+    );
+    assert_ne!(replaced["isError"], true, "{replaced}");
+    let text = replaced["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("整张图纸"), "{text}");
+    assert!(text.contains("「正红」替换为「明黄」"), "{text}");
+    assert!(text.contains("改写 2 个格"), "{text}");
+    assert!(text.contains("当前背景色不变，仍为 雪白（H2）"), "{text}");
+    let yellow = response_png(&replaced);
+    let yellow_img = image::load_from_memory(&yellow).unwrap().to_rgb8();
+    assert_eq!(cell(&yellow_img, 0, 0), [0xFB, 0xED, 0x56]);
+    assert_eq!(cell(&yellow_img, 1, 0), [0xFB, 0xED, 0x56]);
+    assert_eq!(cell(&yellow_img, 3, 0), [0, 0, 0]);
+    assert_eq!(cell(&yellow_img, 0, 2), [0xE7, 0x00, 0x2F]);
+    assert_eq!(cell(&yellow_img, 2, 2), [254, 255, 255]);
+
+    // Region with reversed endpoints: the white beads inside it become 湖蓝,
+    // while the white bead and the empty cell outside the region stay put.
+    let filled = process.request(
+        5,
+        "tools/call",
+        json!({
+            "name": "replace_color",
+            "arguments": {"from": "雪白", "to": "湖蓝", "x0": 7, "y0": 7, "x1": 5, "y1": 5}
+        }),
+    );
+    let text = filled["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("区域 (5,5)-(7,7) 内"), "{text}");
+    assert!(text.contains("改写 9 个格"), "{text}");
+    let filled_png = response_png(&filled);
+    let filled_img = image::load_from_memory(&filled_png).unwrap();
+    assert_eq!(cell(&filled_img.to_rgb8(), 6, 6), [0x41, 0xCC, 0xFF]);
+    assert_eq!(cell(&filled_img.to_rgb8(), 5, 5), [0x41, 0xCC, 0xFF]);
+    assert_eq!(cell(&filled_img.to_rgb8(), 4, 4), [254, 255, 255]);
+    assert_eq!(filled_img.to_rgba8().get_pixel(0, 24).0[3], 0);
+
+    // `-` as `to` clears beads back to empty cells, never H2 white beads.
+    let cleared = process.request(
+        6,
+        "tools/call",
+        json!({"name":"replace_color","arguments":{"from":"明黄","to":"-"}}),
+    );
+    let text = cleared["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("改写 2 个格"), "{text}");
+    let cleared_png = response_png(&cleared);
+    let cleared_img = image::load_from_memory(&cleared_png).unwrap();
+    assert_eq!(cleared_img.to_rgba8().get_pixel(0, 0).0[3], 0);
+    assert_eq!(cleared_img.to_rgba8().get_pixel(8, 0).0[3], 0);
+    assert_eq!(cell(&cleared_img.to_rgb8(), 3, 0), [0, 0, 0]);
+
+    // `-` as `from` matches only empty cells (the two just cleared plus the one
+    // from draw_pixels stay out of the region here).
+    let refilled = process.request(
+        7,
+        "tools/call",
+        json!({
+            "name": "replace_color",
+            "arguments": {"from": "-", "to": "纯黑", "x0": 0, "y0": 0, "x1": 1, "y1": 0}
+        }),
+    );
+    let text = refilled["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("改写 2 个格"), "{text}");
+    let refilled_img = image::load_from_memory(&response_png(&refilled)).unwrap();
+    assert_eq!(cell(&refilled_img.to_rgb8(), 0, 0), [0, 0, 0]);
+    assert_eq!(cell(&refilled_img.to_rgb8(), 1, 0), [0, 0, 0]);
+
+    // A region-limited replace touches only its rectangle.
+    let region = process.request(
+        8,
+        "tools/call",
+        json!({
+            "name": "replace_color",
+            "arguments": {"from": "C4", "to": "H7", "x0": 5, "y0": 5, "x1": 6, "y1": 6}
+        }),
+    );
+    let text = region["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("改写 4 个格"), "{text}");
+    let region_png = response_png(&region);
+    let region_img = image::load_from_memory(&region_png).unwrap().to_rgb8();
+    assert_eq!(cell(&region_img, 5, 5), [0, 0, 0]);
+    assert_eq!(cell(&region_img, 6, 6), [0, 0, 0]);
+    assert_eq!(cell(&region_img, 7, 7), [0x41, 0xCC, 0xFF]);
+
+    // `from` is exactly the remembered background bead; the remembered color
+    // still refills a moved-away source with H2 white beads.
+    let background_replace = process.request(
+        9,
+        "tools/call",
+        json!({
+            "name": "replace_color",
+            "arguments": {"from": "雪白", "to": "中国红", "x0": 4, "y0": 0, "x1": 4, "y1": 0}
+        }),
+    );
+    let text = background_replace["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains("改写 1 个格"), "{text}");
+    assert!(text.contains("当前背景色不变，仍为 雪白（H2）"), "{text}");
+    let probe = process.request(
+        10,
+        "tools/call",
+        json!({
+            "name": "move_region",
+            "arguments": {"x0": 4, "y0": 0, "x1": 4, "y1": 0, "dx": 0, "dy": 1}
+        }),
+    );
+    let probe_img = image::load_from_memory(&response_png(&probe))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(cell(&probe_img, 4, 0), [254, 255, 255]);
+    assert_eq!(cell(&probe_img, 4, 1), [0xE7, 0x00, 0x2F]);
+    let probed = response_png(&probe);
+
+    // Illegal colors, a partial region and an out-of-canvas endpoint reject the
+    // whole call: the frame and the undo history are exactly as before.
+    let bad = [
+        (
+            json!({"name":"replace_color","arguments":{"from":"彩虹","to":"纯黑"}}),
+            "未知颜色",
+        ),
+        (
+            json!({"name":"replace_color","arguments":{"from":"纯黑","to":"彩虹"}}),
+            "未知颜色",
+        ),
+        (
+            json!({"name":"replace_color","arguments":{"from":"彩虹","to":"彩虹"}}),
+            "未知颜色",
+        ),
+        (
+            json!({"name":"replace_color","arguments":{"from":"A1","to":"纯黑"}}),
+            "未知颜色",
+        ),
+        (
+            json!({"name":"replace_color","arguments":{"from":"正红","to":"纯黑","x0":0,"y0":0,"x1":3}}),
+            "全给或全省略",
+        ),
+        (
+            json!({"name":"replace_color","arguments":{"from":"正红","to":"纯黑","x0":0,"y0":0,"x1":3,"y1":9}}),
+            "越界",
+        ),
+    ];
+    let mut id = 11u64;
+    for (arguments, expected) in bad {
+        let response = process.exchange(id, "tools/call", arguments);
+        id += 1;
+        assert!(tool_failed(&response), "{response}");
+        let text = failure_text(&response);
+        assert!(text.contains(expected), "-> {text}");
+    }
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"replace-rejects","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(response_png(&still), probed);
+    // History: one undo steps back over the move probe, so the rejects added
+    // nothing.
+    let undone = process.request(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), response_png(&background_replace));
+}
+
+/// #48: `replace_color` history semantics over the wire — same-target and
+/// zero-match calls record no undo step and keep the redo stack replayable,
+/// an effective replace records one step and drops it — and the
+/// `draw_batch` `replace_color` op runs in order with the other ops as one
+/// atomic undo step while an illegal color rejects the whole batch without
+/// touching the canvas.
+#[test]
+fn stdio_replace_color_keeps_history_and_composes_inside_batches() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let blank = response_png(&process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    ));
+    let painted = response_png(&process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 正红 3 0 纯黑"}}),
+    ));
+    assert_ne!(painted, blank);
+    let yellow = response_png(&process.request(
+        4,
+        "tools/call",
+        json!({"name":"replace_color","arguments":{"from":"正红","to":"明黄"}}),
+    ));
+    assert_ne!(yellow, painted);
+
+    // Undo leaves one replayable redo step behind.
+    let undone = process.request(5, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), painted);
+
+    // Same target and zero matches: no change, no undo step, redo kept.
+    for (id, arguments) in [
+        (
+            6u64,
+            json!({"name":"replace_color","arguments":{"from":"明黄","to":"A4"}}),
+        ),
+        (
+            7u64,
+            json!({"name":"replace_color","arguments":{"from":"纯黑","to":"明黄","x0":5,"y0":5,"x1":7,"y1":7}}),
+        ),
+    ] {
+        let noop = process.request(id, "tools/call", arguments);
+        let text = noop["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.contains("内容无变化"), "{text}");
+        assert!(text.contains("未记 undo、不清空 redo"), "{text}");
+        assert_eq!(response_png(&noop), painted);
+    }
+
+    // The kept redo step still replays ...
+    let replayed = process.request(8, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert_eq!(response_png(&replayed), yellow);
+    let text = replayed["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("已重做 1 步"), "{text}");
+
+    // ... while an effective replace records one step and drops it.
+    process.request(9, "tools/call", json!({"name":"undo","arguments":{}}));
+    let replaced = process.request(
+        10,
+        "tools/call",
+        json!({"name":"replace_color","arguments":{"from":"纯黑","to":"中国红"}}),
+    );
+    assert!(
+        replaced["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("改写 1 个格")
+    );
+    let replaced_png = response_png(&replaced);
+    let empty = process.exchange(11, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+    assert!(failure_text(&empty).contains("没有可重做"));
+
+    // One batch runs pixels (including a `-` clear), a `from: "-"` region fill
+    // that sees that clear and a recolor, in order as one undo step, counting
+    // every rewritten cell.
+    let batch = process.request(
+        12,
+        "tools/call",
+        json!({
+            "name": "draw_batch",
+            "arguments": {"ops": [
+                {"type":"pixels","pixels":"7 0 纯黑 5 1 -"},
+                {"type":"replace_color","from":"-","to":"明黄","x0":5,"y0":1,"x1":5,"y1":1},
+                {"type":"replace_color","from":"纯黑","to":"湖蓝"}
+            ]}
+        }),
+    );
+    assert_ne!(batch["isError"], true, "{batch}");
+    let text = batch["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("批量已执行 3 步"), "{text}");
+    assert!(text.contains("共绘制 4 个格"), "{text}");
+    let batch_png = response_png(&batch);
+    let batch_img = image::load_from_memory(&batch_png).unwrap().to_rgb8();
+    assert_eq!(cell(&batch_img, 7, 0), [0x41, 0xCC, 0xFF]);
+    assert_eq!(cell(&batch_img, 5, 1), [0xFB, 0xED, 0x56]);
+    assert_eq!(cell(&batch_img, 3, 0), [0xE7, 0x00, 0x2F]);
+    let undone = process.request(13, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), replaced_png);
+
+    // A batch holding an illegal color is rejected whole, with the canvas and
+    // the history untouched.
+    let bad = process.exchange(
+        14,
+        "tools/call",
+        json!({
+            "name": "draw_batch",
+            "arguments": {"ops": [
+                {"type":"pixels","pixels":"0 4 纯黑"},
+                {"type":"replace_color","from":"彩虹","to":"纯黑"}
+            ]}
+        }),
+    );
+    assert!(tool_failed(&bad), "{bad}");
+    let text = failure_text(&bad);
+    assert!(text.contains("整批已拒绝"), "{text}");
+    assert!(text.contains("未知颜色"), "{text}");
+    let still = process.request(
+        15,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"replace-batch","output":"pixel"}}),
+    );
+    assert_eq!(response_png(&still), replaced_png);
+
+    // A batch whose replace changes nothing commits no undo step and keeps the
+    // redo stack of the undo above replayable.
+    process.request(16, "tools/call", json!({"name":"undo","arguments":{}}));
+    let before_noop_batch = response_png(&process.request(
+        17,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"before-noop-batch","output":"pixel"}}),
+    ));
+    let noop_batch = process.request(
+        18,
+        "tools/call",
+        json!({
+            "name": "draw_batch",
+            "arguments": {"ops": [{"type":"replace_color","from":"正红","to":"F2"}]}
+        }),
+    );
+    assert_ne!(noop_batch["isError"], true, "{noop_batch}");
+    assert_eq!(response_png(&noop_batch), before_noop_batch);
+    let replayed = process.request(19, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert_eq!(response_png(&replayed), replaced_png);
+}
+
+/// #49: `flip_region` mirrors one inclusive rectangle in place over the wire —
+/// even and odd spans on both axes, empty cells moving along with beads — and
+/// answers with the normalized region, the mirror axis and the changed-cell
+/// count while the remembered background color stays. Reversed endpoints
+/// normalize in the answer text, an already mirrored region or a 1×1 region
+/// reports zero change with no undo step and a kept redo stack, and an unknown
+/// axis or an out-of-canvas endpoint rejects the whole call with the frame and
+/// the history untouched.
+#[test]
+fn stdio_flip_region_mirrors_regions_and_reports_changes() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({
+            "name": "draw_pixels",
+            "arguments": {"pixels": "0 0 正红 1 0 纯黑 2 0 明黄 3 0 湖蓝 0 1 - 1 1 正红"}
+        }),
+    );
+    let painted = response_png(&drawn);
+    let painted_img = image::load_from_memory(&painted).unwrap().to_rgb8();
+    assert_eq!(cell(&painted_img, 0, 0), [252, 61, 70]);
+    assert_eq!(cell(&painted_img, 3, 0), [0x41, 0xCC, 0xFF]);
+
+    // Even span on `horizontal`: the row reverses cell by cell.
+    let flipped = process.request(
+        4,
+        "tools/call",
+        json!({
+            "name": "flip_region",
+            "arguments": {"x0": 0, "y0": 0, "x1": 3, "y1": 0, "axis": "horizontal"}
+        }),
+    );
+    assert_ne!(flipped["isError"], true, "{flipped}");
+    let text = flipped["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("区域 (0,0)-(3,0)"), "{text}");
+    assert!(text.contains("沿垂直中轴左右镜像翻转"), "{text}");
+    assert!(text.contains("改写 4 个格"), "{text}");
+    assert!(text.contains("当前背景色不变，仍为 雪白（H2）"), "{text}");
+    let first = response_png(&flipped);
+    let first_img = image::load_from_memory(&first).unwrap();
+    let first_rgb = first_img.to_rgb8();
+    assert_eq!(cell(&first_rgb, 0, 0), [0x41, 0xCC, 0xFF]);
+    assert_eq!(cell(&first_rgb, 1, 0), [0xFB, 0xED, 0x56]);
+    assert_eq!(cell(&first_rgb, 2, 0), [0, 0, 0]);
+    assert_eq!(cell(&first_rgb, 3, 0), [252, 61, 70]);
+
+    // Reversed endpoints on `vertical`: the answer names the normalized
+    // region and both rows swap, the empty cell included.
+    let swapped = process.request(
+        5,
+        "tools/call",
+        json!({
+            "name": "flip_region",
+            "arguments": {"x0": 3, "y0": 1, "x1": 0, "y1": 0, "axis": "VERTICAL"}
+        }),
+    );
+    assert_ne!(swapped["isError"], true, "{swapped}");
+    let text = swapped["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("区域 (0,0)-(3,1)"), "{text}");
+    assert!(text.contains("沿水平中轴上下镜像翻转"), "{text}");
+    assert!(text.contains("改写 8 个格"), "{text}");
+    let second = response_png(&swapped);
+    let second_img = image::load_from_memory(&second).unwrap();
+    let second_rgb = second_img.to_rgb8();
+    // (0,0) took the empty cell from (0,1); the beads landed on row 1.
+    assert_eq!(second_img.to_rgba8().get_pixel(0, 0).0[3], 0);
+    assert_eq!(cell(&second_rgb, 1, 0), [252, 61, 70]);
+    assert_eq!(cell(&second_rgb, 0, 1), [0x41, 0xCC, 0xFF]);
+    assert_eq!(cell(&second_rgb, 3, 1), [252, 61, 70]);
+
+    // Zero change: a mirrored span and a 1×1 region leave the frame byte-identical.
+    for (id, arguments) in [
+        (
+            6u64,
+            json!({"name":"flip_region","arguments":{"x0":2,"y0":0,"x1":5,"y1":0,"axis":"horizontal"}}),
+        ),
+        (
+            7u64,
+            json!({"name":"flip_region","arguments":{"x0":4,"y0":4,"x1":4,"y1":4,"axis":"vertical"}}),
+        ),
+    ] {
+        let noop = process.request(id, "tools/call", arguments);
+        let text = noop["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.contains("内容无变化"), "{text}");
+        assert!(text.contains("翻转前后逐格一致"), "{text}");
+        assert!(text.contains("未记 undo、不清空 redo"), "{text}");
+        assert!(text.contains("当前背景色为 雪白（H2）"), "{text}");
+        assert_eq!(response_png(&noop), second);
+    }
+
+    // An unknown axis and an out-of-canvas endpoint reject the whole call.
+    let bad = [
+        (
+            json!({"name":"flip_region","arguments":{"x0":0,"y0":0,"x1":3,"y1":0,"axis":"diagonal"}}),
+            "axis",
+        ),
+        (
+            json!({"name":"flip_region","arguments":{"x0":0,"y0":0,"x1":1,"y1":1}}),
+            "missing field",
+        ),
+        (
+            json!({"name":"flip_region","arguments":{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","direction":"left"}}),
+            "unknown field",
+        ),
+        (
+            json!({"name":"flip_region","arguments":{"x0":0,"y0":0,"x1":8,"y1":8,"axis":"horizontal"}}),
+            "越界",
+        ),
+        (
+            json!({"name":"flip_region","arguments":{"x0":9,"y0":0,"x1":0,"y1":0,"axis":"horizontal"}}),
+            "越界",
+        ),
+    ];
+    let mut id = 8u64;
+    for (arguments, expected) in bad {
+        let response = process.exchange(id, "tools/call", arguments);
+        id += 1;
+        assert!(tool_failed(&response), "{response}");
+        let text = failure_text(&response);
+        assert!(text.contains(expected), "-> {text}");
+    }
+    // The rejects and the zero-change flips recorded nothing: the frame is
+    // still the second flip's and one undo steps back to the first flip's.
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"flip-rejects","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(response_png(&still), second);
+    let undone = process.request(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), first);
+}
+
+/// #49: the `draw_batch` `flip_region` op runs in order with the other ops as
+/// one atomic undo step whose cell count includes the flipped cells, undo and
+/// redo replay that whole step, a batch whose flips change nothing commits no
+/// step and keeps the redo stack replayable, and an illegal axis or an
+/// out-of-canvas region rejects the whole batch untouched.
+#[test]
+fn stdio_flip_region_composes_inside_batches_with_undo_redo() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let blank = response_png(&process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    ));
+    let painted = response_png(&process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 正红 1 0 纯黑"}}),
+    ));
+    assert_ne!(painted, blank);
+
+    // One batch paints and flips in order: two painted cells plus the six the
+    // mirror changes, all as one undo step.
+    let batch = process.request(
+        4,
+        "tools/call",
+        json!({
+            "name": "draw_batch",
+            "arguments": {"ops": [
+                {"type":"pixels","pixels":"3 0 明黄 3 1 -"},
+                {"type":"flip_region","x0":0,"y0":0,"x1":3,"y1":1,"axis":"horizontal"}
+            ]}
+        }),
+    );
+    assert_ne!(batch["isError"], true, "{batch}");
+    let text = batch["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("批量已执行 2 步"), "{text}");
+    assert!(text.contains("共绘制 8 个格"), "{text}");
+    let batch_png = response_png(&batch);
+    let batch_img = image::load_from_memory(&batch_png).unwrap();
+    let batch_rgb = batch_img.to_rgb8();
+    assert_eq!(cell(&batch_rgb, 0, 0), [0xFB, 0xED, 0x56]);
+    assert_eq!(cell(&batch_rgb, 3, 0), [252, 61, 70]);
+    assert_eq!(batch_img.to_rgba8().get_pixel(0, 8).0[3], 0);
+    assert_eq!(cell(&batch_rgb, 3, 1), [254, 255, 255]);
+
+    // One undo reverts the whole batch, one redo replays it whole.
+    let undone = process.request(5, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), painted);
+    let replayed = process.request(6, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert_eq!(response_png(&replayed), batch_png);
+
+    // A batch whose flips change nothing commits no undo step and keeps the
+    // redo stack of the undo below replayable.
+    process.request(7, "tools/call", json!({"name":"undo","arguments":{}}));
+    let noop_batch = process.request(
+        8,
+        "tools/call",
+        json!({
+            "name": "draw_batch",
+            "arguments": {"ops": [
+                {"type":"flip_region","x0":2,"y0":0,"x1":5,"y1":0,"axis":"horizontal"},
+                {"type":"flip_region","x0":4,"y0":4,"x1":4,"y1":4,"axis":"vertical"}
+            ]}
+        }),
+    );
+    assert_ne!(noop_batch["isError"], true, "{noop_batch}");
+    let text = noop_batch["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains("批量已执行 2 步"), "{text}");
+    assert!(text.contains("共绘制 0 个格"), "{text}");
+    assert_eq!(response_png(&noop_batch), painted);
+    let replayed = process.request(9, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert_eq!(response_png(&replayed), batch_png);
+
+    // A batch holding an illegal axis or an out-of-canvas region is rejected
+    // whole, with the canvas untouched.
+    let bad = [
+        (
+            json!({
+                "name": "draw_batch",
+                "arguments": {"ops": [
+                    {"type":"pixels","pixels":"0 4 纯黑"},
+                    {"type":"flip_region","x0":0,"y0":0,"x1":3,"y1":0,"axis":"diagonal"}
+                ]}
+            }),
+            "翻转轴向",
+        ),
+        (
+            json!({
+                "name": "draw_batch",
+                "arguments": {"ops": [
+                    {"type":"pixels","pixels":"0 4 纯黑"},
+                    {"type":"flip_region","x0":0,"y0":0,"x1":8,"y1":8,"axis":"vertical"}
+                ]}
+            }),
+            "越界",
+        ),
+    ];
+    let mut id = 10u64;
+    for (arguments, expected) in bad {
+        let response = process.exchange(id, "tools/call", arguments);
+        id += 1;
+        assert!(tool_failed(&response), "{response}");
+        let text = failure_text(&response);
+        assert!(text.contains("整批已拒绝"), "{text}");
+        assert!(text.contains(expected), "-> {text}");
+    }
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"flip-batch","output":"pixel"}}),
+    );
+    assert_eq!(response_png(&still), batch_png);
+}
+
 #[test]
 fn stdio_save_image_rejects_empty_stems_and_dot_dash_prefixed_names() {
     let output = tempfile::tempdir().unwrap();
@@ -3105,4 +4137,183 @@ fn explicit_output_dir_lands_exports_without_touching_the_working_directory() {
         0,
         "the working directory stays untouched"
     );
+}
+
+/// #50: `inspect_canvas` over the wire: the summary text reports the canvas
+/// size, the locked palette mode, the remembered background label, the
+/// remaining undo/redo steps, the used-color count, the total bead count and
+/// the `code: count` list in locked-palette order; a region adds the
+/// row/column-numbered canonical bead-code matrix with `-` for empty cells; a
+/// partial region and a region over 1024 cells are tool errors naming the
+/// rule; `grid_preview: true` returns a valid labeled-grid PNG; and every call
+/// — successful or rejected — leaves the canvas, the background and the
+/// undo/redo history byte-for-byte unchanged.
+#[test]
+fn stdio_inspect_canvas_reports_the_summary_the_matrix_and_a_grid_preview() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+    let description = tool(&listed, "inspect_canvas")["description"]
+        .as_str()
+        .expect("inspect_canvas description")
+        .to_string();
+    assert!(description.contains("只读"), "{description}");
+    assert!(description.contains("grid_preview"), "{description}");
+    assert!(description.contains("1024"), "{description}");
+
+    process.request(
+        3,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":40,"height":32,"palette":"24","background":"empty"}}),
+    );
+    let mut id = 4u64;
+    for pixels in ["0 0 纯黑 1 0 纯黑 2 0 中国红", "5 4 碧绿", "0 4 明黄"] {
+        let response = process.request(
+            id,
+            "tools/call",
+            json!({"name":"draw_pixels","arguments":{"pixels":pixels}}),
+        );
+        id += 1;
+        assert_ne!(response["isError"], true, "{response}");
+    }
+    let undone = process.request(
+        id,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":1}}),
+    );
+    id += 1;
+    assert_ne!(undone["isError"], true, "{undone}");
+
+    // A byte-exact snapshot of the exported canvas: the read-only calls below
+    // must leave the picture — and the history the summary reports — untouched.
+    let before = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"before-inspect","output":"pixel"}}),
+    );
+    id += 1;
+    let before_png = tool_png(&before);
+
+    let summary = "画布 40x32，色表 24（已锁定），背景色 空格，可撤回 2 步、可重做 1 步，已用颜色 3 种、豆子共 4 颗。\n颜色计数（按色表顺序）：H7: 2、F5: 1、B5: 1";
+    let inspected = process.request(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{}}),
+    );
+    id += 1;
+    assert_ne!(inspected["isError"], true, "{inspected}");
+    assert_eq!(inspected["content"][0]["text"].as_str().unwrap(), summary);
+    assert_eq!(
+        inspected["content"].as_array().unwrap().len(),
+        1,
+        "no preview without grid_preview: {inspected}"
+    );
+
+    // Reversed endpoints normalize to the same numbered matrix.
+    let region = process.request(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{"x0":2,"y0":2,"x1":0,"y1":0}}),
+    );
+    id += 1;
+    assert_ne!(region["isError"], true, "{region}");
+    assert_eq!(
+        region["content"][0]["text"].as_str().unwrap(),
+        concat!(
+            "画布 40x32，色表 24（已锁定），背景色 空格，可撤回 2 步、可重做 1 步，已用颜色 3 种、豆子共 4 颗。\n",
+            "颜色计数（按色表顺序）：H7: 2、F5: 1、B5: 1\n",
+            "区域 (0,0)-(2,2) 逐格色号（0 基坐标、含端点、空格为 -）：\n",
+            "     0   1   2\n",
+            "0   H7  H7  F5\n",
+            "1    -   -   -\n",
+            "2    -   -   -"
+        )
+    );
+
+    // A partial region is a tool error; an over-cap region names the 1024-cell
+    // cap and asks for a smaller range; exactly 1024 cells stays legal.
+    let response = process.exchange(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{"x0":1}}),
+    );
+    id += 1;
+    assert!(tool_failed(&response), "{response}");
+    assert!(
+        failure_text(&response).contains("必须 4 个全给或全省略"),
+        "{response}"
+    );
+    let response = process.exchange(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{"x0":0,"y0":0,"x1":32,"y1":31}}),
+    );
+    id += 1;
+    assert!(tool_failed(&response), "{response}");
+    let text = failure_text(&response);
+    assert!(text.contains("1024"), "{text}");
+    assert!(text.contains("缩小范围"), "{text}");
+    let capped = process.request(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{"x0":0,"y0":0,"x1":31,"y1":31}}),
+    );
+    id += 1;
+    assert_ne!(capped["isError"], true, "{capped}");
+
+    // `grid_preview: true` attaches a valid PNG: the labeled 1px grid of the
+    // requested region (two 16px cells plus three 1px lines, 28/20 label
+    // margins) and of the whole canvas.
+    let preview = process.request(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{"x0":0,"y0":0,"x1":1,"y1":1,"grid_preview":true}}),
+    );
+    id += 1;
+    let png = tool_png(&preview);
+    let image =
+        image::load_from_memory_with_format(&png, image::ImageFormat::Png).expect("valid PNG");
+    assert_eq!((image.width(), image.height()), (63, 55));
+    let whole = process.request(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{"grid_preview":true}}),
+    );
+    id += 1;
+    let image = image::load_from_memory_with_format(&tool_png(&whole), image::ImageFormat::Png)
+        .expect("valid PNG");
+    assert_eq!((image.width(), image.height()), (709, 565));
+
+    // Pure read-only: the same summary, the same exported bytes and exactly
+    // the same two undo steps (and one redo step) as before the inspections.
+    let after = process.request(
+        id,
+        "tools/call",
+        json!({"name":"inspect_canvas","arguments":{}}),
+    );
+    id += 1;
+    assert_eq!(after["content"][0]["text"].as_str().unwrap(), summary);
+    let saved = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"after-inspect","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(tool_png(&saved), before_png);
+    let undone = process.request(
+        id,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":3}}),
+    );
+    id += 1;
+    assert_ne!(undone["isError"], true, "{undone}");
+    assert!(
+        undone["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("已撤回 2 步"),
+        "{undone}"
+    );
+    let empty = process.exchange(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
 }

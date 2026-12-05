@@ -9,7 +9,10 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 
-use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, RegionOutcome};
+use crate::canvas::{
+    BrushSize, Canvas, CanvasError, CanvasFrame, FlipOutcome, InspectOutcome, RegionOutcome,
+    ReplaceOutcome,
+};
 use crate::export::{
     ExportPlan, ExportRole, persist_exports, plan_exports, sanitize_filename, timestamp_filename,
 };
@@ -19,8 +22,9 @@ use crate::schema::{
     Background, CreateCanvasRequest, DrawBatchRequest, DrawCircleRequest, DrawCurveRequest,
     DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawMotifRequest, DrawOp,
     DrawPixelsRequest, DrawRectRequest, DrawTriangleRequest, ExportOutput, FillBackgroundRequest,
-    FloodFillRequest, ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, ParsedPixels,
-    RegionRequest, SaveImageRequest, UndoRequest, parse_batch_pixels, parse_pixels,
+    FlipRegionRequest, FloodFillRequest, InspectCanvasRequest, ListColorsRequest, MAX_BATCH_OPS,
+    MAX_CURVE_POINTS, ParsedPixels, RedoRequest, RegionRequest, ReplaceColorRequest,
+    SaveImageRequest, UndoRequest, parse_batch_pixels, parse_pixels,
 };
 
 #[derive(Clone)]
@@ -101,7 +105,7 @@ impl PixelDraw {
         let png = encode_preview(frame).await?;
         image_result(
             format!(
-                "已创建 {width}x{height} 像素图纸，背景为 {label}，已锁定 {} 色模式。直接用 draw_line / draw_rect / draw_triangle / draw_circle / draw_ellipse / draw_diamond / draw_curve / flood_fill / fill_background / draw_pixels / draw_motif / move_region / copy_region 画出图形；需要查色时再 list_colors。画完可查看返回的预览图，再继续修改和调整；画错可用 undo 撤回。绘制中途不能切换色表。fill_background 会把当前背景色更新为新的颜色。",
+                "已创建 {width}x{height} 像素图纸，背景为 {label}，已锁定 {} 色模式。直接用 draw_line / draw_rect / draw_triangle / draw_circle / draw_ellipse / draw_diamond / draw_curve / flood_fill / fill_background / replace_color / flip_region / draw_pixels / draw_motif / move_region / copy_region 画出图形；需要查色时再 list_colors（可按 series 过滤色系）。画完可查看返回的预览图，再继续修改和调整；画错可用 undo 撤回、redo 重做；需要精确读回用 inspect_canvas（纯只读，区域读回最多 1024 格）。绘制中途不能切换色表。fill_background 会把当前背景色更新为新的颜色。",
                 mode.as_str()
             ),
             png,
@@ -109,7 +113,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "列出可用颜色（中文名与 MARD 色号）。已创建图纸时列出该图纸锁定的色表；未创建时可传 palette（\"24\"、\"144\" 或 \"221\"），默认 221。",
+        description = "列出可用颜色（中文名、MARD 色号与 #RRGGBB 色值，每行为「中文名 色号 #RRGGBB」）。已创建图纸时列出该图纸锁定的色表；未创建时可传 palette（\"24\"、\"144\" 或 \"221\"），默认 221。可选 series 只列出一个 MARD 色系，合法值为 A、B、C、D、E、F、G、H、M（忽略首尾空白、大小写不敏感），非法值（如 Z、空串）返回工具错误并列出合法色系。",
         annotations(
             title = "查询色表",
             read_only_hint = true,
@@ -120,7 +124,7 @@ impl PixelDraw {
     )]
     async fn list_colors(
         &self,
-        Parameters(ListColorsRequest { palette }): Parameters<ListColorsRequest>,
+        Parameters(ListColorsRequest { palette, series }): Parameters<ListColorsRequest>,
     ) -> Result<CallToolResult, McpError> {
         let (mode, locked) = {
             let guard = self.lock_canvas();
@@ -134,11 +138,64 @@ impl PixelDraw {
                 },
             }
         };
-        let mut text = palette::format_list(mode);
+        let mut text = match palette::format_list(mode, series.as_deref()) {
+            Ok(text) => text,
+            Err(err) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
+            }
+        };
         if locked {
             text = format!("当前图纸已锁定以下色表。\n{text}");
         }
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+
+    #[tool(
+        description = "只读画布检查：不修改画布格子、背景色与 undo/redo 历史。省略区域时返回画布摘要——宽×高、锁定色表模式、当前背景色标签、可用 undo 与 redo 步数、已用颜色数、总豆子数（空格不计）与按色表顺序排列的 code: count 列表。区域 x0/y0/x1/y1 必须 4 个全给或全省略（部分给出报错），0 基坐标、含端点，反序端点自动归一化，端点越界报错；面积最多 1024 格（32×32），超限报错并提示缩小范围。给定区域时附加带行号与列号对齐的逐格规范化色号矩阵（空格为 -）。可选 grid_preview 为 true 时附加一张带 1px 细网格线与外围 0 基坐标标注的 PNG 预览：给定区域时预览该区域并标注其绝对坐标，省略时预览全图；该预览只供查看，普通绘制预览与 save_image 导出永远不带网格。需要已创建图纸。",
+        annotations(
+            title = "只读画布检查",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn inspect_canvas(
+        &self,
+        Parameters(InspectCanvasRequest {
+            x0,
+            y0,
+            x1,
+            y1,
+            grid_preview,
+        }): Parameters<InspectCanvasRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        // The critical section is a pure read ending in the summary and, only
+        // when a grid preview was asked for, a frame snapshot; the optional
+        // grid preview encodes after the lock is gone.
+        let prepared = {
+            let guard = self.lock_canvas();
+            let Some(canvas) = guard.as_ref() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            match canvas.inspect(x0, y0, x1, y1) {
+                Ok(outcome) => Ok((outcome, grid_preview.then(|| canvas.frame()))),
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match prepared {
+            Ok((outcome, frame)) => {
+                let text = inspect_message(&outcome);
+                let Some(frame) = frame else {
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
+                };
+                let png = encode_grid_preview(frame, outcome.preview_bounds()).await?;
+                image_result(text, png)
+            }
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        }
     }
 
     #[tool(
@@ -424,7 +481,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "撤回最近的绘制步骤。每次成功的绘制工具调用记为一步；draw_batch 整批只记一步；create_canvas 会清空历史且不可撤回。可选 steps 指定一次撤回几步，必须是大于等于 1 的整数，默认 1。返回撤回后的 8 倍预览图。",
+        description = "撤回最近的绘制步骤。每次成功的绘制工具调用记为一步；draw_batch 整批只记一步；create_canvas 会清空历史且不可撤回。可选 steps 指定一次撤回几步，必须是大于等于 1 的整数，默认 1。被撤回的步骤会进入可重做历史，可用 redo 恢复；新的有效绘制或 create_canvas 会清空可重做历史。返回撤回后的 8 倍预览图。",
         annotations(
             title = "撤回绘制步骤",
             read_only_hint = false,
@@ -476,6 +533,68 @@ impl PixelDraw {
                 image_result(
                     format!(
                         "已撤回 {available} 步，剩余可撤回 {remaining} 步，当前图纸 {width}x{height}。"
+                    ),
+                    png,
+                )
+            }
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        }
+    }
+
+    #[tool(
+        description = "重做最近被 undo 撤回的绘制步骤，一并恢复格子与记住的背景色。可选 steps 指定一次重做几步，必须是大于等于 1 的整数，默认 1；超出可用步数时重做全部可用步骤。没有可重做的步骤时返回工具错误。每步重做前把当前帧压回 undo 历史，undo 与 redo 各自最多保留 64 步。仅在真正记入 undo 的新绘制（含 draw_batch 有变更的整批提交）或 create_canvas 创建新图纸后清空可重做历史；报错、0 变更的调用与失败批（abort_batch）不清空。返回 8 倍放大 PNG 与剩余可重做、可撤回步数。",
+        annotations(
+            title = "重做绘制步骤",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn redo(
+        &self,
+        Parameters(RedoRequest { steps }): Parameters<RedoRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let steps = match steps {
+            None => 1usize,
+            Some(0) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "steps 必须是大于等于 1 的整数，当前为 0。",
+                )]));
+            }
+            Some(steps) => steps as usize,
+        };
+        let outcome = {
+            let mut guard = self.lock_canvas();
+            let Some(canvas) = guard.as_mut() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            if canvas.redo_len() == 0 {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "没有可重做的绘制步骤。",
+                )]));
+            }
+            let available = canvas.redo_len().min(steps);
+            match canvas.redo(steps) {
+                Ok(remaining) => Ok((
+                    available,
+                    remaining,
+                    canvas.undo_len(),
+                    canvas.frame(),
+                    canvas.width(),
+                    canvas.height(),
+                )),
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match outcome {
+            Ok((available, remaining_redo, remaining_undo, frame, width, height)) => {
+                let png = encode_preview(frame).await?;
+                image_result(
+                    format!(
+                        "已重做 {available} 步，剩余可重做 {remaining_redo} 步，剩余可撤回 {remaining_undo} 步，当前图纸 {width}x{height}。"
                     ),
                     png,
                 )
@@ -542,6 +661,116 @@ impl PixelDraw {
                     format!(
                         "已用背景色覆盖全部 {area} 个格子（改写 {count} 个），当前图纸 {width}x{height}。当前背景色为 {label}。"
                     ),
+                    png,
+                )
+            }
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        }
+    }
+
+    #[tool(
+        description = "无状态换色：把 from 目标的所有格子替换成 to 目标，作用于整张图纸或可选的含端点矩形区域 (x0,y0)-(x1,y1)。from、to 接受当前色表的中文名、MARD 色号或 -（空格，不是 H2 白豆），空格与 H2 白豆分开处理。区域 4 个坐标必须全给或全省略（部分给出报错），反序端点自动归一化；端点越界或颜色非法时整次拒绝，画布不变。不改变记住的背景色（只有 create_canvas 与 fill_background 改背景色），from 恰为背景色时也不例外。from 与 to 解析为同一目标，或范围内 0 格匹配时：画布不变、不记 undo、不清空 redo；有变更时记一步 undo 并清空 redo。也可作为 draw_batch 的 replace_color 操作，与其他操作原子顺序执行、整批一步 undo。返回 8 倍放大 PNG 与改写格数。",
+        annotations(
+            title = "无状态换色",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn replace_color(
+        &self,
+        Parameters(ReplaceColorRequest {
+            from,
+            to,
+            x0,
+            y0,
+            x1,
+            y1,
+        }): Parameters<ReplaceColorRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let region_given = x0.is_some();
+        let outcome = {
+            let mut guard = self.lock_canvas();
+            let Some(canvas) = guard.as_mut() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            match canvas.replace_color(&from, &to, x0, y0, x1, y1) {
+                Ok(outcome) => Ok((
+                    outcome,
+                    canvas.background_label(),
+                    canvas.frame(),
+                    canvas.width(),
+                    canvas.height(),
+                )),
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match outcome {
+            Ok((outcome, background, frame, width, height)) => {
+                let png = encode_preview(frame).await?;
+                image_result(
+                    replace_message(
+                        &outcome,
+                        &from,
+                        &to,
+                        region_given,
+                        &background,
+                        width,
+                        height,
+                    ),
+                    png,
+                )
+            }
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        }
+    }
+
+    #[tool(
+        description = "无状态区域镜像：把含端点矩形区域 (x0,y0)-(x1,y1)（含空格）原地镜像。axis 为 horizontal 时沿垂直中轴左右翻转，为 vertical 时沿水平中轴上下翻转（忽略首尾空白、大小写不敏感）。反序端点自动归一化；端点越界或 axis 非法时整次拒绝，画布不变、不记 undo。每次调用自带源区域，不保存任何选区状态。翻转前后区域逐格完全一致（本身已对称、1×1 或单行/单列无配对）时不写画布、不记 undo、不清空 redo；有变更时记一步 undo 并清空 redo。不改变记住的背景色。也可作为 draw_batch 的 flip_region 操作，与其他操作原子顺序执行、整批一步 undo。返回 8 倍放大 PNG 与翻转区域坐标、变更格数。",
+        annotations(
+            title = "无状态区域镜像",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn flip_region(
+        &self,
+        Parameters(FlipRegionRequest {
+            x0,
+            y0,
+            x1,
+            y1,
+            axis,
+        }): Parameters<FlipRegionRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let outcome = {
+            let mut guard = self.lock_canvas();
+            let Some(canvas) = guard.as_mut() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            match canvas.flip_region(x0, y0, x1, y1, &axis) {
+                Ok(outcome) => Ok((
+                    outcome,
+                    canvas.background_label(),
+                    canvas.frame(),
+                    canvas.width(),
+                    canvas.height(),
+                )),
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match outcome {
+            Ok((outcome, background, frame, width, height)) => {
+                let png = encode_preview(frame).await?;
+                image_result(
+                    flip_message(&outcome, &axis, &background, width, height),
                     png,
                 )
             }
@@ -624,7 +853,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "批量绘制：将多条有序操作一次提交、原子执行，只返回最终一张预览。适合需要多笔时一次画完，避免并行调用多个绘制工具造成顺序混乱。ops 数组按顺序执行，每项用 type 区分：line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / fill_background / pixels / move_region / copy_region / motif（参数与对应单笔工具相同）。任一步非法则整批拒绝且画布不变。成功时整批只记一次 undo。最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点。尽量使用像素绘制；大面积再用本工具的图元。小图形用 type 为 motif。",
+        description = "批量绘制：将多条有序操作一次提交、原子执行，只返回最终一张预览。适合需要多笔时一次画完，避免并行调用多个绘制工具造成顺序混乱。ops 数组按顺序执行，每项用 type 区分：line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / fill_background / replace_color / flip_region / pixels / move_region / copy_region / motif（参数与对应单笔工具相同）。任一步非法则整批拒绝且画布不变。成功时整批只记一次 undo。最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点。尽量使用像素绘制；大面积再用本工具的图元。小图形用 type 为 motif。",
         annotations(
             title = "批量有序绘制",
             read_only_hint = false,
@@ -824,7 +1053,7 @@ impl ServerHandler for PixelDraw {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "PixelDraw：用强约束像素指令绘图，不要直接文生图。尽量使用像素绘制；其他图元仅用于大面积绘制。多笔绘制请一次调用 draw_batch（ops 有序数组，原子执行，只回最终预览）；单笔可用 draw_line / draw_rect / draw_triangle / draw_circle / draw_ellipse / draw_diamond / draw_curve / flood_fill / fill_background / draw_pixels / draw_motif / move_region / copy_region。禁止并行调用多个绘制工具，会打乱顺序。流程：create_canvas(width, height, palette?, background?, background_color?) 建图并锁定色表 → draw_batch 或单笔工具作画 → 看 8 倍预览继续修改调整（画错可用 undo 撤回）→ save_image 保存。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N，与 draw_pixels 足迹一致）。圆用左上角 (x,y) 与直径 diameter，椭圆用左上角 (x,y)、宽 width 与高 height（均为 ≥1 的整数，超过 512 按 512；锚点越界报错，右侧和下方裁剪；旧的 cx/cy/radius/rx/ry 会报错）。像素菱形 draw_diamond 用中心格 (cx,cy) 与菱形半轴 rx、ry（宽高为 2*rx+1 与 2*ry+1，总是奇数；超过 255 按 255；不是左上角锚定，也不是已废止的椭圆 rx/ry）。中心格必须在图纸内，越过边缘的部分裁剪。draw_motif 按图形名把预置小图形盖到左上角 (x,y)，一次一种规范化色号（- 清为空格，不是 H2 白豆），scale 省略时为 1，传入时必须是 1–8 的整数（显式 null 非法），越出图纸的部分裁剪；face 只给骰子面，取 1–6，省略表示不指定，显式 null 仍算传入并拒绝。不改背景色。图形名不存在、点数缺失或越界、非骰子面传了点数、scale 非法、颜色非法或落点越界时整次拒绝。没有格子被写到时不记 undo，也不丢掉已有历史。也可作为 draw_batch 的 motif 操作。小图形共 32 个图形名（骰子面按 face 展开 6 份点阵）：十字（3×3、5 格）、叉（3×3、5 格）、品字-缺左上（2×2、3 格）、品字-缺右上（2×2、3 格）、斜线-短（2×2、2 格）、斜线-长（3×3、3 格）、四点（3×3、4 格）、T字-下（3×3、5 格）、T字-上（3×3、5 格）、T字-右（3×3、5 格）、T字-左（3×3、5 格）、拐角-左上（2×2、3 格）、拐角-右上（2×2、3 格）、拐角-左下（2×2、3 格）、拐角-右下（2×2、3 格）、箭头-上（3×4、6 格）、箭头-下（3×4、6 格）、箭头-左（4×3、6 格）、箭头-右（4×3、6 格）、对勾（3×3、4 格）、感叹号（1×5、4 格）、四芒闪光（3×3、4 格）、五角星（5×5、13 格）、闪电（3×5、7 格）、小爱心（5×4、11 格）、水滴（3×4、7 格）、小花（5×5、13 格）、骰子面（3×3，face=1 为 1 格、face=2 为 2 格、face=3 为 3 格、face=4 为 4 格、face=5 为 5 格、face=6 为 6 格）、扑克-红心（5×4、11 格，与小爱心同一点阵）、扑克-方块（5×5、13 格）、扑克-梅花（5×5、12 格）、扑克-黑桃（5×5、13 格）。箭头-左锁定点阵为 4×3 的 .#../####/..#.（规格书末行多出的一格空位不占宽），不改成箭头-右的左右镜像。draw_curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条。fill_background 用一种颜色覆盖整张图纸的每一个格子，并把当前背景色改为该颜色。move_region 把矩形区域（含空格）搬到 dx/dy 或 tx/ty 指定的位置，源区域改回当前背景色；copy_region 同样搬运但保留源区域。两组寻址只能给一组，源端点或目标越界整次拒绝。draw_pixels、flood_fill 与 draw_motif 可用 - 清除为空格（不是 H2 白豆）；background 可选 white（默认）或 empty；background_color 可选，用色表颜色铺满并记为当前背景色。list_colors 只在需要查色时调用。颜色只用当前模式的中文名或 MARD 色号。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both；不覆盖已有文件。",
+                "PixelDraw：用强约束像素指令绘图，不要直接文生图。共 22 个工具。尽量使用像素绘制；其他图元仅用于大面积绘制。多笔绘制请一次调用 draw_batch（ops 有序数组，原子执行，只回最终预览）；单笔可用 draw_line / draw_rect / draw_triangle / draw_circle / draw_ellipse / draw_diamond / draw_curve / flood_fill / fill_background / replace_color / flip_region / draw_pixels / draw_motif / move_region / copy_region。禁止并行调用多个绘制工具，会打乱顺序。流程：create_canvas(width, height, palette?, background?, background_color?) 建图并锁定色表 → draw_batch 或单笔工具作画 → 看 8 倍预览继续修改调整（画错可用 undo 撤回、redo 重做）→ save_image 保存。需要精确读回时用 inspect_canvas（纯只读，不改画布与历史）：省略区域返回画布摘要与按色表顺序的 code: count 统计，给定含端点区域（x0/y0/x1/y1 全给或全省略，面积最多 1024 格）附加逐格色号矩阵，grid_preview 为 true 时附带 1px 网格线与 0 基坐标标注的预览图（不影响普通预览与 save_image 导出）。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N，与 draw_pixels 足迹一致）。圆用左上角 (x,y) 与直径 diameter，椭圆用左上角 (x,y)、宽 width 与高 height（均为 ≥1 的整数，超过 512 按 512；锚点越界报错，右侧和下方裁剪；旧的 cx/cy/radius/rx/ry 会报错）。像素菱形 draw_diamond 用中心格 (cx,cy) 与菱形半轴 rx、ry（宽高为 2*rx+1 与 2*ry+1，总是奇数；超过 255 按 255；不是左上角锚定，也不是已废止的椭圆 rx/ry）。中心格必须在图纸内，越过边缘的部分裁剪。draw_motif 按图形名把预置小图形盖到左上角 (x,y)，一次一种规范化色号（- 清为空格，不是 H2 白豆），scale 省略时为 1，传入时必须是 1–8 的整数（显式 null 非法），越出图纸的部分裁剪；face 只给骰子面，取 1–6，省略表示不指定，显式 null 仍算传入并拒绝。不改背景色。图形名不存在、点数缺失或越界、非骰子面传了点数、scale 非法、颜色非法或落点越界时整次拒绝。没有格子被写到时不记 undo，也不丢掉已有历史。也可作为 draw_batch 的 motif 操作。小图形共 32 个图形名（骰子面按 face 展开 6 份点阵）：十字（3×3、5 格）、叉（3×3、5 格）、品字-缺左上（2×2、3 格）、品字-缺右上（2×2、3 格）、斜线-短（2×2、2 格）、斜线-长（3×3、3 格）、四点（3×3、4 格）、T字-下（3×3、5 格）、T字-上（3×3、5 格）、T字-右（3×3、5 格）、T字-左（3×3、5 格）、拐角-左上（2×2、3 格）、拐角-右上（2×2、3 格）、拐角-左下（2×2、3 格）、拐角-右下（2×2、3 格）、箭头-上（3×4、6 格）、箭头-下（3×4、6 格）、箭头-左（4×3、6 格）、箭头-右（4×3、6 格）、对勾（3×3、4 格）、感叹号（1×5、4 格）、四芒闪光（3×3、4 格）、五角星（5×5、13 格）、闪电（3×5、7 格）、小爱心（5×4、11 格）、水滴（3×4、7 格）、小花（5×5、13 格）、骰子面（3×3，face=1 为 1 格、face=2 为 2 格、face=3 为 3 格、face=4 为 4 格、face=5 为 5 格、face=6 为 6 格）、扑克-红心（5×4、11 格，与小爱心同一点阵）、扑克-方块（5×5、13 格）、扑克-梅花（5×5、12 格）、扑克-黑桃（5×5、13 格）。箭头-左锁定点阵为 4×3 的 .#../####/..#.（规格书末行多出的一格空位不占宽），不改成箭头-右的左右镜像。draw_curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条。fill_background 用一种颜色覆盖整张图纸的每一个格子，并把当前背景色改为该颜色。move_region 把矩形区域（含空格）搬到 dx/dy 或 tx/ty 指定的位置，源区域改回当前背景色；copy_region 同样搬运但保留源区域。两组寻址只能给一组，源端点或目标越界整次拒绝。replace_color 无状态换色：把 from（中文名、MARD 色号或 - 空格）在整张图纸或可选区域 (x0,y0)-(x1,y1)（4 个坐标全给或全省略，反序归一化）内全部改成 to；不改变记住的背景色（from 恰为背景色时也不例外）；同目标或 0 匹配不记 undo、不清空 redo，有变更记一步 undo 并清空 redo。flip_region 无状态区域镜像：把含端点区域沿 axis（horizontal 左右 / vertical 上下，忽略首尾空白、大小写不敏感）原地镜像（含空格）；不改变记住的背景色、不保存任何选区状态；翻转前后逐格一致时不记 undo。两者都可作为 draw_batch 的 replace_color / flip_region 操作。undo 之后可用 redo({ steps? }) 重做（默认 1，steps 为 0 报错，没有可重做步骤报错，与 undo 各自最多 64 步），格子与背景色一并恢复；真正记入 undo 的新绘制或 create_canvas 会清空可重做历史，报错与 0 变更的调用不清空。draw_pixels、flood_fill 与 draw_motif 可用 - 清除为空格（不是 H2 白豆）；background 可选 white（默认）或 empty；background_color 可选，用色表颜色铺满并记为当前背景色。list_colors 只在需要查色时调用，每行为「中文名 色号 #RRGGBB」，可选 series 只列一个 MARD 色系（A、B、C、D、E、F、G、H、M，忽略首尾空白、大小写不敏感），非法值返回工具错误并列出合法色系。颜色只用当前模式的中文名或 MARD 色号。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both；不覆盖已有文件。",
             )
     }
 }
@@ -918,6 +1147,25 @@ fn apply_draw_op(
         }
         DrawOp::FloodFill(FloodFillRequest { x, y, color }) => canvas.flood_fill(*x, *y, color),
         DrawOp::FillBackground(FillBackgroundRequest { color }) => canvas.fill_background(color),
+        DrawOp::ReplaceColor(ReplaceColorRequest {
+            from,
+            to,
+            x0,
+            y0,
+            x1,
+            y1,
+        }) => canvas
+            .replace_color(from, to, *x0, *y0, *x1, *y1)
+            .map(|outcome| outcome.written),
+        DrawOp::FlipRegion(FlipRegionRequest {
+            x0,
+            y0,
+            x1,
+            y1,
+            axis,
+        }) => canvas
+            .flip_region(*x0, *y0, *x1, *y1, axis)
+            .map(|outcome| outcome.written),
         DrawOp::MoveRegion(RegionRequest {
             x0,
             y0,
@@ -1003,6 +1251,20 @@ async fn encode_pattern(frame: CanvasFrame) -> Result<Vec<u8>, McpError> {
         .map_err(|err| McpError::internal_error(format!("图纸 PNG 编码失败: {err}"), None))
 }
 
+/// Encode the read-only `inspect_canvas` grid preview on a blocking thread.
+///
+/// Rasterizing the grid and its coordinate labels plus the PNG compression are
+/// heavy synchronous work; as with [`encode_preview`] only the owned
+/// [`CanvasFrame`] snapshot and the normalized bounds cross over, so no canvas
+/// lock is held while the encoding runs and the drawing previews and
+/// `save_image` exports never pass through this seam.
+async fn encode_grid_preview(frame: CanvasFrame, bounds: [u32; 4]) -> Result<Vec<u8>, McpError> {
+    tokio::task::spawn_blocking(move || pattern::encode_grid_preview(&frame, bounds))
+        .await
+        .map_err(|err| McpError::internal_error(format!("网格预览 PNG 编码失败: {err}"), None))?
+        .map_err(|err| McpError::internal_error(format!("网格预览 PNG 编码失败: {err}"), None))
+}
+
 /// Resolve the `save_image` export names on a blocking thread.
 ///
 /// The preflight walks up to `MAX_SAVE_SUFFIX` + 1 retries and probes up to two
@@ -1050,6 +1312,106 @@ fn region_message(outcome: &RegionOutcome, copy: bool) -> String {
         outcome.nx1,
         outcome.ny1
     )
+}
+
+/// `replace_color` answer text: the scanned scope, the rewritten cell count and
+/// the untouched remembered background color, or the no-change wording that
+/// also spells out the missing undo step and kept redo stack.
+fn replace_message(
+    outcome: &ReplaceOutcome,
+    from: &str,
+    to: &str,
+    region_given: bool,
+    background: &str,
+    width: u32,
+    height: u32,
+) -> String {
+    let scope = if region_given {
+        format!(
+            "区域 ({},{})-({},{}) 内",
+            outcome.x0, outcome.y0, outcome.x1, outcome.y1
+        )
+    } else {
+        "整张图纸".to_string()
+    };
+    if outcome.written == 0 {
+        return format!(
+            "内容无变化：「{from}」与「{to}」解析为同一目标，或{scope}没有匹配格；画布未修改、未记 undo、不清空 redo。当前背景色为 {background}。"
+        );
+    }
+    format!(
+        "已将{scope}的「{from}」替换为「{to}」，改写 {} 个格，当前图纸 {width}x{height}。当前背景色不变，仍为 {background}。",
+        outcome.written
+    )
+}
+
+/// `flip_region` answer text: the normalized region, the axis it mirrored on,
+/// the changed cell count and the untouched remembered background color, or the
+/// no-change wording that also spells out the missing undo step and kept redo
+/// stack.
+fn flip_message(
+    outcome: &FlipOutcome,
+    axis: &str,
+    background: &str,
+    width: u32,
+    height: u32,
+) -> String {
+    let region = format!(
+        "区域 ({},{})-({},{})",
+        outcome.x0, outcome.y0, outcome.x1, outcome.y1
+    );
+    if outcome.written == 0 {
+        return format!(
+            "内容无变化：{region} 翻转前后逐格一致，画布未修改、未记 undo、不清空 redo。当前背景色为 {background}。"
+        );
+    }
+    let axis_label = if axis.trim().eq_ignore_ascii_case("vertical") {
+        "水平中轴上下"
+    } else {
+        "垂直中轴左右"
+    };
+    format!(
+        "已将{region}沿{axis_label}镜像翻转，改写 {} 个格，当前图纸 {width}x{height}。当前背景色不变，仍为 {background}。",
+        outcome.written
+    )
+}
+
+/// `inspect_canvas` answer text: the whole-canvas summary with the
+/// locked-palette ordered `code: count` list and, when a region was read back,
+/// its row/column-numbered canonical bead-code matrix.
+fn inspect_message(outcome: &InspectOutcome) -> String {
+    let mut text = format!(
+        "画布 {}x{}，色表 {}（已锁定），背景色 {}，可撤回 {} 步、可重做 {} 步，已用颜色 {} 种、豆子共 {} 颗。\n",
+        outcome.width,
+        outcome.height,
+        outcome.mode.as_str(),
+        outcome.background,
+        outcome.undo_steps,
+        outcome.redo_steps,
+        outcome.used_colors,
+        outcome.total_beads,
+    );
+    if outcome.counts.is_empty() {
+        text.push_str("颜色计数（按色表顺序）：无");
+    } else {
+        let counts: Vec<String> = outcome
+            .counts
+            .iter()
+            .map(|(code, count)| format!("{code}: {count}"))
+            .collect();
+        text.push_str(&format!("颜色计数（按色表顺序）：{}", counts.join("、")));
+    }
+    if let Some(region) = &outcome.region {
+        text.push_str(&format!(
+            "\n区域 ({},{})-({},{}) 逐格色号（0 基坐标、含端点、空格为 -）：\n{}",
+            region.x0,
+            region.y0,
+            region.x1,
+            region.y1,
+            region.matrix_text()
+        ));
+    }
+    text
 }
 
 fn image_result(text: impl Into<String>, png: Vec<u8>) -> Result<CallToolResult, McpError> {
@@ -2350,6 +2712,231 @@ mod tests {
         );
     }
 
+    /// #47: `redo` replays undone steps (default 1, over-asked clamps to the
+    /// available count) and its text reports both remaining counts; `steps: 0`
+    /// is a tool error demanding `>= 1`, and an empty redo stack is a tool
+    /// error that changes nothing.
+    #[tokio::test]
+    async fn redo_replays_undone_steps_and_reports_both_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let uncreated = server
+            .redo(Parameters(RedoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(uncreated.is_error, Some(true));
+
+        let blank = response_png(&create(&server).await);
+        let first = response_png(
+            &server
+                .draw_pixels(Parameters(DrawPixelsRequest {
+                    pixels: "0 0 纯黑".into(),
+                    brush: None,
+                }))
+                .await
+                .unwrap(),
+        );
+        let second = response_png(
+            &server
+                .draw_pixels(Parameters(DrawPixelsRequest {
+                    pixels: "1 1 正红".into(),
+                    brush: None,
+                }))
+                .await
+                .unwrap(),
+        );
+
+        // `steps: 0` is rejected before anything is replayed.
+        let bad = server
+            .redo(Parameters(RedoRequest { steps: Some(0) }))
+            .await
+            .unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        assert!(
+            tool_text(&bad).contains("大于等于 1"),
+            "{}",
+            tool_text(&bad)
+        );
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            0
+        );
+
+        let undone = server
+            .undo(Parameters(UndoRequest { steps: Some(2) }))
+            .await
+            .unwrap();
+        assert_eq!(response_png(&undone), blank);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            2
+        );
+
+        // `steps: 0` keeps the two replayable steps.
+        let bad = server
+            .redo(Parameters(RedoRequest { steps: Some(0) }))
+            .await
+            .unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            2
+        );
+
+        // The default replays exactly one step and reports both counts.
+        let one = server
+            .redo(Parameters(RedoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_ne!(one.is_error, Some(true), "{one:?}");
+        assert_eq!(response_png(&one), first);
+        let text = tool_text(&one).to_string();
+        assert!(text.contains("已重做 1 步"), "{text}");
+        assert!(text.contains("剩余可重做 1 步"), "{text}");
+        assert!(text.contains("剩余可撤回 1 步"), "{text}");
+
+        // Over-asking replays every remaining step and reports zero redo left.
+        let rest = server
+            .redo(Parameters(RedoRequest { steps: Some(5) }))
+            .await
+            .unwrap();
+        assert_eq!(response_png(&rest), second);
+        let text = tool_text(&rest).to_string();
+        assert!(text.contains("已重做 1 步"), "{text}");
+        assert!(text.contains("剩余可重做 0 步"), "{text}");
+        assert!(text.contains("剩余可撤回 2 步"), "{text}");
+
+        // Nothing replayable is a tool error, not a silent no-op.
+        let empty = server
+            .redo(Parameters(RedoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(empty.is_error, Some(true));
+        assert!(
+            tool_text(&empty).contains("没有可重做"),
+            "{}",
+            tool_text(&empty)
+        );
+    }
+
+    /// #47: only a real undo commit (a single effective draw or a `draw_batch`
+    /// that writes) and `create_canvas` drop the redo stack; zero-change calls
+    /// and a rejected batch (the `abort_batch` path) keep it.
+    #[tokio::test]
+    async fn effective_draws_and_create_canvas_clear_redo_while_failures_keep_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let blank = response_png(&create(&server).await);
+        let painted = response_png(
+            &server
+                .draw_pixels(Parameters(DrawPixelsRequest {
+                    pixels: "0 0 纯黑".into(),
+                    brush: None,
+                }))
+                .await
+                .unwrap(),
+        );
+        let undone = server
+            .undo(Parameters(UndoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(response_png(&undone), blank);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            1
+        );
+
+        // A zero-change call records no undo step and keeps the redo step.
+        let noop = server
+            .flood_fill(Parameters(FloodFillRequest {
+                x: 0,
+                y: 0,
+                color: "H2".into(),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(noop.is_error, Some(true), "{noop:?}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            1
+        );
+
+        // A rejected batch rolls back through abort_batch and keeps it too.
+        let bad = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                ops: vec![DrawOp::Line(DrawLineRequest {
+                    x0: 0,
+                    y0: 0,
+                    x1: 1,
+                    y1: 0,
+                    color: "彩虹".into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            1
+        );
+
+        // The step survived both failures and is still replayable.
+        let replayed = server
+            .redo(Parameters(RedoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(response_png(&replayed), painted);
+
+        // A batch that writes commits one undo step and drops the redo stack.
+        server
+            .undo(Parameters(UndoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            1
+        );
+        let batch = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                ops: vec![DrawOp::Line(DrawLineRequest {
+                    x0: 0,
+                    y0: 0,
+                    x1: 2,
+                    y1: 0,
+                    color: "纯黑".into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(batch.is_error, Some(true), "{batch:?}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            0
+        );
+
+        // And a fresh canvas starts a new timeline with no redo history.
+        server
+            .undo(Parameters(UndoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            1
+        );
+        create(&server).await;
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            0
+        );
+        let empty = server
+            .redo(Parameters(RedoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(empty.is_error, Some(true));
+    }
+
     #[tokio::test]
     async fn uncreated_handlers_return_tool_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -2441,6 +3028,7 @@ mod tests {
         let listed = first
             .list_colors(Parameters(ListColorsRequest {
                 palette: Some("invalid".into()),
+                series: None,
             }))
             .await
             .unwrap();
@@ -2450,7 +3038,7 @@ mod tests {
             text,
             &format!(
                 "当前图纸已锁定以下色表。\n{}",
-                palette::format_list(PaletteMode::Colors24)
+                palette::format_list(PaletteMode::Colors24, None).unwrap()
             )
         );
         let painted = first
@@ -3483,10 +4071,11 @@ mod tests {
     /// run only inside the blocking seam. Pinned as a structural fact over this
     /// file: in the production code (everything above `#[cfg(test)]`) each heavy
     /// operation — the 8x preview encode, the bead-pattern sheet encode, the
-    /// export-name preflight and the export write phase — has exactly one call
-    /// site, spelled as the body of a `spawn_blocking` closure, and no async
-    /// canvas mutex remains. A canvas critical section therefore cannot reach
-    /// encoding, preflighting or writing.
+    /// `inspect_canvas` grid-preview encode, the export-name preflight and the
+    /// export write phase — has exactly one call site, spelled as the body of a
+    /// `spawn_blocking` closure, and no async canvas mutex remains. A canvas
+    /// critical section therefore cannot reach encoding, preflighting or
+    /// writing.
     #[test]
     fn heavy_encoding_and_writes_live_only_in_the_blocking_seam() {
         let source = include_str!("server.rs");
@@ -3498,6 +4087,7 @@ mod tests {
         for heavy in [
             "encode_png_8x(",
             "pattern::encode_png(",
+            "pattern::encode_grid_preview(",
             "plan_exports(",
             "persist_exports(",
         ] {
@@ -3510,6 +4100,7 @@ mod tests {
         for seam in [
             "spawn_blocking(move || frame.encode_png_8x())",
             "spawn_blocking(move || pattern::encode_png(&frame))",
+            "spawn_blocking(move || pattern::encode_grid_preview(&frame, bounds))",
             "spawn_blocking(move || plan_exports(&output_dir, &base, &roles, autogenerated))",
             "spawn_blocking(move || persist_exports(&output_dir, &plan, &exports))",
         ] {
@@ -3623,5 +4214,338 @@ mod tests {
             crate::pattern::encode_png(&before).unwrap()
         );
         assert_ne!(response_png(&drawn), before.encode_png_8x().unwrap());
+    }
+
+    /// #50: `inspect_canvas` answers with the whole-canvas summary — size, the
+    /// locked palette mode, the remembered background label, the remaining
+    /// undo/redo steps, the used-color count, the total bead count and the
+    /// `code: count` list in locked-palette order — and appends the
+    /// row/column-numbered canonical bead-code matrix when a region is given,
+    /// with reversed endpoints normalized to the same rectangle.
+    #[tokio::test]
+    async fn inspect_canvas_reports_the_summary_and_the_region_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                width: 4,
+                height: 3,
+                palette: Some("24".into()),
+                background: Background::Empty,
+                background_color: None,
+            }))
+            .await
+            .unwrap();
+        for pixels in ["0 0 中国红 1 0 纯黑 2 0 纯黑", "3 2 碧绿"] {
+            server
+                .draw_pixels(Parameters(DrawPixelsRequest {
+                    pixels: pixels.into(),
+                    brush: None,
+                }))
+                .await
+                .unwrap();
+        }
+        let summary = "画布 4x3，色表 24（已锁定），背景色 空格，可撤回 2 步、可重做 0 步，已用颜色 3 种、豆子共 4 颗。\n颜色计数（按色表顺序）：H7: 2、F5: 1、B5: 1";
+        let result = server
+            .inspect_canvas(Parameters(InspectCanvasRequest {
+                x0: None,
+                y0: None,
+                x1: None,
+                y1: None,
+                grid_preview: false,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(tool_text(&result), summary);
+
+        let result = server
+            .inspect_canvas(Parameters(InspectCanvasRequest {
+                x0: Some(3),
+                y0: Some(2),
+                x1: Some(1),
+                y1: Some(0),
+                grid_preview: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            tool_text(&result),
+            concat!(
+                "画布 4x3，色表 24（已锁定），背景色 空格，可撤回 2 步、可重做 0 步，已用颜色 3 种、豆子共 4 颗。\n",
+                "颜色计数（按色表顺序）：H7: 2、F5: 1、B5: 1\n",
+                "区域 (1,0)-(3,2) 逐格色号（0 基坐标、含端点、空格为 -）：\n",
+                "     1   2   3\n",
+                "0   H7  H7   -\n",
+                "1    -   -   -\n",
+                "2    -   -  B5"
+            )
+        );
+    }
+
+    /// #50: `inspect_canvas` is pure read-only — cells, the remembered
+    /// background and both history stacks are identical before and after every
+    /// call, successful or rejected — and a partial region, an out-of-canvas
+    /// endpoint and a region over the 1024-cell read-back cap are tool errors
+    /// that change nothing.
+    #[tokio::test]
+    async fn inspect_canvas_is_read_only_and_rejects_bad_regions() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                width: 40,
+                height: 32,
+                palette: Some("24".into()),
+                background: Background::White,
+                background_color: Some("明黄".into()),
+            }))
+            .await
+            .unwrap();
+        for pixels in ["0 0 纯黑", "1 1 正红"] {
+            server
+                .draw_pixels(Parameters(DrawPixelsRequest {
+                    pixels: pixels.into(),
+                    brush: None,
+                }))
+                .await
+                .unwrap();
+        }
+        server
+            .undo(Parameters(UndoRequest { steps: Some(1) }))
+            .await
+            .unwrap();
+        let snapshot = || {
+            let guard = server.canvas.lock().unwrap();
+            let canvas = guard.as_ref().unwrap();
+            (
+                canvas.frame(),
+                canvas.background_label(),
+                canvas.undo_len(),
+                canvas.redo_len(),
+            )
+        };
+        let before = snapshot();
+        for request in [
+            InspectCanvasRequest {
+                x0: None,
+                y0: None,
+                x1: None,
+                y1: None,
+                grid_preview: false,
+            },
+            InspectCanvasRequest {
+                x0: Some(1),
+                y0: Some(1),
+                x1: Some(4),
+                y1: Some(4),
+                grid_preview: false,
+            },
+            InspectCanvasRequest {
+                x0: Some(5),
+                y0: Some(5),
+                x1: Some(0),
+                y1: Some(0),
+                grid_preview: true,
+            },
+        ] {
+            let result = server.inspect_canvas(Parameters(request)).await.unwrap();
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+            assert_eq!(snapshot(), before, "inspect_canvas modified the canvas");
+        }
+        for (request, needle) in [
+            (
+                InspectCanvasRequest {
+                    x0: Some(1),
+                    y0: None,
+                    x1: Some(2),
+                    y1: None,
+                    grid_preview: false,
+                },
+                "必须 4 个全给或全省略",
+            ),
+            (
+                InspectCanvasRequest {
+                    x0: Some(0),
+                    y0: Some(0),
+                    x1: Some(40),
+                    y1: Some(31),
+                    grid_preview: false,
+                },
+                "越界",
+            ),
+            (
+                InspectCanvasRequest {
+                    x0: Some(0),
+                    y0: Some(0),
+                    x1: Some(32),
+                    y1: Some(31),
+                    grid_preview: true,
+                },
+                "1024",
+            ),
+        ] {
+            let result = server.inspect_canvas(Parameters(request)).await.unwrap();
+            assert_eq!(result.is_error, Some(true), "{result:?}");
+            let text = tool_text(&result);
+            assert!(text.contains(needle), "{text}");
+            assert_eq!(snapshot(), before, "a rejected inspect modified the canvas");
+        }
+        assert!(
+            tool_text(
+                &server
+                    .inspect_canvas(Parameters(InspectCanvasRequest {
+                        x0: Some(0),
+                        y0: Some(0),
+                        x1: Some(32),
+                        y1: Some(31),
+                        grid_preview: false,
+                    }))
+                    .await
+                    .unwrap()
+            )
+            .contains("缩小范围")
+        );
+    }
+
+    /// #50: `grid_preview: true` attaches a PNG laid out as a labeled grid —
+    /// 1px grid lines on every cell boundary and 0-based coordinate labels
+    /// outside the grid, with a region preview showing its absolute
+    /// coordinates — while the drawing preview and the `save_image` exports
+    /// stay the grid-free 8x render and pattern sheet.
+    #[tokio::test]
+    async fn inspect_canvas_grid_preview_draws_a_labeled_grid_without_touching_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                width: 2,
+                height: 2,
+                palette: Some("24".into()),
+                background: Background::White,
+                background_color: None,
+            }))
+            .await
+            .unwrap();
+        server
+            .draw_pixels(Parameters(DrawPixelsRequest {
+                pixels: "0 0 纯黑".into(),
+                brush: None,
+            }))
+            .await
+            .unwrap();
+        let frame = {
+            let guard = server.canvas.lock().unwrap();
+            guard.as_ref().unwrap().frame()
+        };
+        let black = palette::resolve_color(PaletteMode::Colors24, "纯黑")
+            .unwrap()
+            .rgb;
+        let white = PaletteMode::Colors24.white_rgb();
+
+        let result = server
+            .inspect_canvas(Parameters(InspectCanvasRequest {
+                x0: None,
+                y0: None,
+                x1: None,
+                y1: None,
+                grid_preview: true,
+            }))
+            .await
+            .unwrap();
+        let image = image::load_from_memory(&response_png(&result))
+            .unwrap()
+            .to_rgb8();
+        // Two 16px cells plus three 1px lines, with the label margins around
+        // the grid: 28px on the left for row numbers, 20px on top for columns.
+        assert_eq!((image.width(), image.height()), (63, 55));
+        let grid = image.get_pixel(28, 20).0;
+        assert_eq!(grid, [0x80, 0x80, 0x80], "grid corner line");
+        for y in 20..55 {
+            assert_eq!(image.get_pixel(45, y).0, grid, "vertical line at (45,{y})");
+        }
+        for x in 28..63 {
+            assert_eq!(
+                image.get_pixel(x, 37).0,
+                grid,
+                "horizontal line at ({x},37)"
+            );
+        }
+        assert_eq!(image.get_pixel(37, 29).0, black, "bead cell fill");
+        assert_eq!(image.get_pixel(54, 46).0, white, "background cell fill");
+        fn inked(image: &image::RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+            (y0..y1).any(|y| {
+                (x0..x1).any(|x| {
+                    let pixel = image.get_pixel(x, y).0;
+                    u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2]) < 480
+                })
+            })
+        }
+        assert!(
+            inked(&image, 0, 0, 63, 20),
+            "no column coordinates above the grid"
+        );
+        assert!(
+            inked(&image, 0, 0, 28, 55),
+            "no row coordinates left of the grid"
+        );
+
+        // A region preview is exactly one labeled cell: absolute coordinates,
+        // 1px lines and the 28/20 label margins.
+        let result = server
+            .inspect_canvas(Parameters(InspectCanvasRequest {
+                x0: Some(0),
+                y0: Some(0),
+                x1: Some(0),
+                y1: Some(0),
+                grid_preview: true,
+            }))
+            .await
+            .unwrap();
+        let image = image::load_from_memory(&response_png(&result))
+            .unwrap()
+            .to_rgb8();
+        assert_eq!((image.width(), image.height()), (46, 38));
+        assert!(
+            inked(&image, 0, 0, 46, 20),
+            "no column coordinate above the region grid"
+        );
+        assert!(
+            inked(&image, 0, 0, 28, 38),
+            "no row coordinate left of the region grid"
+        );
+
+        // The grid preview never reaches the drawing preview or `save_image`.
+        let saved = server
+            .save_image(Parameters(SaveImageRequest {
+                filename: Some("grid".into()),
+                output: ExportOutput::Both,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(saved.is_error, Some(true), "{saved:?}");
+        assert_eq!(
+            fs::read(dir.path().join("grid.png")).unwrap(),
+            frame.encode_png_8x().unwrap()
+        );
+        assert_eq!(
+            fs::read(dir.path().join("grid-pattern.png")).unwrap(),
+            crate::pattern::encode_png(&frame).unwrap()
+        );
+        let drawn = server
+            .draw_pixels(Parameters(DrawPixelsRequest {
+                pixels: "1 1 纯黑".into(),
+                brush: None,
+            }))
+            .await
+            .unwrap();
+        let preview = response_png(&drawn);
+        let after = {
+            let guard = server.canvas.lock().unwrap();
+            guard.as_ref().unwrap().frame()
+        };
+        assert_eq!(preview, after.encode_png_8x().unwrap());
+        let preview = image::load_from_memory(&preview).unwrap();
+        assert_eq!((preview.width(), preview.height()), (16, 16));
     }
 }

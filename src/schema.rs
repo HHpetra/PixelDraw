@@ -74,6 +74,13 @@ pub(crate) struct ListColorsRequest {
     #[serde(default)]
     #[schemars(with = "String", extend("enum" = ["24", "144", "221"]))]
     pub(crate) palette: Option<String>,
+    /// 可选 MARD 色系过滤：`A`、`B`、`C`、`D`、`E`、`F`、`G`、`H`、`M` 之一，忽略首尾空白、大小写不敏感，只列出该色系的颜色（每行为「中文名 色号 #RRGGBB」）；省略则列出全部。非法值（如 `Z`、空串）返回工具错误并列出合法色系。
+    #[serde(default)]
+    #[schemars(
+        with = "String",
+        extend("enum" = ["A", "B", "C", "D", "E", "F", "G", "H", "M"])
+    )]
+    pub(crate) series: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
@@ -264,6 +271,15 @@ pub(crate) struct UndoRequest {
     pub(crate) steps: Option<u32>,
 }
 
+#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RedoRequest {
+    /// 重做步数，必须是大于等于 1 的整数，默认 1。重做最近被 undo 撤回的步骤，一并恢复格子与记住的背景色；超出可用步数时重做全部可用步骤。
+    #[serde(default)]
+    #[schemars(with = "u32", range(min = 1))]
+    pub(crate) steps: Option<u32>,
+}
+
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FloodFillRequest {
@@ -280,6 +296,47 @@ pub(crate) struct FloodFillRequest {
 pub(crate) struct FillBackgroundRequest {
     /// 背景颜色（当前色表的中文名或 MARD 色号）。覆盖整张图纸的每一个格子。
     pub(crate) color: String,
+}
+
+/// The single `replace_color` request and the `draw_batch` `replace_color` op
+/// payload (the op wraps this very struct).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReplaceColorRequest {
+    /// 要替换的源颜色：当前色表的中文名、MARD 色号，或 -（空格，不是 H2 白豆）。只替换该目标的格子，空格与 H2 白豆分开处理
+    pub(crate) from: String,
+    /// 替换成的目标颜色：当前色表的中文名、MARD 色号，或 -（清为空格，不是 H2 白豆）
+    pub(crate) to: String,
+    /// 可选区域起点 X，含端点，可大于 x1，自动归一化。x0/y0/x1/y1 必须 4 个全给或全省略，省略时替换整张图纸
+    #[serde(default)]
+    pub(crate) x0: Option<u32>,
+    /// 可选区域起点 Y。与 x0/x1/y1 同时给出或同时省略
+    #[serde(default)]
+    pub(crate) y0: Option<u32>,
+    /// 可选区域终点 X。与 x0/y0/y1 同时给出或同时省略
+    #[serde(default)]
+    pub(crate) x1: Option<u32>,
+    /// 可选区域终点 Y。与 x0/y0/x1 同时给出或同时省略
+    #[serde(default)]
+    pub(crate) y1: Option<u32>,
+}
+
+/// The single `flip_region` request and the `draw_batch` `flip_region` op
+/// payload (the op wraps this very struct).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FlipRegionRequest {
+    /// 区域起点 X，含端点，可大于 x1，自动归一化；两个端点都必须在图纸内
+    pub(crate) x0: u32,
+    /// 区域起点 Y。空格与豆子一起翻转
+    pub(crate) y0: u32,
+    /// 区域终点 X
+    pub(crate) x1: u32,
+    /// 区域终点 Y
+    pub(crate) y1: u32,
+    /// 翻转轴向：`horizontal` 沿垂直中轴左右翻转、`vertical` 沿水平中轴上下翻转（忽略首尾空白、大小写不敏感）
+    #[schemars(with = "String", extend("enum" = ["horizontal", "vertical"]))]
+    pub(crate) axis: String,
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
@@ -305,6 +362,33 @@ pub(crate) struct RegionRequest {
     /// 目标区域左上角绝对 Y。与 dx/dy 互斥。
     #[serde(default)]
     pub(crate) ty: Option<i32>,
+}
+
+/// The read-only `inspect_canvas` request: an optional inclusive region and the
+/// grid-preview toggle.
+#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InspectCanvasRequest {
+    /// 可选区域起点 X，0 基坐标、含端点。x0/y0/x1/y1 必须 4 个全给或全省略（部分给出报错），省略时只返回整图概览；反序端点自动归一化。范围 0..=127，面积最多 1024 格，超限报错并提示缩小范围
+    #[serde(default)]
+    #[schemars(with = "u32", range(min = 0, max = MAX_SIZE - 1))]
+    pub(crate) x0: Option<u32>,
+    /// 可选区域起点 Y。与 x0/x1/y1 同时给出或同时省略
+    #[serde(default)]
+    #[schemars(with = "u32", range(min = 0, max = MAX_SIZE - 1))]
+    pub(crate) y0: Option<u32>,
+    /// 可选区域终点 X。与 x0/y0/y1 同时给出或同时省略
+    #[serde(default)]
+    #[schemars(with = "u32", range(min = 0, max = MAX_SIZE - 1))]
+    pub(crate) x1: Option<u32>,
+    /// 可选区域终点 Y。与 x0/y0/x1 同时给出或同时省略
+    #[serde(default)]
+    #[schemars(with = "u32", range(min = 0, max = MAX_SIZE - 1))]
+    pub(crate) y1: Option<u32>,
+    /// 是否附加带 1px 细网格线与外围 0 基坐标标注的 PNG 预览，默认 false。给定区域时预览该区域并标注绝对坐标，省略时预览全图；只供查看，不影响普通绘制预览与 save_image 导出
+    #[serde(default)]
+    #[schemars(extend("default" = false))]
+    pub(crate) grid_preview: bool,
 }
 
 /// One drawing step inside `draw_batch`. Discriminated by `type`.
@@ -337,6 +421,10 @@ pub(crate) enum DrawOp {
     FloodFill(FloodFillRequest),
     /// 填充背景：用 color 覆盖每一个格子，强行替换已有内容
     FillBackground(FillBackgroundRequest),
+    /// 无状态换色：把 from 目标的格子整图或区域内替换为 to，不改变记住的背景色
+    ReplaceColor(ReplaceColorRequest),
+    /// 无状态区域镜像：把含端点矩形区域（含空格）沿 axis 指定的中轴原地镜像，不改变记住的背景色
+    FlipRegion(FlipRegionRequest),
     /// 移动区域：源矩形整块搬到目标，源区域改回当前背景色
     MoveRegion(RegionRequest),
     /// 复制区域：源矩形整块覆盖目标，源区域保留
@@ -1100,8 +1188,12 @@ mod tests {
         );
         assert_strict::<ListColorsRequest>(
             "list_colors",
-            r#"{"palette":"144"}"#,
-            &[r#"{"mode":"24"}"#, r#"{"format":"hex"}"#],
+            r#"{"palette":"144","series":"A"}"#,
+            &[
+                r#"{"mode":"24"}"#,
+                r#"{"format":"hex"}"#,
+                r#"{"series":"A","serie":"A"}"#,
+            ],
         );
         assert_strict::<DrawPixelsRequest>(
             "draw_pixels",
@@ -1180,6 +1272,11 @@ mod tests {
             r#"{"steps":1}"#,
             &[r#"{"count":1}"#, r#"{"format":"png"}"#],
         );
+        assert_strict::<RedoRequest>(
+            "redo",
+            r#"{"steps":1}"#,
+            &[r#"{"count":1}"#, r#"{"format":"png"}"#],
+        );
         assert_strict::<FloodFillRequest>(
             "flood_fill",
             r#"{"x":0,"y":0,"color":"纯黑"}"#,
@@ -1196,6 +1293,23 @@ mod tests {
                 r#"{"colour":"纯黑"}"#,
             ],
         );
+        assert_strict::<ReplaceColorRequest>(
+            "replace_color",
+            r#"{"from":"正红","to":"-","x0":0,"y0":0,"x1":1,"y1":1}"#,
+            &[
+                r#"{"from":"正红","to":"-","src":"正红"}"#,
+                r#"{"from":"正红","to":"-","region":{"x0":0}}"#,
+                r#"{"from":"正红","to":"-","brush":1}"#,
+            ],
+        );
+        assert_strict::<FlipRegionRequest>(
+            "flip_region",
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal"}"#,
+            &[
+                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","brush":1}"#,
+                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","direction":"left"}"#,
+            ],
+        );
         assert_strict::<RegionRequest>(
             "move_region",
             r#"{"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0}"#,
@@ -1208,6 +1322,14 @@ mod tests {
             "copy_region",
             r#"{"x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2}"#,
             &[r#"{"x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2,"offset_x":1}"#],
+        );
+        assert_strict::<InspectCanvasRequest>(
+            "inspect_canvas",
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"grid_preview":true}"#,
+            &[
+                r#"{"x0":0,"grid":true}"#,
+                r#"{"grid_preview":true,"preview":true}"#,
+            ],
         );
         assert_strict::<SaveImageRequest>(
             "save_image",
@@ -1229,6 +1351,384 @@ mod tests {
         );
     }
 
+    /// #46: `ListColorsRequest` declares the optional `series` filter with a
+    /// Chinese field description and the nine legal MARD series letters, keeps
+    /// `deny_unknown_fields`, and still rejects a typo such as `serie`.
+    #[test]
+    fn list_colors_declares_the_series_filter() {
+        let request: ListColorsRequest =
+            serde_json::from_str(r#"{"palette":"144","series":"A"}"#).unwrap();
+        assert_eq!(request.palette.as_deref(), Some("144"));
+        assert_eq!(request.series.as_deref(), Some("A"));
+        let request: ListColorsRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(request.palette.is_none());
+        assert!(request.series.is_none());
+        for json in [
+            r#"{"series":"A","serie":"A"}"#,
+            r#"{"series":"A","format":"hex"}"#,
+            r#"{"series":"M","color_series":"M"}"#,
+        ] {
+            let err = serde_json::from_str::<ListColorsRequest>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unknown field"), "{json}: {err}");
+        }
+
+        let schema = serde_json::to_value(schemars::schema_for!(ListColorsRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let series = &schema["properties"]["series"];
+        assert_eq!(series["type"], "string", "{series}");
+        assert_eq!(
+            series["enum"],
+            serde_json::json!(["A", "B", "C", "D", "E", "F", "G", "H", "M"]),
+            "{series}"
+        );
+        let description = series["description"].as_str().unwrap_or_default();
+        assert!(!description.is_empty(), "{series}");
+        assert!(
+            description
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "{description}"
+        );
+    }
+
+    /// #47: `RedoRequest` mirrors `UndoRequest`: optional `steps` declared as an
+    /// integer `>= 1` with a Chinese field description, `deny_unknown_fields`
+    /// kept, and a typo such as `count` rejected.
+    #[test]
+    fn redo_declares_the_steps_bound() {
+        let request: RedoRequest = serde_json::from_str(r#"{"steps":2}"#).unwrap();
+        assert_eq!(request.steps, Some(2));
+        let request: RedoRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(request.steps, None);
+        for json in [r#"{"steps":1,"count":1}"#, r#"{"steps":1,"format":"png"}"#] {
+            let err = serde_json::from_str::<RedoRequest>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unknown field"), "{json}: {err}");
+        }
+
+        let schema = serde_json::to_value(schemars::schema_for!(RedoRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let steps = &schema["properties"]["steps"];
+        assert_eq!(steps["type"], "integer", "{steps}");
+        assert_eq!(steps["minimum"], 1, "{steps}");
+        assert!(steps.get("maximum").is_none(), "{steps}");
+        let description = steps["description"].as_str().unwrap_or_default();
+        assert!(!description.is_empty(), "{steps}");
+        assert!(
+            description
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "{description}"
+        );
+    }
+
+    /// #48: `ReplaceColorRequest` takes required `from` / `to` color strings —
+    /// a Chinese name, a MARD code or `-` — plus the optional inclusive region
+    /// whose four coordinates are all-or-none at runtime. It keeps
+    /// `deny_unknown_fields`, and the JSON Schema publishes Chinese field
+    /// descriptions with `from` / `to` required and every coordinate optional.
+    #[test]
+    fn replace_color_declares_from_to_and_the_optional_region() {
+        let request: ReplaceColorRequest =
+            serde_json::from_str(r#"{"from":"正红","to":"-","x0":0,"y0":1,"x1":2,"y1":3}"#)
+                .unwrap();
+        assert_eq!(request.from, "正红");
+        assert_eq!(request.to, "-");
+        assert_eq!(
+            (request.x0, request.y0, request.x1, request.y1),
+            (Some(0), Some(1), Some(2), Some(3))
+        );
+        let request: ReplaceColorRequest =
+            serde_json::from_str(r#"{"from":"-","to":"纯黑"}"#).unwrap();
+        assert_eq!(
+            (request.x0, request.y0, request.x1, request.y1),
+            (None, None, None, None)
+        );
+        for json in [
+            r#"{"from":"正红"}"#,
+            r#"{"to":"纯黑"}"#,
+            r#"{}"#,
+            r#"{"from":"正红","to":"纯黑","x0":-1}"#,
+            r#"{"from":"正红","to":"纯黑","x0":1.5}"#,
+            r#"{"from":"正红","to":"纯黑","y1":"2"}"#,
+            r#"{"from":1,"to":"纯黑"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ReplaceColorRequest>(json).is_err(),
+                "{json}"
+            );
+        }
+
+        let schema = serde_json::to_value(schemars::schema_for!(ReplaceColorRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let required = schema["required"].as_array().expect("required");
+        for name in ["from", "to", "x0", "y0", "x1", "y1"] {
+            let field = &schema["properties"][name];
+            let description = field["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{name}: {field}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{name}: {description}"
+            );
+            if name == "from" || name == "to" {
+                assert_eq!(field["type"], "string", "{name}: {field}");
+                assert!(required.iter().any(|item| item == name), "{required:?}");
+            } else {
+                assert!(
+                    required.iter().all(|item| item != name),
+                    "{name} must stay optional: {required:?}"
+                );
+                // Plain `Option<u32>`, the same shape as the transplant
+                // addressing fields: an optional JSON integer coordinate.
+                assert_eq!(
+                    field["type"],
+                    serde_json::json!(["integer", "null"]),
+                    "{name}: {field}"
+                );
+            }
+        }
+    }
+
+    /// #48: the `draw_batch` `replace_color` op wraps the single-tool request
+    /// struct — same fields, same strict unknown-field rejection with the same
+    /// error text — and the JSON Schema variant carries the same per-field
+    /// Chinese descriptions under the `replace_color` discriminator.
+    #[test]
+    fn replace_color_op_reuses_the_request_struct_with_matching_errors() {
+        let op: DrawOp = serde_json::from_str(
+            r#"{"type":"replace_color","from":"正红","to":"-","x0":1,"y0":0,"x1":0,"y1":2}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::ReplaceColor(ReplaceColorRequest {
+                ref from,
+                ref to,
+                x0: Some(1),
+                y0: Some(0),
+                x1: Some(0),
+                y1: Some(2),
+            }) if from == "正红" && to == "-"
+        ));
+
+        let single = serde_json::from_value::<ReplaceColorRequest>(serde_json::json!({
+            "from": "正红", "to": "纯黑", "brush": 1
+        }))
+        .unwrap_err()
+        .to_string();
+        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "replace_color", "from": "正红", "to": "纯黑", "brush": 1
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(single.contains("unknown field"), "{single}");
+        assert_eq!(batch, single);
+
+        let request = serde_json::to_value(schemars::schema_for!(ReplaceColorRequest)).unwrap();
+        let op = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
+        let owner = find_properties_with(&op, "from").expect("replace_color op");
+        assert_eq!(
+            owner["properties"]["type"]["const"], "replace_color",
+            "{owner}"
+        );
+        for name in ["from", "to", "x0", "y0", "x1", "y1"] {
+            assert_eq!(
+                owner["properties"][name]["description"],
+                request["properties"][name]["description"],
+                "{name}"
+            );
+        }
+    }
+
+    /// #49: `FlipRegionRequest` takes the four required inclusive region
+    /// coordinates plus a required `axis` limited to the two mirror spellings.
+    /// It keeps `deny_unknown_fields`, and the JSON Schema publishes Chinese
+    /// field descriptions with every field required and the `axis` enum.
+    #[test]
+    fn flip_region_declares_the_region_and_the_axis_enum() {
+        let request: FlipRegionRequest =
+            serde_json::from_str(r#"{"x0":3,"y0":1,"x1":0,"y1":2,"axis":"horizontal"}"#).unwrap();
+        assert_eq!(
+            (request.x0, request.y0, request.x1, request.y1),
+            (3, 1, 0, 2)
+        );
+        assert_eq!(request.axis, "horizontal");
+        let request: FlipRegionRequest =
+            serde_json::from_str(r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"vertical"}"#).unwrap();
+        assert_eq!(request.axis, "vertical");
+        for json in [
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1}"#,
+            r#"{"x0":0,"y0":0,"x1":1,"axis":"horizontal"}"#,
+            r#"{}"#,
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":5}"#,
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":null}"#,
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":["horizontal"]}"#,
+            r#"{"x0":-1,"y0":0,"x1":1,"y1":1,"axis":"horizontal"}"#,
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1.5,"axis":"horizontal"}"#,
+            r#"{"x0":0,"y0":0,"x1":1,"y1":"1","axis":"horizontal"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<FlipRegionRequest>(json).is_err(),
+                "{json}"
+            );
+        }
+
+        let schema = serde_json::to_value(schemars::schema_for!(FlipRegionRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let required = schema["required"].as_array().expect("required");
+        for name in ["x0", "y0", "x1", "y1", "axis"] {
+            let field = &schema["properties"][name];
+            let description = field["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{name}: {field}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{name}: {description}"
+            );
+            assert!(
+                required.iter().any(|item| item == name),
+                "{name} must be required: {required:?}"
+            );
+        }
+        for name in ["x0", "y0", "x1", "y1"] {
+            let field = &schema["properties"][name];
+            assert_eq!(field["type"], "integer", "{name}: {field}");
+        }
+        let axis = &schema["properties"]["axis"];
+        assert_eq!(axis["type"], "string", "{axis}");
+        assert_eq!(
+            axis["enum"],
+            serde_json::json!(["horizontal", "vertical"]),
+            "{axis}"
+        );
+    }
+
+    /// #49: the `draw_batch` `flip_region` op wraps the single-tool request
+    /// struct — same fields, same strict unknown-field rejection with the same
+    /// error text — and the JSON Schema variant carries the same per-field
+    /// Chinese descriptions and `axis` enum under the `flip_region`
+    /// discriminator.
+    #[test]
+    fn flip_region_op_reuses_the_request_struct_with_matching_errors() {
+        let op: DrawOp = serde_json::from_str(
+            r#"{"type":"flip_region","x0":2,"y0":0,"x1":0,"y1":1,"axis":"vertical"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::FlipRegion(FlipRegionRequest {
+                x0: 2,
+                y0: 0,
+                x1: 0,
+                y1: 1,
+                ref axis,
+            }) if axis == "vertical"
+        ));
+
+        let single = serde_json::from_value::<FlipRegionRequest>(serde_json::json!({
+            "x0": 0, "y0": 0, "x1": 1, "y1": 1, "axis": "horizontal", "brush": 1
+        }))
+        .unwrap_err()
+        .to_string();
+        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "flip_region", "x0": 0, "y0": 0, "x1": 1, "y1": 1, "axis": "horizontal", "brush": 1
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(single.contains("unknown field"), "{single}");
+        assert_eq!(batch, single);
+
+        let request = serde_json::to_value(schemars::schema_for!(FlipRegionRequest)).unwrap();
+        let op = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
+        let owner = find_properties_with(&op, "axis").expect("flip_region op");
+        assert_eq!(
+            owner["properties"]["type"]["const"], "flip_region",
+            "{owner}"
+        );
+        for name in ["x0", "y0", "x1", "y1", "axis"] {
+            assert_eq!(
+                owner["properties"][name]["description"],
+                request["properties"][name]["description"],
+                "{name}"
+            );
+        }
+        assert_eq!(
+            owner["properties"]["axis"]["enum"],
+            serde_json::json!(["horizontal", "vertical"]),
+            "{owner}"
+        );
+    }
+
+    /// #50: `InspectCanvasRequest` takes the optional all-or-none region and
+    /// the `grid_preview` toggle (default `false`), keeps
+    /// `deny_unknown_fields`, and the JSON Schema publishes Chinese field
+    /// descriptions with 0..=127 region coordinates and the boolean default.
+    #[test]
+    fn inspect_canvas_declares_the_optional_region_and_grid_preview() {
+        let request: InspectCanvasRequest =
+            serde_json::from_str(r#"{"x0":0,"y0":1,"x1":2,"y1":3,"grid_preview":true}"#).unwrap();
+        assert_eq!(
+            (request.x0, request.y0, request.x1, request.y1),
+            (Some(0), Some(1), Some(2), Some(3))
+        );
+        assert!(request.grid_preview);
+        let request: InspectCanvasRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(
+            (request.x0, request.y0, request.x1, request.y1),
+            (None, None, None, None)
+        );
+        assert!(!request.grid_preview);
+        for json in [
+            r#"{"x0":0,"left":0}"#,
+            r#"{"grid_preview":true,"preview":true}"#,
+            r#"{"grid":true}"#,
+        ] {
+            let err = serde_json::from_str::<InspectCanvasRequest>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unknown field"), "{json}: {err}");
+        }
+
+        let schema = serde_json::to_value(schemars::schema_for!(InspectCanvasRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let required = schema.get("required").and_then(|value| value.as_array());
+        assert!(
+            required.is_none_or(Vec::is_empty),
+            "every inspect_canvas field is optional: {schema}"
+        );
+        for name in ["x0", "y0", "x1", "y1"] {
+            let field = &schema["properties"][name];
+            assert_eq!(field["type"], "integer", "{name}: {field}");
+            assert_eq!(field["minimum"], 0, "{name}: {field}");
+            assert_eq!(field["maximum"], 127, "{name}: {field}");
+            let description = field["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{name}: {field}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{description}"
+            );
+        }
+        let grid = &schema["properties"]["grid_preview"];
+        assert_eq!(grid["type"], "boolean", "{grid}");
+        assert_eq!(grid["default"], false, "{grid}");
+        let description = grid["description"].as_str().unwrap_or_default();
+        assert!(!description.is_empty(), "{grid}");
+        assert!(
+            description
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "{description}"
+        );
+    }
+
     /// Every `draw_batch` op payload rejects unknown fields exactly like its
     /// single-tool request, including the retired circle/ellipse parameters,
     /// while the diamond half-axes `rx`/`ry` stay legal on `diamond`.
@@ -1247,6 +1747,10 @@ mod tests {
             r#"{"type":"move_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0}"#,
             r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2}"#,
             r#"{"type":"pixels","pixels":"0 0 纯黑"}"#,
+            r#"{"type":"replace_color","from":"正红","to":"-"}"#,
+            r#"{"type":"replace_color","from":"-","to":"纯黑","x0":0,"y0":0,"x1":1,"y1":1}"#,
+            r#"{"type":"flip_region","x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal"}"#,
+            r#"{"type":"flip_region","x0":1,"y0":1,"x1":0,"y1":0,"axis":"vertical"}"#,
             r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"纯黑"}"#,
         ];
         for json in valid {
@@ -1265,6 +1769,10 @@ mod tests {
             r#"{"type":"move_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}"#,
             r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2,"offset_x":1}"#,
             r#"{"type":"pixels","pixels":"0 0 纯黑","width":2}"#,
+            r#"{"type":"replace_color","from":"正红","to":"纯黑","tolerance":2}"#,
+            r#"{"type":"replace_color","from":"正红","to":"纯黑","colour":"纯黑"}"#,
+            r#"{"type":"flip_region","x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","brush":1}"#,
+            r#"{"type":"flip_region","x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","direction":"left"}"#,
             r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"纯黑","brush":1}"#,
             // Retired circle parameters: the whole batch is rejected.
             r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"cx":0}"#,
@@ -1376,7 +1884,7 @@ mod tests {
     fn draw_batch_schema_describes_every_operation_field() {
         let schema = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
         let variants = schema["oneOf"].as_array().expect("oneOf variants");
-        assert_eq!(variants.len(), 13, "{schema}");
+        assert_eq!(variants.len(), 15, "{schema}");
         let mut tags = Vec::new();
         for variant in variants {
             let description = variant["description"].as_str().unwrap_or_default();
@@ -1403,12 +1911,14 @@ mod tests {
                 "diamond",
                 "ellipse",
                 "fill_background",
+                "flip_region",
                 "flood_fill",
                 "line",
                 "motif",
                 "move_region",
                 "pixels",
                 "rect",
+                "replace_color",
                 "triangle",
             ]
         );
@@ -1513,6 +2023,11 @@ mod tests {
 
         let undo = serde_json::to_value(schemars::schema_for!(UndoRequest)).unwrap();
         let steps = &undo["properties"]["steps"];
+        assert_eq!(steps["type"], "integer", "{steps}");
+        assert_eq!(steps["minimum"], 1, "{steps}");
+        assert!(steps.get("maximum").is_none(), "{steps}");
+        let redo = serde_json::to_value(schemars::schema_for!(RedoRequest)).unwrap();
+        let steps = &redo["properties"]["steps"];
         assert_eq!(steps["type"], "integer", "{steps}");
         assert_eq!(steps["minimum"], 1, "{steps}");
         assert!(steps.get("maximum").is_none(), "{steps}");

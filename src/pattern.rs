@@ -52,6 +52,17 @@ const LEGEND_LINE_HEIGHT: f32 = 1.15;
 /// Smallest font size the sheet considers legible; `draw_text` refuses to paint
 /// below it, so fitting returns `None` instead of forcing a size back up.
 const MIN_READABLE_PX: f32 = 4.0;
+/// Read-only `inspect_canvas` grid preview: one cell block per grid cell, 1px
+/// lines on every cell boundary and 0-based coordinate labels outside the grid.
+const GRID_CELL_PX: u32 = 16;
+const GRID_LINE_RGB: [u8; 3] = [0x80, 0x80, 0x80];
+const GRID_LABEL_PX: f32 = 9.0;
+/// Label margins around the grid: row numbers right-aligned on the left, column
+/// numbers centered above their cells.
+const GRID_TOP_MARGIN: u32 = 20;
+const GRID_LEFT_MARGIN: u32 = 28;
+const GRID_LABEL_GAP: u32 = 4;
+const GRID_BASELINE_GAP: u32 = 6;
 
 pub fn counts(frame: &CanvasFrame) -> BTreeMap<&'static str, usize> {
     let mut counts = BTreeMap::new();
@@ -298,6 +309,123 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
     let mut bytes = Cursor::new(Vec::new());
     DynamicImage::ImageRgb8(image).write_to(&mut bytes, ImageFormat::Png)?;
     Ok(bytes.into_inner())
+}
+
+/// Render the read-only `inspect_canvas` grid preview for `bounds`
+/// (`[x0, y0, x1, y1]`, inclusive and normalized): one cell block per grid cell
+/// in its bead RGB, 1px grid lines on every cell boundary and 0-based absolute
+/// coordinate labels outside the grid.
+///
+/// A viewer aid only, per the tool's contract: the sheet layout and
+/// [`encode_png`] are untouched, so `save_image` and the drawing previews keep
+/// their grid-free output. Cell labels reuse the sheet's embedded font and its
+/// read-only text rendering; nothing here reads or writes canvas state.
+pub fn encode_grid_preview(
+    frame: &CanvasFrame,
+    bounds: [u32; 4],
+) -> Result<Vec<u8>, image::ImageError> {
+    let [x0, y0, x1, y1] = bounds;
+    let span_x = x1 - x0 + 1;
+    let span_y = y1 - y0 + 1;
+    let pitch = GRID_CELL_PX + 1;
+    let grid_w = span_x * pitch + 1;
+    let grid_h = span_y * pitch + 1;
+    let mut image = RgbImage::from_pixel(
+        GRID_LEFT_MARGIN + grid_w,
+        GRID_TOP_MARGIN + grid_h,
+        Rgb(PAGE_RGB),
+    );
+    let frame_w = frame.width();
+    for row in 0..span_y {
+        for col in 0..span_x {
+            let index = ((y0 + row) * frame_w + (x0 + col)) as usize;
+            let rgb = frame.rgb_at(index).unwrap_or(PAGE_RGB);
+            let bx = GRID_LEFT_MARGIN + 1 + col * pitch;
+            let by = GRID_TOP_MARGIN + 1 + row * pitch;
+            fill_rect(
+                &mut image,
+                bx,
+                by,
+                bx + GRID_CELL_PX,
+                by + GRID_CELL_PX,
+                rgb,
+            );
+        }
+    }
+    // 1px lines on every cell boundary, the outer frame included.
+    for col in 0..=span_x {
+        let x = GRID_LEFT_MARGIN + col * pitch;
+        fill_rect(
+            &mut image,
+            x,
+            GRID_TOP_MARGIN,
+            x + 1,
+            GRID_TOP_MARGIN + grid_h,
+            GRID_LINE_RGB,
+        );
+    }
+    for row in 0..=span_y {
+        let y = GRID_TOP_MARGIN + row * pitch;
+        fill_rect(
+            &mut image,
+            GRID_LEFT_MARGIN,
+            y,
+            GRID_LEFT_MARGIN + grid_w,
+            y + 1,
+            GRID_LINE_RGB,
+        );
+    }
+    // 0-based absolute coordinates around the outside of the grid.
+    let font = sheet_font();
+    let mut glyphs = GlyphCache::default();
+    for col in 0..span_x {
+        let text = (x0 + col).to_string();
+        let Some(px) = fit_text_px(
+            font,
+            &text,
+            GRID_LABEL_PX,
+            GRID_CELL_PX as f32,
+            MIN_READABLE_PX,
+        ) else {
+            continue;
+        };
+        let width = measure_text(font, &text, px);
+        let cx = (GRID_LEFT_MARGIN + 1 + col * pitch) as f32 + GRID_CELL_PX as f32 * 0.5;
+        draw_text(
+            &mut image,
+            font,
+            &mut glyphs,
+            &text,
+            cx - width * 0.5,
+            (GRID_TOP_MARGIN - GRID_BASELINE_GAP) as f32,
+            px,
+            INK_RGB,
+            false,
+        );
+    }
+    for row in 0..span_y {
+        let text = (y0 + row).to_string();
+        let max_w = GRID_LEFT_MARGIN as f32 - GRID_LABEL_GAP as f32;
+        let Some(px) = fit_text_px(font, &text, GRID_LABEL_PX, max_w, MIN_READABLE_PX) else {
+            continue;
+        };
+        let width = measure_text(font, &text, px);
+        let cy = (GRID_TOP_MARGIN + 1 + row * pitch) as f32 + GRID_CELL_PX as f32 * 0.5;
+        draw_text(
+            &mut image,
+            font,
+            &mut glyphs,
+            &text,
+            max_w - width,
+            cy + px * 0.35,
+            px,
+            INK_RGB,
+            false,
+        );
+    }
+    let mut buf = Vec::new();
+    DynamicImage::ImageRgb8(image).write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)?;
+    Ok(buf)
 }
 
 /// Everything the renderer needs, measured and solved once: the header text,
