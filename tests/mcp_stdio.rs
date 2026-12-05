@@ -1059,8 +1059,8 @@ fn stdio_save_image_reports_the_summary_stats_and_low_frequency_reference() {
     );
 }
 
-/// #58 (T3): the `create_canvas` / `draw_batch` descriptions and the server
-/// instructions document the new `ops` / `preview` parameters minimally and
+/// #58 (T3) / #75 (T3): the `create_canvas` / `draw_batch` descriptions and the
+/// server instructions document the `ops` / `preview` parameters minimally and
 /// accurately — including the `pixel` / `grid` / `none` values — and the
 /// `create_canvas` description no longer promises a PNG in every case.
 #[test]
@@ -1854,11 +1854,12 @@ fn stdio_fully_clipped_steps_warn_and_skip_undo() {
     assert!(tool_failed(&empty_undo), "{empty_undo}");
 }
 
-/// #59 (T4): the `draw_batch` description and the server instructions document
-/// the unified geometry contract — the diamond's top-left bounding box, the
-/// bounded signed coordinates with clipping and whole-call rejection, `-`
+/// #59 (T4) / #75 (T3): the `draw_batch` description and the server instructions
+/// document the unified geometry contract — the diamond's top-left bounding box,
+/// the bounded signed coordinates with clipping and whole-call rejection, `-`
 /// hollowing and the fully clipped warning — and no retired diamond wording
-/// survives.
+/// survives. The slim instructions defer the per-op geometry detail to the
+/// `draw_batch` description above and only keep the errata out.
 #[test]
 fn stdio_tool_descriptions_document_the_unified_geometry_contract() {
     let output = tempfile::tempdir().expect("output directory");
@@ -1892,12 +1893,9 @@ fn stdio_tool_descriptions_document_the_unified_geometry_contract() {
     }
 
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["外接矩形", "-128", "256", "格心", "空格"] {
-        assert!(
-            instructions.contains(phrase),
-            "{phrase} missing from: {instructions}"
-        );
-    }
+    // #75 (T3): the slim instructions point at the tool descriptions instead
+    // of repeating the geometry contract — the retired diamond wording must be
+    // gone from them either way.
     for retired in ["半轴", "中心格", "总是奇数"] {
         assert!(
             !instructions.contains(retired),
@@ -2973,31 +2971,44 @@ fn stdio_mirror_and_outline_ops_run_end_to_end() {
 
     // The tool docs describe both ops: the mirror-copy wording keeps the source
     // (never an in-place flip), and the outline documents connectivity,
-    // background and the one-cell ring.
+    // background and the one-cell ring. #75 (T3): the slim `create_canvas`
+    // description names the ops and defers the contract to `draw_batch`.
     let listed = process.request(8, "tools/list", json!({}));
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "mirror",
+        "镜像复制",
+        "轴线另一侧",
+        "源区域保留",
+        "skip_empty",
+        "center",
+        "outline",
+        "connectivity",
+        "background",
+        "1 格宽",
+        "symmetry",
+    ] {
+        assert!(
+            batch.contains(phrase),
+            "{phrase} missing from draw_batch: {batch}"
+        );
+    }
+    let create = tool(&listed, "create_canvas")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in ["18 种操作", "mirror", "outline"] {
+        assert!(
+            create.contains(phrase),
+            "{phrase} missing from create_canvas: {create}"
+        );
+    }
     for name in ["create_canvas", "draw_batch"] {
         let description = tool(&listed, name)["description"]
             .as_str()
             .unwrap_or_default();
-        for phrase in [
-            "18 种操作",
-            "mirror",
-            "镜像复制",
-            "轴线另一侧",
-            "源区域保留",
-            "skip_empty",
-            "center",
-            "outline",
-            "connectivity",
-            "background",
-            "1 格宽",
-            "symmetry",
-        ] {
-            assert!(
-                description.contains(phrase),
-                "{phrase} missing from {name}: {description}"
-            );
-        }
         assert!(
             !description.contains("原地翻转"),
             "{name} must not describe mirror as an in-place flip: {description}"
@@ -3021,18 +3032,9 @@ fn stdio_mirror_and_outline_ops_run_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in [
-        "18 种操作",
-        "mirror",
-        "镜像复制",
-        "轴线另一侧",
-        "skip_empty",
-        "outline",
-        "connectivity",
-        "background",
-        "1 格宽",
-        "symmetry",
-    ] {
+    // #75 (T3): the slim instructions name both ops in the eighteen-op list and
+    // leave the contract detail to the `draw_batch` description asserted above.
+    for phrase in ["18 种操作", "mirror", "outline", "symmetry"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3191,15 +3193,10 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
             "clientInfo": {"name": "grid-doc-test", "version": "1"}
         }),
     );
+    // #75 (T3): the slim instructions keep the `grid` disambiguation and leave
+    // the budget numbers to the `draw_batch` description asserted above.
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in [
-        "18 种操作",
-        "字符点阵",
-        "legend",
-        "16384",
-        "互不相干",
-        "symmetry",
-    ] {
+    for phrase in ["18 种操作", "字符点阵", "legend", "互不相干", "symmetry"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3413,33 +3410,42 @@ fn stdio_sprite_templates_validate_at_request_level_and_never_cross_calls() {
     assert_eq!(tool_png(&still), initial_png);
 
     // The docs describe the request-scoped templates, the fixed transform
-    // order and the shared budget.
+    // order and the shared budget. #75 (T3): the slim `create_canvas`
+    // description names the template parameters and defers the transform
+    // contract to `draw_batch`.
     let listed = process.request(10, "tools/list", json!({}));
-    for name in ["create_canvas", "draw_batch"] {
-        let description = tool(&listed, name)["description"]
-            .as_str()
-            .unwrap_or_default();
-        for phrase in [
-            "18 种操作",
-            "sprite",
-            "sprites",
-            "模板",
-            "64",
-            "rotate",
-            "顺时针",
-            "flip_x",
-            "scale",
-            "legend",
-            "不跨调用",
-            "- 清为空格",
-            "不是 H2 白豆",
-            "65536",
-        ] {
-            assert!(
-                description.contains(phrase),
-                "{phrase} missing from {name}: {description}"
-            );
-        }
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "sprite",
+        "sprites",
+        "模板",
+        "64",
+        "rotate",
+        "顺时针",
+        "flip_x",
+        "scale",
+        "legend",
+        "不跨调用",
+        "- 清为空格",
+        "不是 H2 白豆",
+        "65536",
+    ] {
+        assert!(
+            batch.contains(phrase),
+            "{phrase} missing from draw_batch: {batch}"
+        );
+    }
+    let create = tool(&listed, "create_canvas")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in ["18 种操作", "sprite", "sprites", "模板"] {
+        assert!(
+            create.contains(phrase),
+            "{phrase} missing from create_canvas: {create}"
+        );
     }
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
@@ -3459,15 +3465,9 @@ fn stdio_sprite_templates_validate_at_request_level_and_never_cross_calls() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in [
-        "18 种操作",
-        "sprite",
-        "sprites",
-        "rotate",
-        "顺时针",
-        "不跨调用",
-        "64",
-    ] {
+    // #75 (T3): the slim instructions name the templates in the workflow and
+    // leave the transform order to the `draw_batch` description asserted above.
+    for phrase in ["18 种操作", "sprite", "sprites", "模板"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3669,14 +3669,9 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in [
-        "18 种操作",
-        "polygon",
-        "3 到 1024",
-        "奇偶",
-        "闭合",
-        "symmetry",
-    ] {
+    // #75 (T3): the slim instructions steer the flat-fill use of `polygon` and
+    // leave the vertex rules to the `draw_batch` description asserted above.
+    for phrase in ["18 种操作", "polygon", "闭合", "symmetry"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3851,13 +3846,10 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in [
-        "18 种操作",
-        "rounded_rect",
-        "钳位",
-        "radius 为 0",
-        "symmetry",
-    ] {
+    // #75 (T3): the slim instructions steer the flat-fill use of
+    // `rounded_rect` and leave the radius rules to the `draw_batch` description
+    // asserted above.
+    for phrase in ["18 种操作", "rounded_rect", "symmetry"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3941,16 +3933,27 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
         assert!(!copy.contains(name), "{name} still mentioned in: {copy}");
     }
 
-    // #70 (T7): the kept surface stays documented — the symmetric scope and
-    // its sub-operation rules are named, and no out-of-scope drawing ability
-    // (gradient / dither / pixel text) is ever promised.
+    // #70 (T7) / #75 (T3): the kept surface stays documented — the symmetric
+    // scope and its sub-operation rules are named, and no out-of-scope drawing
+    // ability (gradient / dithering / pixel text) is ever promised. Dithering
+    // may only appear as the flat-shading prohibition 「避免抖动」.
     for phrase in ["symmetry", "axis", "center_x", "嵌套不超过 2 层"] {
         assert!(copy.contains(phrase), "{phrase} missing from: {copy}");
     }
-    for out_of_scope in ["gradient", "dither", "渐变", "抖动", "像素文字"] {
+    for out_of_scope in ["gradient", "dither", "渐变", "像素文字"] {
         assert!(
             !copy.contains(out_of_scope),
             "{out_of_scope} promised in: {copy}"
+        );
+    }
+    assert!(
+        copy.contains("避免抖动"),
+        "flat-shading prohibition missing from: {copy}"
+    );
+    for (start, _) in copy.match_indices("抖动") {
+        assert!(
+            copy[..start].ends_with("避免"),
+            "dithering promised instead of avoided in: {copy}"
         );
     }
 
@@ -5914,11 +5917,11 @@ fn stdio_replace_color_map_replaces_in_one_pass_and_rejects_conflicts() {
     assert_eq!(tool_png(&still), replaced_png);
 }
 
-/// #60 (T5): the `draw_batch` description and the server instructions document
-/// the unified pixels/copy/replace contract — the down-right clipped brush
-/// footprint with no grid alignment, `skip_empty`'s two behaviours and the
-/// mutually exclusive `from`/`to` vs `map` forms — and the retired
-/// grid-alignment wording is gone.
+/// #60 (T5) / #75 (T3): the `draw_batch` description documents the unified
+/// pixels/copy/replace contract — the down-right clipped brush footprint with
+/// no grid alignment, `skip_empty`'s two behaviours and the mutually exclusive
+/// `from`/`to` vs `map` forms — and the retired grid-alignment wording is gone
+/// from the descriptions and the slim instructions alike.
 #[test]
 fn stdio_tool_descriptions_document_skip_empty_map_and_the_pixels_contract() {
     let output = tempfile::tempdir().expect("output directory");
@@ -5947,13 +5950,9 @@ fn stdio_tool_descriptions_document_skip_empty_map_and_the_pixels_contract() {
     for phrase in ["skip_empty", "map", "互斥", "不串色", "向右下", "透明叠加"] {
         assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
     }
+    // #75 (T3): the slim instructions defer the pixels/copy/replace contract to
+    // the `draw_batch` description asserted above.
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["skip_empty", "map", "互斥", "不串色"] {
-        assert!(
-            instructions.contains(phrase),
-            "{phrase} missing from: {instructions}"
-        );
-    }
     // The retired thick-brush alignment rule and the retired destination
     // rejection are gone from both documents.
     for retired in ["必须是 N 的倍数", "或目标越界整次拒绝"] {
@@ -6005,13 +6004,13 @@ fn stdio_undo_description_and_instructions_document_the_16_step_limit() {
     }
 }
 
-/// #62 (T7): the `save_image` description and the server instructions document
-/// the `return_preview` rules — `pixel` (the default) attaches only the light
-/// 8x pixel-art PNG and never the pattern sheet, `none` attaches no PNG at
-/// all, `all` attaches every exported PNG — and the `draw_batch` description
-/// and instructions keep documenting the aggregated pre-validation (at most
-/// the first 10 step-numbered errors) and the closest-candidate suggestions
-/// next to the embedded canvas summary.
+/// #62 (T7) / #75 (T3): the `save_image` description documents the
+/// `return_preview` rules — `pixel` (the default) attaches only the light 8x
+/// pixel-art PNG and never the pattern sheet, `none` attaches no PNG at all,
+/// `all` attaches every exported PNG — and the `draw_batch` description keeps
+/// documenting the aggregated pre-validation (at most the first 10
+/// step-numbered errors) and the closest-candidate suggestions next to the
+/// embedded canvas summary; the slim instructions only keep the export step.
 #[test]
 fn stdio_tool_descriptions_document_the_export_preview_and_batch_diagnostics() {
     let output = tempfile::tempdir().expect("output directory");
@@ -6046,7 +6045,9 @@ fn stdio_tool_descriptions_document_the_export_preview_and_batch_diagnostics() {
     ] {
         assert!(save.contains(phrase), "{phrase} missing from: {save}");
     }
-    for phrase in ["return_preview", "只附带 1 张 8 倍像素画", "不附带任何 PNG"] {
+    // #75 (T3): the slim instructions keep the export step in the workflow and
+    // leave the `return_preview` matrix to the `save_image` description.
+    for phrase in ["save_image", "导出"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -6056,12 +6057,10 @@ fn stdio_tool_descriptions_document_the_export_preview_and_batch_diagnostics() {
     let batch = tool(&listed, "draw_batch")["description"]
         .as_str()
         .unwrap_or_default();
+    // #75 (T3): the aggregated pre-validation stays documented on `draw_batch`
+    // and is no longer repeated in the instructions.
     for phrase in ["预校验", "前 10 条", "最接近的候选", "画布摘要"] {
         assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
-        assert!(
-            instructions.contains(phrase),
-            "{phrase} missing from: {instructions}"
-        );
     }
 }
 
@@ -6501,12 +6500,13 @@ fn stdio_symmetry_and_every_new_primitive_compose_end_to_end() {
     );
 }
 
-/// #70 (T7): the documentation closing pass — the `create_canvas` /
+/// #70 (T7) / #75 (T3): the documentation closing pass — the `create_canvas` /
 /// `draw_batch` descriptions and the server instructions all document the
 /// complete kept op surface: the eight new primitives and the request-scoped
 /// `sprites` templates, with the `symmetry` scope's axis, half-integer
 /// centers, nesting cap and expanded step counting spelled out next to the
-/// honest 18-op count, and no out-of-scope drawing ability ever promised.
+/// honest 18-op count (on `draw_batch`, the op contract reference), and no
+/// out-of-scope drawing ability ever promised.
 #[test]
 fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive() {
     let output = tempfile::tempdir().expect("output directory");
@@ -6533,7 +6533,9 @@ fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive()
         let description = tool(&listed, name)["description"]
             .as_str()
             .unwrap_or_default();
-        // The eight new primitives and the request-scoped templates.
+        // The eight new primitives and the request-scoped templates — the
+        // #75 (T3) slim `create_canvas` description names them and defers the
+        // per-op contracts to `draw_batch`.
         for phrase in [
             "grid",
             "sprite",
@@ -6550,23 +6552,35 @@ fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive()
                 "{phrase} missing from {name}: {description}"
             );
         }
-        // The `symmetry` scope contract: axis, half-integer centers, nesting
-        // cap and expanded step counting.
-        for phrase in [
-            "18 种操作",
-            "axis",
-            "center_x",
-            "center_y",
-            "0.5",
-            "嵌套不超过 2 层",
-            "1024 步",
-            "- 清为空格（不是 H2 白豆）",
-        ] {
-            assert!(
-                description.contains(phrase),
-                "{phrase} missing from {name}: {description}"
-            );
-        }
+    }
+    // The `symmetry` scope contract: axis, half-integer centers, nesting
+    // cap and expanded step counting — kept on the batch op reference.
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "axis",
+        "center_x",
+        "center_y",
+        "0.5",
+        "嵌套不超过 2 层",
+        "1024 步",
+        "- 清为空格（不是 H2 白豆）",
+    ] {
+        assert!(
+            batch.contains(phrase),
+            "{phrase} missing from draw_batch: {batch}"
+        );
+    }
+    for name in ["create_canvas", "draw_batch"] {
+        let description = tool(&listed, name)["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            description.contains("18 种操作"),
+            "18 种操作 missing from {name}: {description}"
+        );
     }
 
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
@@ -6592,7 +6606,8 @@ fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive()
         );
     }
 
-    // The spec's out-of-scope abilities are never promised anywhere.
+    // The spec's out-of-scope abilities are never promised anywhere; #75 (T3):
+    // dithering may only appear as the flat-shading prohibition 「避免抖动」.
     let mut copy = instructions.to_string();
     for name in ["create_canvas", "draw_batch"] {
         copy.push('\n');
@@ -6602,10 +6617,16 @@ fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive()
                 .unwrap_or_default(),
         );
     }
-    for out_of_scope in ["gradient", "dither", "渐变", "抖动", "像素文字"] {
+    for out_of_scope in ["gradient", "dither", "渐变", "像素文字"] {
         assert!(
             !copy.contains(out_of_scope),
             "{out_of_scope} promised in: {copy}"
+        );
+    }
+    for (start, _) in copy.match_indices("抖动") {
+        assert!(
+            copy[..start].ends_with("避免"),
+            "dithering promised instead of avoided in: {copy}"
         );
     }
 }
@@ -6793,4 +6814,280 @@ fn stdio_match_colors_rejects_bad_input_and_never_touches_the_canvas() {
     assert_eq!(tool_png(&undone), blank);
     let empty_undo = process.exchange(id + 1, "tools/call", json!({"name":"undo","arguments":{}}));
     assert!(tool_failed(&empty_undo), "{empty_undo}");
+}
+
+/// Whether the copy names a retired geometry parameter (`cx` / `cy` / `rx` /
+/// `ry`) as a bare token — historical-errata noise the slim instructions and
+/// tool descriptions must not carry. Letters around a match (the `ry` inside
+/// `symmetry`, say) do not count as naming the parameter.
+fn mentions_retired_param(text: &str) -> bool {
+    for token in ["cx", "cy", "rx", "ry"] {
+        for (start, _) in text.match_indices(token) {
+            let before = text[..start].chars().next_back();
+            let after = text[start + token.len()..].chars().next();
+            let edge = |c: Option<char>| c.is_none_or(|c| !c.is_ascii_alphabetic());
+            if edge(before) && edge(after) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// #55 / #75 (T3): the server instructions read like one compact perler-bead
+/// workflow note instead of a historical errata list — exactly the six kept
+/// tools, the complete eighteen-op list, the recommended single-round workflow
+/// (palette → canvas → batch → export), the flat-shading style guide and the
+/// merge-your-strokes etiquette, with no retired-parameter noise and well
+/// under the pre-slim 2,945-character budget.
+#[test]
+fn stdio_instructions_slim_to_a_flat_shading_single_round_workflow() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    let initialized = process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "slim-instructions-test", "version": "1"}
+        }),
+    );
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+
+    // Exactly the six kept tools, each named.
+    assert!(instructions.contains("6 个工具"), "{instructions}");
+    for name in [
+        "create_canvas",
+        "draw_batch",
+        "list_colors",
+        "match_colors",
+        "undo",
+        "save_image",
+    ] {
+        assert!(
+            instructions.contains(name),
+            "{name} missing from: {instructions}"
+        );
+    }
+
+    // The complete eighteen-op list, count and names together.
+    assert!(instructions.contains("18 种操作"), "{instructions}");
+    for op in [
+        "pixels",
+        "line",
+        "rect",
+        "triangle",
+        "circle",
+        "ellipse",
+        "diamond",
+        "curve",
+        "grid",
+        "polygon",
+        "rounded_rect",
+        "flood_fill",
+        "replace_color",
+        "copy_region",
+        "mirror",
+        "outline",
+        "sprite",
+        "symmetry",
+    ] {
+        assert!(
+            instructions.contains(op),
+            "op {op} missing from: {instructions}"
+        );
+    }
+
+    // The recommended single-round workflow, in order.
+    for phrase in ["定精简色盘", "铺底", "补色块", "自查", "导出"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+    let workflow = instructions
+        .split("推荐单轮工作流")
+        .nth(1)
+        .unwrap_or_default();
+    let steps: Vec<usize> = ["match_colors", "create_canvas", "draw_batch", "save_image"]
+        .iter()
+        .map(|step| {
+            workflow
+                .find(step)
+                .unwrap_or_else(|| panic!("{step} missing from the workflow: {instructions}"))
+        })
+        .collect();
+    assert!(
+        steps.windows(2).all(|pair| pair[0] < pair[1]),
+        "single-round workflow out of order: {instructions}"
+    );
+
+    // One submission per multiple strokes, never parallel drawing calls.
+    for phrase in ["合并", "禁止并行"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+
+    // The perler-bead style guide: clean flat shading, a restrained palette,
+    // no dithering and no stray single beads — plus which op family to reach
+    // for in each situation.
+    for phrase in [
+        "扁平色块",
+        "flat shading",
+        "克制",
+        "避免抖动",
+        "零散",
+        "精细局部",
+        "大块面",
+        "对称结构",
+        "包边",
+    ] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+
+    // No historical noise: no redo guidance, no retired parameters, no
+    // internal names, no errata talk.
+    for noise in [
+        "redo",
+        "重做",
+        "已废弃",
+        "已废止",
+        "旧参数",
+        "勘误",
+        "内部函数",
+    ] {
+        assert!(
+            !instructions.contains(noise),
+            "{noise} still in: {instructions}"
+        );
+    }
+    assert!(
+        !mentions_retired_param(instructions),
+        "retired parameter named in: {instructions}"
+    );
+
+    // The slim budget: clearly below the pre-slim 2,945 characters.
+    let length = instructions.chars().count();
+    assert!(
+        length <= 1_200,
+        "instructions grew to {length} chars: {instructions}"
+    );
+}
+
+/// #55 / #75 (T3): the six tool descriptions drop the historical errata —
+/// retired diamond parameters, internal names, `redo` steering and duplicated
+/// op-by-op explanations — while every key contract stays discoverable (size
+/// and step caps, whole-batch rejection on an illegal color, clipping and
+/// out-of-range rules, export modes and filename rules), and the six together
+/// stay well under the pre-slim 6,859-character budget.
+#[test]
+fn stdio_tool_descriptions_stay_slim_and_keep_the_key_contracts() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+
+    let mut total = 0usize;
+    for name in [
+        "create_canvas",
+        "list_colors",
+        "match_colors",
+        "draw_batch",
+        "undo",
+        "save_image",
+    ] {
+        let description = tool(&listed, name)["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(!description.is_empty(), "{name} lost its description");
+        total += description.chars().count();
+        for noise in [
+            "redo",
+            "重做",
+            "已废弃",
+            "已废止",
+            "旧参数",
+            "勘误",
+            "内部函数",
+        ] {
+            assert!(
+                !description.contains(noise),
+                "{noise} still in {name}: {description}"
+            );
+        }
+        assert!(
+            !mentions_retired_param(description),
+            "retired parameter named in {name}: {description}"
+        );
+    }
+    assert!(total <= 5_200, "the six descriptions grew to {total} chars");
+
+    // Key contracts stay discoverable next to the schema constraints.
+    let description = |name: &str| {
+        tool(&listed, name)["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let create = description("create_canvas");
+    for phrase in [
+        "1 到 128",
+        "色表",
+        "锁定",
+        "不覆盖已有图纸",
+        "background_color",
+        "互斥",
+    ] {
+        assert!(create.contains(phrase), "{phrase} missing from: {create}");
+    }
+    let batch = description("draw_batch");
+    for phrase in [
+        "1024 步",
+        "2 MiB（2097152 字节）",
+        "65536",
+        "16384",
+        "整批拒绝",
+        "裁剪",
+        "-128",
+        "256",
+        "颜色非法",
+    ] {
+        assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
+    }
+    let save = description("save_image");
+    for phrase in [
+        "pixel",
+        "pattern",
+        "both",
+        "不覆盖",
+        "-pattern",
+        "200 字节",
+        "Windows 设备名",
+        "return_preview",
+    ] {
+        assert!(save.contains(phrase), "{phrase} missing from: {save}");
+    }
+    let undo = description("undo");
+    for phrase in ["16 步", "大于等于 1", "撤回后无法再恢复"] {
+        assert!(undo.contains(phrase), "{phrase} missing from: {undo}");
+    }
+    let matched = description("match_colors");
+    for phrase in ["Oklab", "top_k", "1 到 10", "聚合报错", "只读"] {
+        assert!(matched.contains(phrase), "{phrase} missing from: {matched}");
+    }
+    let list = description("list_colors");
+    for phrase in ["#RRGGBB", "series", "A、B、C、D、E、F、G、H、M"] {
+        assert!(list.contains(phrase), "{phrase} missing from: {list}");
+    }
 }
