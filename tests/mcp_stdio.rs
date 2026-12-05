@@ -1625,6 +1625,8 @@ fn stdio_geometry_clips_signed_coordinates_and_rejects_out_of_range() {
         json!({"type":"line","x0":300,"y0":0,"x1":1,"y1":1,"color":"H7"}),
         json!({"type":"line","x0":-129,"y0":0,"x1":1,"y1":1,"color":"H7"}),
         json!({"type":"curve","points":[[0,0],[2,257]],"color":"H7"}),
+        // #60 (T5): `pixels` text coordinates share the same bounds.
+        json!({"type":"pixels","pixels":"0 257 F2"}),
     ] {
         let rejected = process.exchange(
             id,
@@ -4024,6 +4026,91 @@ fn stdio_replace_color_map_replaces_in_one_pass_and_rejects_conflicts() {
         json!({"name":"save_image","arguments":{"filename":"map-kept","output":"pixel"}}),
     );
     assert_eq!(tool_png(&still), replaced_png);
+}
+
+/// #60 (T5): the `draw_batch` description and the server instructions document
+/// the unified pixels/copy/replace contract — the down-right clipped brush
+/// footprint with no grid alignment, `skip_empty`'s two behaviours and the
+/// mutually exclusive `from`/`to` vs `map` forms — and the retired
+/// grid-alignment wording is gone.
+#[test]
+fn stdio_tool_descriptions_document_skip_empty_map_and_the_pixels_contract() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    let initialized = process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "t5-contract-doc-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let listed = process.request(2, "tools/list", json!({}));
+
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in ["skip_empty", "map", "互斥", "不串色", "向右下", "透明叠加"] {
+        assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
+    }
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in ["skip_empty", "map", "互斥", "不串色"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+    // The retired thick-brush alignment rule and the retired destination
+    // rejection are gone from both documents.
+    for retired in ["必须是 N 的倍数", "或目标越界整次拒绝"] {
+        assert!(!batch.contains(retired), "{retired} still in: {batch}");
+        assert!(
+            !instructions.contains(retired),
+            "{retired} still in: {instructions}"
+        );
+    }
+}
+
+/// #60 (T5): `create_canvas`'s initial `ops` run through the same structures
+/// and pipeline as `draw_batch` — unaligned thick-brush `pixels`, transparent
+/// `copy_region` and the `replace_color` map behave identically in one call,
+/// and the built picture starts with zero undo steps.
+#[test]
+fn stdio_create_canvas_ops_share_the_pixels_copy_and_replace_contract() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":2,"background":"empty","palette":"24","preview":"pixel","ops":[
+            {"type":"pixels","pixels":"0 0 正红 2 0 纯黑 3 0 纯黑","brush":1},
+            {"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":0,"tx":2,"ty":0,"skip_empty":true},
+            {"type":"replace_color","map":{"纯黑":"明黄"}}
+        ]}}),
+    );
+    assert!(!tool_failed(&created), "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let img = image::load_from_memory(&tool_png(&created)).unwrap();
+    let rgb = img.to_rgb8();
+    // Row 0: [正红, 空格, 正红, 明黄] — the overlay copy kept the 纯黑 bead
+    // under the source 空格 and the map then recolored it in one pass.
+    assert_eq!(cell(&rgb, 0, 0), [0xFC, 0x3D, 0x46], "(0, 0)");
+    assert_eq!(img.to_rgba8().get_pixel(8, 0).0[3], 0, "(1, 0) 空格");
+    assert_eq!(cell(&rgb, 2, 0), [0xFC, 0x3D, 0x46], "(2, 0)");
+    assert_eq!(cell(&rgb, 3, 0), [0xFB, 0xED, 0x56], "(3, 0)");
+    // Row 1 stays empty.
+    for x in 0..4 {
+        assert_eq!(img.to_rgba8().get_pixel(x * 8, 8).0[3], 0, "({x}, 1)");
+    }
 }
 
 #[test]

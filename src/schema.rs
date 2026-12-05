@@ -113,9 +113,9 @@ pub(crate) struct ListColorsRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawPixelsRequest {
-    /// 全部像素写成一个字符串：`x y 颜色` 三元组，可用空格或换行分隔。例如 `0 0 正红 0 1 纯黑`。最多 1 MiB（1048576 字节）、65536 个落点。任一非法则整批拒绝。
+    /// 全部像素写成一个字符串：`x y 颜色` 三元组，可用空格或换行分隔。例如 `0 0 正红 0 1 纯黑`。落点坐标为有界有符号整数 -128..=256，支持负号（如 `-2 0 F2`），区间外整次拒绝。最多 1 MiB（1048576 字节）、65536 个落点。任一非法则整批拒绝。
     pub(crate) pixels: String,
-    /// 笔刷大小：`1`、`2`、`4` 或 `8`，默认 `1`。落点必须对齐到笔刷网格，并一次涂满 size×size 方块。
+    /// 笔刷大小：`1`、`2`、`4` 或 `8`，默认 `1`。从落点向右下一次涂满 size×size 方块并裁剪到画布，不要求网格对齐（与几何图元描边足迹一致）。
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
@@ -521,11 +521,11 @@ pub(crate) enum DrawOp {
     Curve(DrawCurveRequest),
     /// 油漆桶
     FloodFill(FloodFillRequest),
-    /// 无状态换色：把 from 目标的格子整图或区域内替换为 to
+    /// 无状态换色：from 与 to 成对给定做单组替换，或只给非空 map 做批量映射（两者互斥；单遍原子替换，A→B、B→C 不串色）
     ReplaceColor(ReplaceColorRequest),
-    /// 复制区域：源矩形整块覆盖目标，源区域保留
+    /// 复制区域：源矩形保留，目标矩形允许超出画布并按画布裁剪（完全裁空产生警告且不改画布）；skip_empty 为 true 时源空格不覆盖目标格子
     CopyRegion(RegionRequest),
-    /// 散点/方块笔刷落点，与 `x y 颜色` 三元组文本同义
+    /// 散点/方块笔刷落点，与 `x y 颜色` 三元组文本同义；坐标为 -128..=256 的有界有符号整数，粗笔刷向右下铺 N×N 并裁剪
     Pixels(DrawPixelsRequest),
 }
 
@@ -1578,6 +1578,41 @@ mod tests {
         assert_eq!(
             diamond_fields,
             ["brush", "color", "fill", "height", "width", "x", "y"]
+        );
+        // #60 (T5): the `copy_region` payload is frozen to the addressing pair
+        // plus `skip_empty`, and `replace_color` to the two mutually exclusive
+        // forms plus the region.
+        let copy = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "copy_region")
+            .expect("copy_region variant");
+        let mut copy_fields: Vec<&str> = copy["properties"]
+            .as_object()
+            .expect("copy_region properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        copy_fields.sort_unstable();
+        assert_eq!(
+            copy_fields,
+            ["dx", "dy", "skip_empty", "tx", "ty", "x0", "x1", "y0", "y1"]
+        );
+        let replace = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "replace_color")
+            .expect("replace_color variant");
+        let mut replace_fields: Vec<&str> = replace["properties"]
+            .as_object()
+            .expect("replace_color properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        replace_fields.sort_unstable();
+        assert_eq!(
+            replace_fields,
+            ["from", "map", "to", "x0", "x1", "y0", "y1"]
         );
     }
 
