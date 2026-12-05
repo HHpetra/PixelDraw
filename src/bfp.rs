@@ -180,6 +180,12 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
         return Err(format!("BFP1 version 非法：必须是 1，实际 {version}。"));
     }
     let flags = reader.take_u8("flags")?;
+    let reserved = flags & 0b1110_0000;
+    if reserved != 0 {
+        return Err(format!(
+            "BFP1 flags 保留位非零：0x{flags:02X}（bits 5..=7 必须为 0）。"
+        ));
+    }
     let codec = flags & FLAG_CODEC;
     match codec {
         0 | 1 => {}
@@ -193,15 +199,40 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
     let wide = flags & FLAG_WIDE_CELL_INDEX != 0;
     let width = reader.take_u16("width")?;
     let height = reader.take_u16("height")?;
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "BFP1 尺寸非法：width 与 height 必须在 1..=65535，实际 {width}x{height}。"
+        ));
+    }
     let pack_count = reader.take_u8("pack_count")?;
+    if pack_count == 0 || pack_count > 8 {
+        return Err(format!("BFP1 pack_count 非法：{pack_count}（必须在 1..=8）。"));
+    }
     if compact && pack_count != 1 {
         return Err(format!(
             "BFP1 compact_single_pack=1 但 pack_count={pack_count}：单包紧凑模式仅 pack_count==1 可用。"
         ));
     }
     let mut pack_ids = Vec::with_capacity(usize::from(pack_count));
-    for _ in 0..pack_count {
-        pack_ids.push(reader.take_u16("pack_ids 项")?);
+    for position in 0..pack_count {
+        let pack_id = reader.take_u16("pack_ids 项")?;
+        let entry = usize::from(position) + 1;
+        if pack_id == 0 {
+            return Err(format!(
+                "BFP1 pack_ids 含保留值 0：第 {entry} 项（0 保留给空格）。"
+            ));
+        }
+        if let Some(&previous) = pack_ids.last() {
+            if pack_id == previous {
+                return Err(format!("BFP1 pack_ids 含重复：第 {entry} 项 {pack_id}。"));
+            }
+            if pack_id < previous {
+                return Err(format!(
+                    "BFP1 pack_ids 未严格升序：第 {entry} 项 {pack_id} 小于前一项 {previous}。"
+                ));
+            }
+        }
+        pack_ids.push(pack_id);
     }
     let background = if flags & FLAG_HAS_BACKGROUND != 0 {
         Some(read_bead_entry(&mut reader, compact, &pack_ids, pack_count)?)
@@ -894,5 +925,75 @@ mod tests {
             encode_bfp(2, 1, &[first, second], None).unwrap(),
             encode_bfp(2, 1, &[first, second], None).unwrap()
         );
+    }
+
+    /// #79 (T2)：严格拒绝矩阵·文件头一侧——每一项违规都返回点名原因的明确
+    /// 错误，不 panic、不越界读、不静默纠正、不做部分解码。
+    #[test]
+    fn decode_rejects_a_broken_header_with_its_own_reason() {
+        // 1×1 全空格基础向量（14 字节，见上文手工推导）。
+        let base: [u8; 14] = [
+            0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00,
+        ];
+        let mut cases: Vec<(Vec<u8>, &str)> = Vec::new();
+
+        let mut broken = base.to_vec();
+        broken[0] = 0x41;
+        cases.push((broken, "magic 非法"));
+        let mut broken = base.to_vec();
+        broken[4] = 2;
+        cases.push((broken, "version 非法"));
+        for bit in [0x20u8, 0x40, 0x80] {
+            let mut broken = base.to_vec();
+            broken[5] = bit;
+            cases.push((broken, "flags 保留位非零"));
+        }
+        for codec in [0x02u8, 0x03] {
+            let mut broken = base.to_vec();
+            broken[5] = codec;
+            cases.push((broken, "codec 保留值"));
+        }
+        let mut broken = base.to_vec();
+        broken[6] = 0;
+        cases.push((broken, "尺寸非法"));
+        let mut broken = base.to_vec();
+        broken[8] = 0;
+        cases.push((broken, "尺寸非法"));
+        for count in [0u8, 9] {
+            let mut broken = base.to_vec();
+            broken[10] = count;
+            cases.push((broken, "pack_count 非法"));
+        }
+        // compact_single_pack=1 配多包（pack_count=2，两个 pack_id 齐全）。
+        let mut broken = base[..11].to_vec();
+        broken[10] = 2;
+        broken.extend([0x01, 0x00, 0x02, 0x00]);
+        cases.push((broken, "compact_single_pack=1"));
+        // pack_ids 含保留值 0。
+        let mut broken = base.to_vec();
+        broken[11] = 0;
+        broken[12] = 0;
+        cases.push((broken, "pack_ids 含保留值 0"));
+        // pack_ids 重复 / 未严格升序（两包故不紧凑）。
+        let mut broken = base[..11].to_vec();
+        broken[5] = 0x00;
+        broken[10] = 2;
+        broken.extend([0x01, 0x00, 0x01, 0x00]);
+        cases.push((broken, "pack_ids 含重复"));
+        let mut broken = base[..11].to_vec();
+        broken[5] = 0x00;
+        broken[10] = 2;
+        broken.extend([0x02, 0x00, 0x01, 0x00]);
+        cases.push((broken, "pack_ids 未严格升序"));
+
+        for (bytes, reason) in cases {
+            let err = decode_bfp(&bytes).unwrap_err();
+            assert!(
+                err.contains(reason),
+                "{reason} 缺失于：{err}（字节 {:02X?}）",
+                bytes
+            );
+        }
+        assert!(decode_bfp(&base).is_ok(), "基础向量本身必须可解码");
     }
 }
