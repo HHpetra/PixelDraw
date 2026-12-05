@@ -257,7 +257,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "批量绘制：多笔有序操作一次提交、原子执行，只返回最终一张预览。适合多笔绘制：需要多笔时一次画完，避免拆成多次调用打乱顺序。ops 数组按顺序执行，每项用 type 区分 11 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / replace_color / copy_region（字段见各操作的 Schema 说明）。任一步非法则整批拒绝且画布不变；成功时整批只记一次 undo。可选 preview 取 pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。成功文本内含画布摘要：宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数（空格不计）与按色表顺序的 code: count 列表。最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，用 - 清为空格，不是 H2 白豆）；大面积再用图元。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边用 brush=1|2|4|8 控制线宽（向右下扩展 N×N，坐标不必对齐网格），填充与 flood_fill 忽略 brush；pixels 的粗笔刷落点 x、y 必须是 N 的倍数（不吸附）。7 个图元 line/rect/triangle/circle/ellipse/diamond/curve 的 color 可用 - 挖空为空格（不是 H2 白豆）。它们的坐标（curve 的全部路径点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。circle 用左上角 (x, y) 与直径 diameter；ellipse 用左上角 (x, y)、宽 width、高 height；diamond 用左上角 (x, y) 与外接矩形宽 width、高 height（三者的尺寸均为 ≥1 的整数，超过 512 按 512；ellipse 宽高相等时与同直径的圆逐格相同；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形。flood_fill 从种子点四连通替换同色号区域。replace_color 把 from（中文名、MARD 色号或 - 空格）的格子全部改写为 to，可选含端点区域 x0/y0/x1/y1（4 个坐标全给或全省略，反序归一化）。copy_region 复制含端点区域（dx/dy 或 tx/ty 二选一），源区域保留、空格照常覆盖目标。颜色用当前色表的中文名或 MARD 色号；完整色表调用 list_colors。严格拒绝未知字段。",
+        description = "批量绘制：多笔有序操作一次提交、原子执行，只返回最终一张预览。适合多笔绘制：需要多笔时一次画完，避免拆成多次调用打乱顺序。ops 数组按顺序执行，每项用 type 区分 11 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / replace_color / copy_region（字段见各操作的 Schema 说明）。任一步非法则整批拒绝且画布不变；成功时整批只记一次 undo。可选 preview 取 pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。成功文本内含画布摘要：宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数（空格不计）与按色表顺序的 code: count 列表。最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号，用 - 清为空格，不是 H2 白豆）；大面积再用图元。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边用 brush=1|2|4|8 控制线宽（向右下扩展 N×N，坐标不必对齐网格），填充与 flood_fill 忽略 brush；pixels 的粗笔刷同样从落点向右下涂满 N×N 并裁剪到画布，不要求网格对齐。7 个图元 line/rect/triangle/circle/ellipse/diamond/curve 的 color 可用 - 挖空为空格（不是 H2 白豆）。它们的坐标（curve 的全部路径点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。circle 用左上角 (x, y) 与直径 diameter；ellipse 用左上角 (x, y)、宽 width、高 height；diamond 用左上角 (x, y) 与外接矩形宽 width、高 height（三者的尺寸均为 ≥1 的整数，超过 512 按 512；ellipse 宽高相等时与同直径的圆逐格相同；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形。flood_fill 从种子点四连通替换同色号区域。replace_color 换色有两种互斥写法：from 与 to 成对给定（把 from 的格子全部改写为 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、A→B 与 B→C 不串色，多个键解析为同一源却映射不同新值按冲突拒绝）；可选含端点区域 x0/y0/x1/y1（4 个坐标全给或全省略，反序归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 二选一），源区域端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空时产生非阻塞警告且不改画布。颜色用当前色表的中文名或 MARD 色号；完整色表调用 list_colors。严格拒绝未知字段。",
         annotations(
             title = "批量有序绘制",
             read_only_hint = false,
@@ -423,7 +423,7 @@ impl ServerHandler for PixelDraw {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "PixelDraw：用强约束像素指令绘图，不要直接文生图。共 5 个工具。流程：create_canvas(width, height, palette?, background?, background_color?, ops?, preview?) 建图并锁定色表（ops 可带初始绘制，与 draw_batch 的 ops 同构、按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸；初始 ops 就是初始画面，undo 从 0 步开始；preview 取 pixel/grid/none，带 ops 时默认 pixel，未传 ops 且省略时只回文本）→ draw_batch 多笔一次提交作画（ops 有序数组，原子执行；preview 可选 pixel（默认）/grid/none，成功文本内含画布摘要；多笔请合并进一次调用，禁止并行调用多个工具，会打乱顺序）→ 看 8 倍预览继续修改调整（画错用 undo 撤回）→ save_image 保存。需要查色时用 list_colors（可按 series 过滤色系）。draw_batch 的 ops 用 type 区分 11 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / replace_color / copy_region。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，用 - 清为空格，不是 H2 白豆），大面积再用图元；7 个几何图元的 color 同样可用 - 挖空为空格。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N；pixels 的粗笔刷落点 x、y 必须是 N 的倍数）。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y)、宽 width 与高 height，diamond 用左上角 (x,y) 与外接矩形宽 width、高 height（尺寸均为 ≥1 的整数，超过 512 按 512；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，fill=false 取该填充的 1 格轮廓；diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形）。7 个图元 line/rect/triangle/circle/ellipse/diamond/curve 的坐标（curve 的全部路径点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点。flood_fill 从种子点四连通替换同色号区域。replace_color 无状态换色：把 from（中文名、MARD 色号或 - 空格）在整张图纸或可选含端点区域 (x0,y0)-(x1,y1)（4 个坐标全给或全省略，反序归一化）内全部改成 to。copy_region 复制含端点区域到 dx/dy 或 tx/ty 指定的位置（两组寻址只能给一组），源区域保留、空格照常覆盖目标；源端点或目标越界整次拒绝。所有操作严格拒绝未知字段；颜色非法、坐标超出 -128..=256 范围时整批拒绝、画布不变。draw_batch 最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝。每次成功的 draw_batch 记一步 undo，create_canvas 清空历史；undo({ steps? }) 撤回最近步骤（默认 1，0 报错）。颜色只用当前锁定色表的中文名或 MARD 色号；完整色表用 list_colors（每行「中文名 色号 #RRGGBB」，series 取 A、B、C、D、E、F、G、H、M）。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both；不覆盖已有文件。tools/list 的 JSON Schema 带枚举/范围/长度约束，各工具带标准 MCP Tool Annotations。",
+                "PixelDraw：用强约束像素指令绘图，不要直接文生图。共 5 个工具。流程：create_canvas(width, height, palette?, background?, background_color?, ops?, preview?) 建图并锁定色表（ops 可带初始绘制，与 draw_batch 的 ops 同构、按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸；初始 ops 就是初始画面，undo 从 0 步开始；preview 取 pixel/grid/none，带 ops 时默认 pixel，未传 ops 且省略时只回文本）→ draw_batch 多笔一次提交作画（ops 有序数组，原子执行；preview 可选 pixel（默认）/grid/none，成功文本内含画布摘要；多笔请合并进一次调用，禁止并行调用多个工具，会打乱顺序）→ 看 8 倍预览继续修改调整（画错用 undo 撤回）→ save_image 保存。需要查色时用 list_colors（可按 series 过滤色系）。draw_batch 的 ops 用 type 区分 11 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / replace_color / copy_region。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号；用 - 清为空格，不是 H2 白豆），大面积再用图元；7 个几何图元的 color 同样可用 - 挖空为空格。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N 并裁剪；pixels 的粗笔刷同样向右下扩展 N×N 并裁剪到画布，不要求网格对齐）。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y)、宽 width 与高 height，diamond 用左上角 (x,y) 与外接矩形宽 width、高 height（尺寸均为 ≥1 的整数，超过 512 按 512；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，fill=false 取该填充的 1 格轮廓；diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形）。7 个图元 line/rect/triangle/circle/ellipse/diamond/curve 的坐标（curve 的全部路径点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点。flood_fill 从种子点四连通替换同色号区域。replace_color 无状态换色有两种互斥写法：from 与 to 成对给定（把 from 在整张图纸或可选含端点区域 (x0,y0)-(x1,y1)（4 个坐标全给或全省略，反序归一化）内全部改成 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、不串色，同源不同目标按冲突拒绝）；恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域到 dx/dy 或 tx/ty 指定的位置（两组寻址只能给一组），源端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空产生非阻塞警告且不改画布。所有操作严格拒绝未知字段；颜色非法、坐标超出 -128..=256 范围时整批拒绝、画布不变。draw_batch 最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝。每次成功的 draw_batch 记一步 undo，create_canvas 清空历史；undo({ steps? }) 撤回最近步骤（默认 1，0 报错）。颜色只用当前锁定色表的中文名或 MARD 色号；完整色表用 list_colors（每行「中文名 色号 #RRGGBB」，series 取 A、B、C、D、E、F、G、H、M）。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both；不覆盖已有文件。tools/list 的 JSON Schema 带枚举/范围/长度约束，各工具带标准 MCP Tool Annotations。",
             )
     }
 }
@@ -446,13 +446,13 @@ fn prepare_ops(ops: &[DrawOp]) -> Result<Vec<Option<ParsedPixels>>, String> {
     parse_batch_pixels(ops).map_err(|budget| budget.message())
 }
 
-/// The seven geometry ops, by wire name, for the fully-clipped warning list.
+/// The clipping-prone ops, by wire name, for the fully-clipped warning list.
 ///
-/// A geometry step whose legal parameters clip down to zero canvas cells is
-/// not an error: it writes nothing and the batch result warns about it. The
-/// non-geometry ops keep their own no-change semantics (flood_fill /
-/// replace_color / copy_region record nothing when nothing matches).
-fn geometry_op_name(op: &DrawOp) -> Option<&'static str> {
+/// A step whose legal parameters clip down to zero canvas cells is not an
+/// error: it writes nothing and the batch result warns about it. The
+/// non-clipping ops keep their own no-change semantics (flood_fill /
+/// replace_color record nothing when nothing matches).
+fn clip_warned_op_name(op: &DrawOp) -> Option<&'static str> {
     match op {
         DrawOp::Line(_) => Some("line"),
         DrawOp::Rect(_) => Some("rect"),
@@ -461,10 +461,36 @@ fn geometry_op_name(op: &DrawOp) -> Option<&'static str> {
         DrawOp::Ellipse(_) => Some("ellipse"),
         DrawOp::Diamond(_) => Some("diamond"),
         DrawOp::Curve(_) => Some("curve"),
-        DrawOp::FloodFill(_)
-        | DrawOp::ReplaceColor(_)
-        | DrawOp::CopyRegion(_)
-        | DrawOp::Pixels(_) => None,
+        DrawOp::Pixels(_) => Some("pixels"),
+        DrawOp::CopyRegion(_) => Some("copy_region"),
+        DrawOp::FloodFill(_) | DrawOp::ReplaceColor(_) => None,
+    }
+}
+
+/// What one applied op step did: how many cells it wrote, and whether the step
+/// clipped down to zero canvas cells and deserves the non-blocking warning.
+struct StepOutcome {
+    written: usize,
+    clipped_empty: bool,
+}
+
+impl StepOutcome {
+    /// A stamping step (geometry and `pixels`): it always means to write, so
+    /// zero written cells are exactly its clipped-away footprint.
+    fn stamped(written: usize) -> Self {
+        Self {
+            written,
+            clipped_empty: written == 0,
+        }
+    }
+
+    /// A step with its own no-change semantics (flood_fill / replace_color):
+    /// zero matches are not a clipping warning.
+    fn quiet(written: usize) -> Self {
+        Self {
+            written,
+            clipped_empty: false,
+        }
     }
 }
 
@@ -474,7 +500,7 @@ fn geometry_op_name(op: &DrawOp) -> Option<&'static str> {
 /// [`Canvas::end_batch`] step, so a successful batch records exactly one undo
 /// step when it wrote at least one cell. Any failure aborts the batch and
 /// reports the failing 1-based step, leaving the canvas at its pre-batch cells
-/// and history. A geometry step that clips down to zero cells contributes a
+/// and history. A step that clips down to zero cells contributes a
 /// non-blocking warning naming its 1-based step instead of failing.
 fn apply_ops(
     canvas: &mut Canvas,
@@ -486,16 +512,16 @@ fn apply_ops(
     let mut warnings = Vec::new();
     for (index, op) in ops.iter().enumerate() {
         match apply_draw_op(canvas, op, parsed[index].as_ref()) {
-            Ok(count) => {
-                if count == 0
-                    && let Some(name) = geometry_op_name(op)
+            Ok(step) => {
+                if step.clipped_empty
+                    && let Some(name) = clip_warned_op_name(op)
                 {
                     warnings.push(format!(
                         "第 {} 步（{name}）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。",
                         index + 1
                     ));
                 }
-                total += count;
+                total += step.written;
             }
             Err(err) => {
                 canvas.abort_batch();
@@ -511,7 +537,7 @@ fn apply_draw_op(
     canvas: &mut Canvas,
     op: &DrawOp,
     pixels: Option<&ParsedPixels>,
-) -> Result<usize, CanvasError> {
+) -> Result<StepOutcome, CanvasError> {
     match op {
         DrawOp::Line(DrawLineRequest {
             x0,
@@ -522,7 +548,9 @@ fn apply_draw_op(
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_line(*x0, *y0, *x1, *y1, color, brush)
+            canvas
+                .paint_line(*x0, *y0, *x1, *y1, color, brush)
+                .map(StepOutcome::stamped)
         }
         DrawOp::Rect(DrawRectRequest {
             x0,
@@ -534,7 +562,9 @@ fn apply_draw_op(
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_rect(*x0, *y0, *x1, *y1, color, *fill, brush)
+            canvas
+                .paint_rect(*x0, *y0, *x1, *y1, color, *fill, brush)
+                .map(StepOutcome::stamped)
         }
         DrawOp::Triangle(DrawTriangleRequest {
             x0,
@@ -548,7 +578,9 @@ fn apply_draw_op(
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_triangle(*x0, *y0, *x1, *y1, *x2, *y2, color, *fill, brush)
+            canvas
+                .paint_triangle(*x0, *y0, *x1, *y1, *x2, *y2, color, *fill, brush)
+                .map(StepOutcome::stamped)
         }
         DrawOp::Circle(DrawCircleRequest {
             x,
@@ -559,7 +591,9 @@ fn apply_draw_op(
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_circle(*x, *y, *diameter, color, *fill, brush)
+            canvas
+                .paint_circle(*x, *y, *diameter, color, *fill, brush)
+                .map(StepOutcome::stamped)
         }
         DrawOp::Ellipse(DrawEllipseRequest {
             x,
@@ -571,7 +605,9 @@ fn apply_draw_op(
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_ellipse(*x, *y, *width, *height, color, *fill, brush)
+            canvas
+                .paint_ellipse(*x, *y, *width, *height, color, *fill, brush)
+                .map(StepOutcome::stamped)
         }
         DrawOp::Diamond(DrawDiamondRequest {
             x,
@@ -583,7 +619,9 @@ fn apply_draw_op(
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_diamond(*x, *y, *width, *height, color, *fill, brush)
+            canvas
+                .paint_diamond(*x, *y, *width, *height, color, *fill, brush)
+                .map(StepOutcome::stamped)
         }
         DrawOp::Curve(DrawCurveRequest {
             points,
@@ -592,19 +630,32 @@ fn apply_draw_op(
         }) => {
             let brush = BrushSize::parse(*brush)?;
             let path = curve_path(points).map_err(|message| CanvasError::InvalidOp { message })?;
-            canvas.paint_curve(&path, color, brush)
+            canvas
+                .paint_curve(&path, color, brush)
+                .map(StepOutcome::stamped)
         }
-        DrawOp::FloodFill(FloodFillRequest { x, y, color }) => canvas.flood_fill(*x, *y, color),
+        DrawOp::FloodFill(FloodFillRequest { x, y, color }) => {
+            canvas.flood_fill(*x, *y, color).map(StepOutcome::quiet)
+        }
         DrawOp::ReplaceColor(ReplaceColorRequest {
             from,
             to,
+            map,
             x0,
             y0,
             x1,
             y1,
         }) => canvas
-            .replace_color(from, to, *x0, *y0, *x1, *y1)
-            .map(|outcome| outcome.written),
+            .replace_color(
+                from.as_deref(),
+                to.as_deref(),
+                map.as_ref(),
+                *x0,
+                *y0,
+                *x1,
+                *y1,
+            )
+            .map(|outcome| StepOutcome::quiet(outcome.written)),
         DrawOp::CopyRegion(RegionRequest {
             x0,
             y0,
@@ -614,9 +665,13 @@ fn apply_draw_op(
             dy,
             tx,
             ty,
+            skip_empty,
         }) => canvas
-            .copy_region(*x0, *y0, *x1, *y1, *dx, *dy, *tx, *ty)
-            .map(|outcome| outcome.written),
+            .copy_region(*x0, *y0, *x1, *y1, *dx, *dy, *tx, *ty, *skip_empty)
+            .map(|outcome| StepOutcome {
+                written: outcome.written,
+                clipped_empty: outcome.dest_clipped_empty,
+            }),
         DrawOp::Pixels(DrawPixelsRequest { brush, .. }) => {
             // `draw_batch` parses every payload once before the first op runs
             // and always hands the matching outcome in, so there is no second
@@ -626,7 +681,13 @@ fn apply_draw_op(
                 message: message.clone(),
             })?;
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint(updates, brush)
+            let written = canvas.paint(updates, brush)?;
+            // An empty payload means nothing was asked for; a payload whose
+            // every stamp clipped away is the warning case.
+            Ok(StepOutcome {
+                written,
+                clipped_empty: written == 0 && !updates.is_empty(),
+            })
         }
     }
 }
@@ -1504,6 +1565,134 @@ mod tests {
         );
     }
 
+    /// #60 (T5): a `pixels` step whose every stamp clips down to zero canvas
+    /// cells joins the same non-blocking warning channel as the geometry steps
+    /// — a 1-based step number, no failure and no undo step for the write-less
+    /// batch.
+    #[tokio::test]
+    async fn fully_clipped_pixels_steps_warn_with_1_based_step_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        let result = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "0 0 纯黑".into(),
+                        brush: None,
+                    }),
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "8 0 纯黑".into(),
+                        brush: Some(4),
+                    }),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result);
+        assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+        assert!(text.contains("第 2 步"), "{text}");
+        assert!(text.contains("pixels"), "{text}");
+        assert!(!text.contains("第 1 步"), "{text}");
+        // The one written bead is one undo step despite the warning.
+        assert!(text.contains("可撤回 1 步"), "{text}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
+
+        // A batch whose pixels steps all clip down to zero cells writes nothing
+        // and records no undo step.
+        let empty = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "9 9 纯黑".into(),
+                        brush: None,
+                    }),
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "-4 0 纯黑".into(),
+                        brush: Some(2),
+                    }),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(empty.is_error, Some(true), "{empty:?}");
+        let text = tool_text(&empty);
+        assert!(text.contains("第 1 步"), "{text}");
+        assert!(text.contains("第 2 步"), "{text}");
+        assert!(text.contains("可撤回 1 步"), "{text}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
+    }
+
+    /// #60 (T5): a copy step whose destination rectangle clips down to zero
+    /// canvas cells is not an error — the batch succeeds, the summary warns
+    /// with the 1-based step number and the canvas keeps its cells and history.
+    #[tokio::test]
+    async fn fully_clipped_copy_region_steps_warn_with_1_based_step_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        let clipped_copy = || {
+            DrawOp::CopyRegion(RegionRequest {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+                dx: None,
+                dy: None,
+                tx: Some(9),
+                ty: Some(0),
+                skip_empty: false,
+            })
+        };
+        let result = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "0 0 纯黑".into(),
+                        brush: None,
+                    }),
+                    clipped_copy(),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result);
+        assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+        assert!(text.contains("第 2 步"), "{text}");
+        assert!(text.contains("copy_region"), "{text}");
+        assert!(!text.contains("第 1 步"), "{text}");
+        assert!(text.contains("可撤回 1 步"), "{text}");
+
+        // A batch that is only a clipped copy writes nothing and records no
+        // undo step.
+        let empty = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![clipped_copy()],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(empty.is_error, Some(true), "{empty:?}");
+        let text = tool_text(&empty);
+        assert!(text.contains("第 1 步"), "{text}");
+        assert!(text.contains("可撤回 1 步"), "{text}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn shape_tools_draw_in_one_call() {
         let dir = tempfile::tempdir().unwrap();
@@ -1914,8 +2103,9 @@ mod tests {
         let expected = response_png(&create(&server).await);
         for (pixels, brush) in [
             ("0 0 F5 2 2 invalid".into(), Some(2)),
-            ("0 0 F5 4 0 H7".into(), Some(2)),
-            ("0 0 F5 1 0 H7".into(), Some(2)),
+            // #60 (T5): unaligned landings and footprints that clip at the edge
+            // are legal now — only malformed payloads, illegal brushes, unknown
+            // colors and over-budget payloads still reject the whole batch.
             ("0 0 F5".into(), Some(3)),
             ("0 0 F5 1".into(), None),
             ("0 0 纯白".into(), None),
@@ -2294,8 +2484,8 @@ mod tests {
             let blank = canvas.codes();
             for i in 0..crate::canvas::MAX_UNDO {
                 let update = PixelUpdate {
-                    x: (i as u32) % 128,
-                    y: (i as u32) / 128,
+                    x: (i % 128) as i32,
+                    y: (i / 128) as i32,
                     color: if i % 2 == 0 { "正红" } else { "纯黑" }.into(),
                 };
                 canvas.paint(&[update], BrushSize::One).unwrap();
@@ -2382,8 +2572,8 @@ mod tests {
             let canvas = guard.as_mut().unwrap();
             for i in 0..crate::canvas::MAX_UNDO {
                 let update = PixelUpdate {
-                    x: (i as u32) % 8,
-                    y: (i as u32) / 8,
+                    x: (i % 8) as i32,
+                    y: (i / 8) as i32,
                     color: if i % 2 == 0 { "H2" } else { "纯黑" }.into(),
                 };
                 canvas.paint(&[update], BrushSize::One).unwrap();

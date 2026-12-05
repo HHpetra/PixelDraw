@@ -1,5 +1,6 @@
 use rmcp::schemars;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 use crate::canvas::{COORD_MAX, COORD_MIN, MAX_SIZE, PixelUpdate};
 
@@ -112,9 +113,9 @@ pub(crate) struct ListColorsRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawPixelsRequest {
-    /// 全部像素写成一个字符串：`x y 颜色` 三元组，可用空格或换行分隔。例如 `0 0 正红 0 1 纯黑`。最多 1 MiB（1048576 字节）、65536 个落点。任一非法则整批拒绝。
+    /// 全部像素写成一个字符串：`x y 颜色` 三元组，可用空格或换行分隔。例如 `0 0 正红 0 1 纯黑`。落点坐标为有界有符号整数 -128..=256，支持负号（如 `-2 0 F2`），区间外整次拒绝。最多 1 MiB（1048576 字节）、65536 个落点。任一非法则整批拒绝。
     pub(crate) pixels: String,
-    /// 笔刷大小：`1`、`2`、`4` 或 `8`，默认 `1`。落点必须对齐到笔刷网格，并一次涂满 size×size 方块。
+    /// 笔刷大小：`1`、`2`、`4` 或 `8`，默认 `1`。从落点向右下一次涂满 size×size 方块并裁剪到画布，不要求网格对齐（与几何图元描边足迹一致）。
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
@@ -440,10 +441,16 @@ pub(crate) struct FloodFillRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReplaceColorRequest {
-    /// 要替换的源颜色：当前色表的中文名、MARD 色号，或 -（空格，不是 H2 白豆）。只替换该目标的格子，空格与 H2 白豆分开处理
-    pub(crate) from: String,
-    /// 替换成的目标颜色：当前色表的中文名、MARD 色号，或 -（清为空格，不是 H2 白豆）
-    pub(crate) to: String,
+    /// 要替换的源颜色：当前色表的中文名、MARD 色号，或 -（空格，不是 H2 白豆）。与 to 成对给出，二者与 map 互斥
+    #[serde(default)]
+    pub(crate) from: Option<String>,
+    /// 替换成的目标颜色：当前色表的中文名、MARD 色号，或 -（清为空格，不是 H2 白豆）。与 from 成对给出，二者与 map 互斥
+    #[serde(default)]
+    pub(crate) to: Option<String>,
+    /// 批量映射（换色表）：源色→新色的键值对，键和值都接受当前色表的中文名、MARD 色号或 -。与 from/to 互斥：要么同时给 from 与 to，要么只给非空 map。多个键解析为同一源色却映射到不同新值时按冲突拒绝；单遍原子替换，A→B、B→C 不串色
+    #[serde(default)]
+    #[schemars(extend("minProperties" = 1))]
+    pub(crate) map: Option<BTreeMap<String, String>>,
     /// 可选区域起点 X，含端点，可大于 x1，自动归一化。x0/y0/x1/y1 必须 4 个全给或全省略，省略时替换整张图纸
     #[serde(default)]
     pub(crate) x0: Option<u32>,
@@ -481,6 +488,9 @@ pub(crate) struct RegionRequest {
     /// 目标区域左上角绝对 Y。与 dx/dy 互斥。
     #[serde(default)]
     pub(crate) ty: Option<i32>,
+    /// 可选，true 时源区域的空格不覆盖目标格子（透明叠加，只复制非空豆子）；默认 false，目标整块覆盖（空格也覆盖）
+    #[serde(default)]
+    pub(crate) skip_empty: bool,
 }
 
 /// One drawing step inside `draw_batch`. Discriminated by `type`.
@@ -511,11 +521,11 @@ pub(crate) enum DrawOp {
     Curve(DrawCurveRequest),
     /// 油漆桶
     FloodFill(FloodFillRequest),
-    /// 无状态换色：把 from 目标的格子整图或区域内替换为 to
+    /// 无状态换色：from 与 to 成对给定做单组替换，或只给非空 map 做批量映射（两者互斥；单遍原子替换，A→B、B→C 不串色）
     ReplaceColor(ReplaceColorRequest),
-    /// 复制区域：源矩形整块覆盖目标，源区域保留
+    /// 复制区域：源矩形保留，目标矩形允许超出画布并按画布裁剪（完全裁空产生警告且不改画布）；skip_empty 为 true 时源空格不覆盖目标格子
     CopyRegion(RegionRequest),
-    /// 散点/方块笔刷落点，与 `x y 颜色` 三元组文本同义
+    /// 散点/方块笔刷落点，与 `x y 颜色` 三元组文本同义；坐标为 -128..=256 的有界有符号整数，粗笔刷向右下铺 N×N 并裁剪
     Pixels(DrawPixelsRequest),
 }
 
@@ -563,12 +573,8 @@ pub(crate) fn parse_pixels(raw: &str) -> Result<Vec<PixelUpdate>, String> {
     }
     let mut updates = Vec::with_capacity(tokens.len() / 3);
     for &[x_raw, y_raw, color] in tokens.as_chunks::<3>().0 {
-        let x = x_raw
-            .parse::<u32>()
-            .map_err(|_| format!("无效的 X 坐标「{}」，必须是非负整数。", x_raw))?;
-        let y = y_raw
-            .parse::<u32>()
-            .map_err(|_| format!("无效的 Y 坐标「{}」，必须是非负整数。", y_raw))?;
+        let x = parse_pixel_coord(x_raw, 'X')?;
+        let y = parse_pixel_coord(y_raw, 'Y')?;
         updates.push(PixelUpdate {
             x,
             y,
@@ -576,6 +582,19 @@ pub(crate) fn parse_pixels(raw: &str) -> Result<Vec<PixelUpdate>, String> {
         });
     }
     Ok(updates)
+}
+
+/// One signed `pixels` coordinate inside `COORD_MIN..=COORD_MAX`.
+///
+/// The text form carries a sign (`-2 0 F2` is a legal triplet); a non-integer
+/// or an out-of-range value names the accepted bounds and rejects the payload.
+fn parse_pixel_coord(raw: &str, axis: char) -> Result<i32, String> {
+    raw.parse::<i32>()
+        .ok()
+        .filter(|value| (COORD_MIN..=COORD_MAX).contains(value))
+        .ok_or_else(|| {
+            format!("无效的 {axis} 坐标「{raw}」，必须是 {COORD_MIN}..={COORD_MAX} 范围内的整数。")
+        })
 }
 
 /// One `pixels` payload parsed up front: either its updates or the untouched
@@ -929,11 +948,43 @@ mod tests {
         assert!(parse_pixels("  \n\t ").unwrap().is_empty());
     }
 
+    /// #60 (T5): `pixels` text carries bounded signed coordinates — the ticket
+    /// example `-2 0 F2` parses — while malformed triplet structure and
+    /// non-integer coordinates keep rejecting the payload.
     #[test]
-    fn parse_pixels_rejects_incomplete_or_invalid_coords() {
+    fn parse_pixels_accepts_signed_coordinate_text() {
+        let parsed = parse_pixels("-2 0 F2\n0 -1 纯黑").unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                PixelUpdate {
+                    x: -2,
+                    y: 0,
+                    color: "F2".into(),
+                },
+                PixelUpdate {
+                    x: 0,
+                    y: -1,
+                    color: "纯黑".into(),
+                },
+            ]
+        );
         assert!(parse_pixels("0 0 正红 1").is_err());
         assert!(parse_pixels("a 0 正红").is_err());
-        assert!(parse_pixels("0 -1 正红").is_err());
+        assert!(parse_pixels("0 b 正红").is_err());
+    }
+
+    /// #60 (T5): `pixels` text coordinates share the bounded signed range with
+    /// the geometry primitives (`-128..=256`); a coordinate outside it is named
+    /// in the rejection message together with both bounds.
+    #[test]
+    fn parse_pixels_rejects_coordinates_out_of_the_signed_range() {
+        assert_eq!(parse_pixels("-128 -128 F2 256 256 F2").unwrap().len(), 2);
+        for raw in ["-129 0 F2", "0 -129 F2", "257 0 F2", "0 257 F2"] {
+            let err = parse_pixels(raw).unwrap_err();
+            assert!(err.contains("-128"), "{raw}: {err}");
+            assert!(err.contains("256"), "{raw}: {err}");
+        }
     }
 
     /// The `draw_batch` aggregate `pixels` budget is a second layer over the
@@ -1237,18 +1288,22 @@ mod tests {
         );
     }
 
-    /// #48: `ReplaceColorRequest` takes required `from` / `to` color strings —
-    /// a Chinese name, a MARD code or `-` — plus the optional inclusive region
-    /// whose four coordinates are all-or-none at runtime. It keeps
-    /// `deny_unknown_fields`, and the JSON Schema publishes Chinese field
-    /// descriptions with `from` / `to` required and every coordinate optional.
+    /// #60 (T5): `ReplaceColorRequest` takes the two mutually exclusive forms
+    /// as optional fields — `from` / `to` together (a Chinese name, a MARD code
+    /// or `-`), or a non-empty `map` of source → new value — plus the optional
+    /// inclusive region whose four coordinates are all-or-none at runtime. The
+    /// JSON Schema publishes Chinese field descriptions with the exclusivity
+    /// spelled out, `map` as a non-empty string-valued object (`minProperties`
+    /// 1), and every field optional: which combinations are legal is a runtime
+    /// rule (locked in `canvas::tests`).
     #[test]
-    fn replace_color_declares_from_to_and_the_optional_region() {
+    fn replace_color_declares_the_optional_pair_map_and_region() {
         let request: ReplaceColorRequest =
             serde_json::from_str(r#"{"from":"正红","to":"-","x0":0,"y0":1,"x1":2,"y1":3}"#)
                 .unwrap();
-        assert_eq!(request.from, "正红");
-        assert_eq!(request.to, "-");
+        assert_eq!(request.from.as_deref(), Some("正红"));
+        assert_eq!(request.to.as_deref(), Some("-"));
+        assert!(request.map.is_none());
         assert_eq!(
             (request.x0, request.y0, request.x1, request.y1),
             (Some(0), Some(1), Some(2), Some(3))
@@ -1259,14 +1314,24 @@ mod tests {
             (request.x0, request.y0, request.x1, request.y1),
             (None, None, None, None)
         );
+        let request: ReplaceColorRequest =
+            serde_json::from_str(r#"{"map":{"正红":"纯黑","F2":"-"}}"#).unwrap();
+        let map = request.map.unwrap();
+        assert_eq!(map.get("正红").map(String::as_str), Some("纯黑"));
+        assert_eq!(map.get("F2").map(String::as_str), Some("-"));
+        assert!(request.from.is_none() && request.to.is_none());
+        // The pair, the map and the region stay individually parseable; the
+        // ambiguous combinations are rejected at runtime by the canvas rule.
+        let request: ReplaceColorRequest = serde_json::from_str("{}").unwrap();
+        assert!(request.from.is_none() && request.to.is_none() && request.map.is_none());
         for json in [
-            r#"{"from":"正红"}"#,
-            r#"{"to":"纯黑"}"#,
-            r#"{}"#,
             r#"{"from":"正红","to":"纯黑","x0":-1}"#,
             r#"{"from":"正红","to":"纯黑","x0":1.5}"#,
             r#"{"from":"正红","to":"纯黑","y1":"2"}"#,
             r#"{"from":1,"to":"纯黑"}"#,
+            r#"{"map":{"正红":1}}"#,
+            r#"{"map":[]}"#,
+            r#"{"map":"正红"}"#,
         ] {
             assert!(
                 serde_json::from_str::<ReplaceColorRequest>(json).is_err(),
@@ -1276,8 +1341,7 @@ mod tests {
 
         let schema = serde_json::to_value(schemars::schema_for!(ReplaceColorRequest)).unwrap();
         assert_eq!(schema["additionalProperties"], false, "{schema}");
-        let required = schema["required"].as_array().expect("required");
-        for name in ["from", "to", "x0", "y0", "x1", "y1"] {
+        for name in ["from", "to", "x0", "y0", "x1", "y1", "map"] {
             let field = &schema["properties"][name];
             let description = field["description"].as_str().unwrap_or_default();
             assert!(!description.is_empty(), "{name}: {field}");
@@ -1287,23 +1351,26 @@ mod tests {
                     .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
                 "{name}: {description}"
             );
-            if name == "from" || name == "to" {
-                assert_eq!(field["type"], "string", "{name}: {field}");
-                assert!(required.iter().any(|item| item == name), "{required:?}");
-            } else {
-                assert!(
-                    required.iter().all(|item| item != name),
-                    "{name} must stay optional: {required:?}"
-                );
-                // Plain `Option<u32>`, the same shape as the transplant
-                // addressing fields: an optional JSON integer coordinate.
-                assert_eq!(
-                    field["type"],
-                    serde_json::json!(["integer", "null"]),
-                    "{name}: {field}"
-                );
-            }
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .map(|required| required.iter().all(|item| item != name))
+                    .unwrap_or(true),
+                "{name} must stay optional: {schema}"
+            );
         }
+        // The map is machine-readably a non-empty string-valued object, and
+        // its description names the exclusivity with from/to.
+        let map = &schema["properties"]["map"];
+        assert_eq!(map["minProperties"], 1, "{map}");
+        assert_eq!(map["additionalProperties"]["type"], "string", "{map}");
+        assert!(
+            map["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("互斥"),
+            "{map}"
+        );
     }
 
     /// #48: the `draw_batch` `replace_color` op wraps the single-tool request
@@ -1321,11 +1388,12 @@ mod tests {
             DrawOp::ReplaceColor(ReplaceColorRequest {
                 ref from,
                 ref to,
+                map: None,
                 x0: Some(1),
                 y0: Some(0),
                 x1: Some(0),
                 y1: Some(2),
-            }) if from == "正红" && to == "-"
+            }) if from.as_deref() == Some("正红") && to.as_deref() == Some("-")
         ));
 
         let single = serde_json::from_value::<ReplaceColorRequest>(serde_json::json!({
@@ -1348,7 +1416,7 @@ mod tests {
             owner["properties"]["type"]["const"], "replace_color",
             "{owner}"
         );
-        for name in ["from", "to", "x0", "y0", "x1", "y1"] {
+        for name in ["from", "to", "map", "x0", "y0", "x1", "y1"] {
             assert_eq!(
                 owner["properties"][name]["description"],
                 request["properties"][name]["description"],
@@ -1510,6 +1578,41 @@ mod tests {
         assert_eq!(
             diamond_fields,
             ["brush", "color", "fill", "height", "width", "x", "y"]
+        );
+        // #60 (T5): the `copy_region` payload is frozen to the addressing pair
+        // plus `skip_empty`, and `replace_color` to the two mutually exclusive
+        // forms plus the region.
+        let copy = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "copy_region")
+            .expect("copy_region variant");
+        let mut copy_fields: Vec<&str> = copy["properties"]
+            .as_object()
+            .expect("copy_region properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        copy_fields.sort_unstable();
+        assert_eq!(
+            copy_fields,
+            ["dx", "dy", "skip_empty", "tx", "ty", "x0", "x1", "y0", "y1"]
+        );
+        let replace = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "replace_color")
+            .expect("replace_color variant");
+        let mut replace_fields: Vec<&str> = replace["properties"]
+            .as_object()
+            .expect("replace_color properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        replace_fields.sort_unstable();
+        assert_eq!(
+            replace_fields,
+            ["from", "map", "to", "x0", "x1", "y0", "y1"]
         );
     }
 

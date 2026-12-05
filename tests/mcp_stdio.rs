@@ -1625,6 +1625,8 @@ fn stdio_geometry_clips_signed_coordinates_and_rejects_out_of_range() {
         json!({"type":"line","x0":300,"y0":0,"x1":1,"y1":1,"color":"H7"}),
         json!({"type":"line","x0":-129,"y0":0,"x1":1,"y1":1,"color":"H7"}),
         json!({"type":"curve","points":[[0,0],[2,257]],"color":"H7"}),
+        // #60 (T5): `pixels` text coordinates share the same bounds.
+        json!({"type":"pixels","pixels":"0 257 F2"}),
     ] {
         let rejected = process.exchange(
             id,
@@ -1662,7 +1664,8 @@ fn stdio_fully_clipped_steps_warn_and_skip_undo() {
         "tools/call",
         json!({"name":"draw_batch","arguments":{"preview":"none","ops":[
             {"type":"pixels","pixels":"0 0 纯黑"},
-            {"type":"circle","x":200,"y":200,"diameter":4,"color":"H7","fill":true}
+            {"type":"circle","x":200,"y":200,"diameter":4,"color":"H7","fill":true},
+            {"type":"pixels","pixels":"8 8 纯黑","brush":4}
         ]}}),
     );
     assert!(!tool_failed(&warned), "{warned}");
@@ -1670,6 +1673,9 @@ fn stdio_fully_clipped_steps_warn_and_skip_undo() {
     assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
     assert!(text.contains("第 2 步"), "{text}");
     assert!(text.contains("circle"), "{text}");
+    // #60 (T5): a fully clipped `pixels` step warns through the same channel.
+    assert!(text.contains("第 3 步"), "{text}");
+    assert!(text.contains("pixels"), "{text}");
     assert!(!text.contains("第 1 步"), "{text}");
     assert!(text.contains("可撤回 1 步"), "{text}");
 
@@ -1931,8 +1937,14 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
     );
 }
 
+/// #60 (T5): a thick `pixels` brush needs no grid alignment and clips its
+/// down-right `N×N` footprint at the canvas edges — the same cells a stroke
+/// stamp at the same landing point would cover. Landing points may also carry
+/// bounded signed coordinates (`-1 5`), where the footprint clips at the left
+/// edge. Expected squares are hand-counted from the ticket rule 「一律从落点向
+/// 右下铺 N×N 并裁剪到画布」.
 #[test]
-fn stdio_draw_pixels_names_thick_brush_footprint_overflow() {
+fn stdio_pixels_brush_footprints_clip_without_grid_alignment() {
     let output = tempfile::tempdir().unwrap();
     let mut process = Process::spawn(
         output.path(),
@@ -1957,31 +1969,43 @@ fn stdio_draw_pixels_names_thick_brush_footprint_overflow() {
         json!({"name":"create_canvas","arguments":{"width":10,"height":10,"palette":"24"}}),
     );
 
-    // The landing point (8, 0) is inside the 10×10 canvas and aligned to the
-    // 4×4 grid, but the 4×4 footprint runs to x=12. The tool error must name
-    // the brush and the footprint, not just report the landing point as
-    // out of bounds.
-    let failed = process.request(
+    // Brush 4 at (8, 0) keeps (8..10)×(0..4) of its square, brush 2 at the
+    // unaligned (1, 3) paints (1..3)×(3..5), and brush 2 at (-1, 5) keeps
+    // (0, 5) and (0, 6) of its square. 8 + 4 + 2 = 14 cells in one batch.
+    let drawn = process.request(
         3,
         "tools/call",
-        one_op("pixels", json!({"pixels":"8 0 正红","brush":4})),
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":"8 0 F5","brush":4},
+            {"type":"pixels","pixels":"1 3 纯黑","brush":2},
+            {"type":"pixels","pixels":"-1 5 A4","brush":2}
+        ]}}),
     );
-    assert_eq!(failed["isError"], true, "{failed}");
-    let text = failed["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("4×4"), "{text}");
-    assert!(text.contains("(8..12, 0..4)"), "{text}");
-    assert!(text.contains("0..10 x 0..10"), "{text}");
-
-    // Brush 1 still gets the short coordinate-only wording.
-    let thin = process.request(
-        4,
-        "tools/call",
-        one_op("pixels", json!({"pixels":"10 0 正红","brush":1})),
-    );
-    assert_eq!(thin["isError"], true, "{thin}");
-    let text = thin["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("坐标越界"), "{text}");
-    assert!(!text.contains('×'), "{text}");
+    assert!(!tool_failed(&drawn), "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("共绘制 14 个格"), "{text}");
+    let img = image::load_from_memory(&tool_png(&drawn))
+        .unwrap()
+        .to_rgb8();
+    let red = [0xE7, 0x00, 0x2F];
+    let black = [0, 0, 0];
+    let yellow = [0xFB, 0xED, 0x56];
+    let white = [254, 255, 255];
+    for x in 8..10u32 {
+        for y in 0..4u32 {
+            assert_eq!(cell(&img, x, y), red, "brush4 {x},{y}");
+        }
+    }
+    for (x, y) in [(1, 3), (2, 3), (1, 4), (2, 4)] {
+        assert_eq!(cell(&img, x, y), black, "brush2 {x},{y}");
+    }
+    for (x, y) in [(0, 5), (0, 6)] {
+        assert_eq!(cell(&img, x, y), yellow, "clipped {x},{y}");
+    }
+    // The clipped-away columns and rows stay untouched.
+    for (x, y) in [(7, 0), (8, 4), (0, 3), (1, 5), (0, 4), (3, 3)] {
+        assert_eq!(cell(&img, x, y), white, "outside {x},{y}");
+    }
 }
 
 /// #35, highest seam: the cap and the file contract hold through the MCP stdio
@@ -2654,12 +2678,18 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     let steps = &tool(&listed, "undo")["inputSchema"]["properties"]["steps"];
     assert_eq!(steps["minimum"], 1, "{steps}");
 
-    // #48: `replace_color` publishes required `from` / `to` color strings, the
-    // four optional region coordinates and strict fields in its batch payload.
+    // #48 / #60 (T5): `replace_color` publishes the two mutually exclusive
+    // forms as optional fields — `from` / `to` (nullable color strings) and a
+    // non-empty `map` — plus the four optional region coordinates, and strict
+    // fields in its batch payload.
     let replace = op_variant(&variants, "replace_color");
     for name in ["from", "to"] {
         let field = resolve(replace, &replace["properties"][name]);
-        assert_eq!(field["type"], "string", "{name}: {field}");
+        assert_eq!(
+            field["type"],
+            serde_json::json!(["string", "null"]),
+            "{name}: {field}"
+        );
         assert!(
             has_chinese(field["description"].as_str().unwrap_or_default()),
             "{name}: {field}"
@@ -2669,10 +2699,16 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|item| item == name),
-            "{name} must be required: {replace}"
+                .all(|item| item != name),
+            "{name} must stay optional: {replace}"
         );
     }
+    let map = resolve(replace, &replace["properties"]["map"]);
+    assert_eq!(map["minProperties"], 1, "{map}");
+    assert_eq!(map["additionalProperties"]["type"], "string", "{map}");
+    let map_description = map["description"].as_str().unwrap_or_default();
+    assert!(has_chinese(map_description), "{map}");
+    assert!(map_description.contains("互斥"), "{map}");
     for name in ["x0", "y0", "x1", "y1"] {
         let field = resolve(replace, &replace["properties"][name]);
         assert!(
@@ -2689,6 +2725,24 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
         );
     }
     assert_eq!(replace["additionalProperties"], false, "{replace}");
+
+    // #60 (T5): `copy_region` publishes the optional `skip_empty` boolean whose
+    // description spells out both behaviours (整块覆盖 vs 透明叠加).
+    let copy = op_variant(&variants, "copy_region");
+    let skip_empty = resolve(copy, &copy["properties"]["skip_empty"]);
+    assert_eq!(skip_empty["type"], "boolean", "{skip_empty}");
+    let skip_description = skip_empty["description"].as_str().unwrap_or_default();
+    assert!(has_chinese(skip_description), "{skip_empty}");
+    assert!(skip_description.contains("空格"), "{skip_empty}");
+    assert!(
+        copy["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item != "skip_empty"),
+        "skip_empty must stay optional: {copy}"
+    );
+    assert_eq!(copy["additionalProperties"], false, "{copy}");
 
     // #56: `DrawOp` reuses the kept request structs, so the batch payloads
     // publish the same bounds and the eleven frozen op names — the four
@@ -3706,6 +3760,357 @@ fn stdio_replace_color_keeps_history_and_composes_inside_batches() {
     assert!(text.contains("共绘制 0 个格"), "{text}");
     let undone = process.request(16, "tools/call", json!({"name":"undo","arguments":{}}));
     assert_eq!(response_png(&undone), blank);
+}
+
+/// #60 (T5): `copy_region`'s `skip_empty` over the wire — `false` covers the
+/// destination block cell for cell (source 空格 included), `true` overlays
+/// only the source's beads and keeps the destination cells under source 空格.
+#[test]
+fn stdio_copy_region_skip_empty_overlays_only_beads() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":6,"height":1,"palette":"24"}}),
+    );
+    // Row: [正红, 空格, 纯黑, 纯黑, 纯黑, 纯黑].
+    process.request(
+        3,
+        "tools/call",
+        one_op(
+            "pixels",
+            json!({"pixels":"0 0 正红 1 0 - 2 0 纯黑 3 0 纯黑 4 0 纯黑 5 0 纯黑"}),
+        ),
+    );
+    // Source [正红, 空格] onto (2, 0) with skip_empty, onto (4, 0) without.
+    let copied = process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":0,"tx":2,"ty":0,"skip_empty":true},
+            {"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":0,"tx":4,"ty":0,"skip_empty":false}
+        ]}}),
+    );
+    assert!(!tool_failed(&copied), "{copied}");
+    let text = copied["content"][0]["text"].as_str().unwrap();
+    // 1 changed cell in the overlay + 2 in the covered block.
+    assert!(text.contains("共绘制 3 个格"), "{text}");
+    let img = image::load_from_memory(&tool_png(&copied)).unwrap();
+    let rgb = img.to_rgb8();
+    let red = [0xFC, 0x3D, 0x46];
+    let black = [0, 0, 0];
+    // The overlay copy keeps 纯黑 under the source's 空格 …
+    assert_eq!(cell(&rgb, 2, 0), red, "overlay bead");
+    assert_eq!(cell(&rgb, 3, 0), black, "overlay keeps the bead");
+    // … the covered block gets the 空格 too.
+    assert_eq!(cell(&rgb, 4, 0), red, "covered bead");
+    assert_eq!(img.to_rgba8().get_pixel(40, 0).0[3], 0, "covered 空格");
+    // The source stays put.
+    assert_eq!(cell(&rgb, 0, 0), red, "source bead");
+    assert_eq!(img.to_rgba8().get_pixel(8, 0).0[3], 0, "source 空格");
+}
+
+/// #60 (T5): `copy_region` destination clipping over the wire — an overhanging
+/// destination writes its surviving cells (fed from the matching source
+/// cells), a fully clipped destination warns with its 1-based step number and
+/// leaves the sheet untouched, while source endpoints and the dx/dy vs tx/ty
+/// exclusivity keep rejecting whole calls.
+#[test]
+fn stdio_copy_region_clips_the_destination_and_warns_when_fully_clipped() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":2,"palette":"24"}}),
+    );
+    let drawn = process.request(
+        3,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 正红"})),
+    );
+    assert!(!tool_failed(&drawn), "{drawn}");
+
+    // dx=3: the 2-cell source lands at (3..5, 0) and keeps (3, 0), fed from
+    // source (0, 0) — 正红.
+    let copied = process.request(
+        4,
+        "tools/call",
+        one_op(
+            "copy_region",
+            json!({"x0":0,"y0":0,"x1":1,"y1":0,"dx":3,"dy":0}),
+        ),
+    );
+    assert!(!tool_failed(&copied), "{copied}");
+    let text = copied["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("共绘制 1 个格"), "{text}");
+    let img = image::load_from_memory(&tool_png(&copied))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(cell(&img, 3, 0), [0xFC, 0x3D, 0x46], "clipped destination");
+    assert_eq!(cell(&img, 2, 0), [254, 255, 255], "outside the block");
+    let copied_png = tool_png(&copied);
+
+    // A fully clipped destination warns with its step number and changes
+    // nothing.
+    let warned = process.request(
+        5,
+        "tools/call",
+        one_op(
+            "copy_region",
+            json!({"x0":0,"y0":0,"x1":0,"y1":0,"tx":9,"ty":0}),
+        ),
+    );
+    assert!(!tool_failed(&warned), "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步"), "{text}");
+    assert!(text.contains("copy_region"), "{text}");
+    assert!(text.contains("共绘制 0 个格"), "{text}");
+    let still = process.request(
+        6,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"clip-kept","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), copied_png);
+
+    // Source endpoints and the addressing exclusivity still reject whole calls.
+    let mut id = 7u64;
+    for (arguments, expected) in [
+        (
+            one_op(
+                "copy_region",
+                json!({"x0":0,"y0":0,"x1":9,"y1":0,"dx":1,"dy":0}),
+            ),
+            "坐标越界",
+        ),
+        (
+            one_op(
+                "copy_region",
+                json!({"x0":0,"y0":0,"x1":0,"y1":0,"dx":1,"dy":0,"tx":2,"ty":0}),
+            ),
+            "只能给一组",
+        ),
+        (
+            one_op("copy_region", json!({"x0":0,"y0":0,"x1":0,"y1":0})),
+            "只能给一组",
+        ),
+    ] {
+        let response = process.exchange(id, "tools/call", arguments);
+        id += 1;
+        assert!(tool_failed(&response), "{response}");
+        assert!(failure_text(&response).contains(expected), "{response}");
+    }
+    let final_png = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"rejects-kept","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&final_png), copied_png);
+}
+
+/// #60 (T5): `replace_color` accepts exactly two parameter forms over the
+/// wire — `from` + `to` together, or a non-empty `map` alone. Both forms at
+/// once (互斥), half a pair, an empty map and no parameters at all are whole
+/// call errors that leave the sheet untouched.
+#[test]
+fn stdio_replace_color_rejects_ambiguous_parameter_combinations() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":2,"height":1,"palette":"24"}}),
+    );
+    let drawn = process.request(
+        3,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 正红"})),
+    );
+    let painted = tool_png(&drawn);
+
+    let bad = [
+        (
+            r#"{"from":"正红","to":"纯黑","map":{"正红":"纯黑"}}"#,
+            "互斥",
+        ),
+        (r#"{"from":"正红","map":{"正红":"纯黑"}}"#, "互斥"),
+        (r#"{"to":"纯黑","map":{"正红":"纯黑"}}"#, "互斥"),
+        (r#"{"from":"正红"}"#, "to"),
+        (r#"{"to":"纯黑"}"#, "from"),
+        (r#"{"map":{}}"#, "map"),
+        (r#"{}"#, "from"),
+    ];
+    let mut id = 4u64;
+    for (arguments, expected) in bad {
+        let payload: Value = serde_json::from_str(arguments).unwrap();
+        let response = process.exchange(id, "tools/call", one_op("replace_color", payload));
+        id += 1;
+        assert!(tool_failed(&response), "{arguments} -> {response}");
+        let text = failure_text(&response);
+        assert!(text.contains(expected), "{arguments} -> {text}");
+    }
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"combo-kept","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), painted);
+}
+
+/// #60 (T5): the `map` form replaces in one pass over the wire — `A→B, B→C`
+/// never chains — conflicting sources are rejected whole, and identity or
+/// zero-match maps report zero written cells without recording an undo step.
+#[test]
+fn stdio_replace_color_map_replaces_in_one_pass_and_rejects_conflicts() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":3,"height":1,"palette":"24"}}),
+    );
+    process.request(
+        3,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 正红 1 0 纯黑 2 0 正红"})),
+    );
+
+    // 正红→纯黑 and 纯黑→明黄 in one pass: the 正红 cells end at 纯黑, only
+    // the original 纯黑 cell becomes 明黄.
+    let replaced = process.request(
+        4,
+        "tools/call",
+        one_op(
+            "replace_color",
+            json!({"map":{"正红":"纯黑","纯黑":"明黄"}}),
+        ),
+    );
+    assert!(!tool_failed(&replaced), "{replaced}");
+    let text = replaced["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("共绘制 3 个格"), "{text}");
+    let img = image::load_from_memory(&tool_png(&replaced))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(cell(&img, 0, 0), [0, 0, 0], "no chaining on (0, 0)");
+    assert_eq!(cell(&img, 1, 0), [0xFB, 0xED, 0x56], "the original 纯黑");
+    assert_eq!(cell(&img, 2, 0), [0, 0, 0], "no chaining on (2, 0)");
+    let replaced_png = tool_png(&replaced);
+
+    // Two spellings of 正红 (F2) with different targets conflict and reject
+    // the whole call without touching the sheet.
+    let conflict = process.exchange(
+        5,
+        "tools/call",
+        one_op("replace_color", json!({"map":{"正红":"纯黑","F2":"明黄"}})),
+    );
+    assert!(tool_failed(&conflict), "{conflict}");
+    assert!(failure_text(&conflict).contains("冲突"), "{conflict}");
+
+    // Identity and zero-match maps write nothing and record no undo step: the
+    // summary keeps reporting two undo steps (pixels + the map replace).
+    for (id, arguments) in [
+        (6u64, json!({"map":{"明黄":"A4"}})),
+        (7u64, json!({"map":{"中国红":"纯黑"}})),
+    ] {
+        let noop = process.request(id, "tools/call", one_op("replace_color", arguments));
+        assert_ne!(noop["isError"], true, "{noop}");
+        let text = noop["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("共绘制 0 个格"), "{text}");
+        assert!(text.contains("可撤回 2 步"), "{text}");
+    }
+    let still = process.request(
+        8,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"map-kept","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), replaced_png);
+}
+
+/// #60 (T5): the `draw_batch` description and the server instructions document
+/// the unified pixels/copy/replace contract — the down-right clipped brush
+/// footprint with no grid alignment, `skip_empty`'s two behaviours and the
+/// mutually exclusive `from`/`to` vs `map` forms — and the retired
+/// grid-alignment wording is gone.
+#[test]
+fn stdio_tool_descriptions_document_skip_empty_map_and_the_pixels_contract() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    let initialized = process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "t5-contract-doc-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let listed = process.request(2, "tools/list", json!({}));
+
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in ["skip_empty", "map", "互斥", "不串色", "向右下", "透明叠加"] {
+        assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
+    }
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in ["skip_empty", "map", "互斥", "不串色"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+    // The retired thick-brush alignment rule and the retired destination
+    // rejection are gone from both documents.
+    for retired in ["必须是 N 的倍数", "或目标越界整次拒绝"] {
+        assert!(!batch.contains(retired), "{retired} still in: {batch}");
+        assert!(
+            !instructions.contains(retired),
+            "{retired} still in: {instructions}"
+        );
+    }
+}
+
+/// #60 (T5): `create_canvas`'s initial `ops` run through the same structures
+/// and pipeline as `draw_batch` — unaligned thick-brush `pixels`, transparent
+/// `copy_region` and the `replace_color` map behave identically in one call,
+/// and the built picture starts with zero undo steps.
+#[test]
+fn stdio_create_canvas_ops_share_the_pixels_copy_and_replace_contract() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":2,"background":"empty","palette":"24","preview":"pixel","ops":[
+            {"type":"pixels","pixels":"0 0 正红 2 0 纯黑 3 0 纯黑","brush":1},
+            {"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":0,"tx":2,"ty":0,"skip_empty":true},
+            {"type":"replace_color","map":{"纯黑":"明黄"}}
+        ]}}),
+    );
+    assert!(!tool_failed(&created), "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let img = image::load_from_memory(&tool_png(&created)).unwrap();
+    let rgb = img.to_rgb8();
+    // Row 0: [正红, 空格, 正红, 明黄] — the overlay copy kept the 纯黑 bead
+    // under the source 空格 and the map then recolored it in one pass.
+    assert_eq!(cell(&rgb, 0, 0), [0xFC, 0x3D, 0x46], "(0, 0)");
+    assert_eq!(img.to_rgba8().get_pixel(8, 0).0[3], 0, "(1, 0) 空格");
+    assert_eq!(cell(&rgb, 2, 0), [0xFC, 0x3D, 0x46], "(2, 0)");
+    assert_eq!(cell(&rgb, 3, 0), [0xFB, 0xED, 0x56], "(3, 0)");
+    // Row 1 stays empty.
+    for x in 0..4 {
+        assert_eq!(img.to_rgba8().get_pixel(x * 8, 8).0[3], 0, "({x}, 1)");
+    }
 }
 
 #[test]
