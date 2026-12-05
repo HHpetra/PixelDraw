@@ -5461,6 +5461,32 @@ mod tests {
         server.save_image(Parameters(request)).await.unwrap()
     }
 
+    /// One auto-named `save_image` call (no `filename`) with no attached PNG.
+    async fn save_auto(server: &PixelDraw, output: &str) -> CallToolResult {
+        let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
+            "output": output,
+            "return_preview": "none",
+        }))
+        .unwrap();
+        server.save_image(Parameters(request)).await.unwrap()
+    }
+
+    /// One writing `draw_batch` of `x y 颜色` triplets, preview off.
+    async fn draw_pixels(server: &PixelDraw, pixels: &str) {
+        let result = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: pixels.into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+    }
+
     /// #81 (T4)：`filename` 可省略扩展名，或带与所选 `output` 匹配的扩展名
     /// （大小写不敏感；`output=all` 时 `.bfp` 与 `.png` 都算匹配）；不匹配的
     /// 扩展名清晰拒绝，用户给出的大小写拼写原样保留（`cat.PNG` 仍是
@@ -5548,6 +5574,137 @@ mod tests {
             fs::read_dir(dir.path()).unwrap().count(),
             0,
             "被拒绝的 save_image 不留任何文件（含临时文件）"
+        );
+    }
+
+    /// Unix seconds `timestamp_stem` names from, widened a little so a second
+    /// boundary crossing between test and server cannot flake the auto-naming
+    /// tests.
+    fn auto_name_window() -> Vec<String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        (now - 1..=now + 2)
+            .map(|secs| format!("pixeldraw-{secs}"))
+            .collect()
+    }
+
+    /// #81 (T4)：省略 `filename` 自动命名，重试后缀 `-k` 统一插在最终派生后缀
+    /// 之前——`pixeldraw-<ts>-1.bfp` / `.bflog.jsonl.zst` / `.manifest.json` /
+    /// `.png` / `-1-pattern.png`，五份共享同一主干名。
+    #[tokio::test]
+    async fn auto_names_insert_the_retry_suffix_before_every_derived_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        // Block the unsuffixed attempt for every plausible timestamp: one file
+        // per attempt is enough, `names_taken` looks at the whole set.
+        let mut blocked = Vec::new();
+        for stem in auto_name_window() {
+            let name = format!("{stem}.bfp");
+            fs::write(dir.path().join(&name), b"blocked").unwrap();
+            blocked.push(name);
+        }
+        let result = save_auto(&server, "all").await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let mut written = dir_names(dir.path());
+        written.retain(|name| !blocked.contains(name));
+        assert_eq!(written.len(), 5, "{written:?}");
+        let mut stems = std::collections::BTreeSet::new();
+        let mut tails = Vec::new();
+        for name in &written {
+            let rest = name.strip_prefix("pixeldraw-").unwrap();
+            let (digits, tail) = rest.split_once("-1").unwrap();
+            assert!(digits.chars().all(|ch| ch.is_ascii_digit()), "{name}");
+            stems.insert(digits.to_string());
+            tails.push(tail);
+        }
+        tails.sort_unstable();
+        assert_eq!(
+            tails,
+            [
+                "-pattern.png",
+                ".bflog.jsonl.zst",
+                ".bfp",
+                ".manifest.json",
+                ".png"
+            ]
+        );
+        assert_eq!(stems.len(), 1, "五份文件共享同一主干名：{written:?}");
+    }
+
+    /// #81 (T4)：导出不清空内存日志——导出初稿 → 继续绘制 → 另存，两份日志
+    /// 各自完整、互相独立：初稿文件字节不被第二次导出改动，两份都从
+    /// `create_canvas` 起完整记录、各自以自己的 `finalize` 收尾。
+    #[tokio::test]
+    async fn two_trio_exports_keep_both_session_logs_complete_and_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        draw_pixels(&server, "1 1 明黄").await;
+        let result = save_as(&server, "draft", "bfp").await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let draft_zst = fs::read(dir.path().join("draft.bflog.jsonl.zst")).unwrap();
+
+        draw_pixels(&server, "0 1 纯黑").await;
+        let result = save_as(&server, "final", "bfp").await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        // 第一次导出的文件原样保留。
+        assert_eq!(
+            fs::read(dir.path().join("draft.bflog.jsonl.zst")).unwrap(),
+            draft_zst
+        );
+
+        let draft = zstd::decode_all(&draft_zst[..]).unwrap();
+        let final_log = zstd::decode_all(
+            &fs::read(dir.path().join("final.bflog.jsonl.zst")).unwrap()[..],
+        )
+        .unwrap();
+        let draft_lines: Vec<serde_json::Value> = draft
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        let final_lines: Vec<serde_json::Value> = final_log
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        // 初稿：header + create_canvas + 第一笔 draw_batch + finalize。
+        assert_eq!(draft_lines.len(), 4, "{draft_lines:?}");
+        assert_eq!(draft_lines[3]["type"], "finalize");
+        assert_eq!(draft_lines[3]["effective_ops"], 2);
+        // 另存：内存日志未被清空，从建画布起的全部历史 + 第二笔 + 新 finalize。
+        assert_eq!(final_lines.len(), 5, "{final_lines:?}");
+        assert_eq!(final_lines[4]["type"], "finalize");
+        assert_eq!(final_lines[4]["effective_ops"], 3);
+        // 共同的历史逐行一致，且两份 finalize 各自锚定自己的导出时刻。
+        assert_eq!(draft_lines[..3], final_lines[..3]);
+        assert_ne!(
+            draft_lines[3]["canvas_sha256"], final_lines[4]["canvas_sha256"],
+            "两次导出的画布不同，finalize 各自锚定自己的导出快照"
+        );
+    }
+
+    /// #81 (T4)：自动命名重试最多 100 个数字后缀；全部被占时整次拒绝、不写
+    /// 任何文件。
+    #[tokio::test]
+    async fn auto_names_give_up_after_the_hundredth_retry_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        let mut blocked = 0;
+        for stem in auto_name_window() {
+            fs::write(dir.path().join(format!("{stem}.bfp")), b"blocked").unwrap();
+            blocked += 1;
+            for retry in 1..=100 {
+                fs::write(dir.path().join(format!("{stem}-{retry}.bfp")), b"blocked").unwrap();
+                blocked += 1;
+            }
+        }
+        let result = save_auto(&server, "bfp").await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(tool_text(&result).contains("已存在"));
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            blocked,
+            "放弃重试时不写任何文件"
         );
     }
 
