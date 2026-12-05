@@ -2,7 +2,7 @@ use rmcp::schemars;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-use crate::canvas::{COORD_MAX, COORD_MIN, MAX_SIZE, PixelUpdate};
+use crate::canvas::{COORD_MAX, COORD_MIN, MAX_POLYGON_POINTS, MAX_SIZE, PixelUpdate};
 use crate::shapes::grid_columns;
 
 pub(crate) const MAX_PIXEL_BYTES: usize = 1024 * 1024;
@@ -471,6 +471,28 @@ pub(crate) struct GridRequest {
     pub(crate) flip_y: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PolygonRequest {
+    /// 顶点列表，每项为 [x, y]，至少 3 个顶点、最多 1024 个顶点，末点到首点自动闭合。每个坐标都是有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝。
+    // `minItems` 3 mirrors `Canvas::paint_polygon`'s "at least 3 vertices"
+    // rejection and `maxItems` reads `MAX_POLYGON_POINTS` directly, so neither
+    // bound can drift from the runtime limit (locked in `mod tests`).
+    #[schemars(
+        with = "Vec<[BoundedCoord; 2]>",
+        extend("minItems" = 3, "maxItems" = MAX_POLYGON_POINTS)
+    )]
+    pub(crate) points: Vec<[i32; 2]>,
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
+    pub(crate) color: String,
+    /// true 为按格心奇偶规则填充多边形内部，false 为沿顶点连线首尾闭合描边
+    pub(crate) fill: bool,
+    /// 描边线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 pixels 一致），坐标不必对齐网格；填充时忽略
+    #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    pub(crate) brush: Option<u32>,
+}
+
 #[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UndoRequest {
@@ -576,6 +598,8 @@ pub(crate) enum DrawOp {
     Curve(DrawCurveRequest),
     /// 字符点阵（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到规范化色号或 -；. 跳过不覆盖已有格子、- 清为空格（不是 H2 白豆）；先 flip_x/flip_y 翻转点阵，再以 (x, y) 为左上角按 scale×scale 实心方块展开写入并裁剪
     Grid(GridRequest),
+    /// 任意多边形：points 为 [x, y] 顶点列（3 到 1024 个，末点到首点自动闭合）；fill=true 按格心奇偶规则填充内部，fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边（描边可用 brush）
+    Polygon(PolygonRequest),
     /// 油漆桶
     FloodFill(FloodFillRequest),
     /// 无状态换色：from 与 to 成对给定做单组替换，或只给非空 map 做批量映射（两者互斥；单遍原子替换，A→B、B→C 不串色）
@@ -1655,6 +1679,7 @@ mod tests {
             r#"{"type":"replace_color","from":"正红","to":"-"}"#,
             r#"{"type":"replace_color","from":"-","to":"纯黑","x0":0,"y0":0,"x1":1,"y1":1}"#,
             r#"{"type":"grid","x":0,"y":0,"legend":{"a":"纯黑"},"rows":["a"],"scale":2,"flip_x":true}"#,
+            r#"{"type":"polygon","points":[[0,0],[4,0],[0,4]],"color":"纯黑","fill":true,"brush":2}"#,
         ];
         for json in valid {
             assert!(serde_json::from_str::<DrawOp>(json).is_ok(), "{json}");
@@ -1689,6 +1714,9 @@ mod tests {
             // The grid keeps only its character-matrix fields.
             r#"{"type":"grid","x":0,"y":0,"rows":["a"],"colour":"纯黑"}"#,
             r#"{"type":"grid","x":0,"y":0,"rows":["a"],"fill":true}"#,
+            // The polygon keeps only its vertex-list fields.
+            r#"{"type":"polygon","points":[[0,0],[4,0],[0,4]],"color":"纯黑","fill":true,"radius":1}"#,
+            r#"{"type":"polygon","points":[[0,0],[4,0],[0,4]],"color":"纯黑","fill":true,"width":2}"#,
         ];
         for json in bad {
             let err = serde_json::from_str::<DrawOp>(json)
@@ -1788,6 +1816,70 @@ mod tests {
         }
     }
 
+    /// #66 (T3): the `polygon` op payload is strict and machine-readable —
+    /// `points` publishes 3..=1024 `[x, y]` pairs of the bounded signed
+    /// coordinates, `fill` is required, `brush` is the 1/2/4/8 enum that
+    /// defaults to missing (= 1), an unknown field is rejected with exactly the
+    /// single-request error text, and the `color` description spells out
+    /// `- 清为空格（不是 H2 白豆）` like every other color field.
+    #[test]
+    fn polygon_declares_the_vertex_list_with_machine_readable_bounds() {
+        let op: DrawOp = serde_json::from_str(
+            r#"{"type":"polygon","points":[[0,0],[4,0],[0,4]],"color":"纯黑","fill":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::Polygon(PolygonRequest {
+                ref points,
+                ref color,
+                fill: true,
+                brush: None,
+            }) if points == &[[0, 0], [4, 0], [0, 4]] && color == "纯黑"
+        ));
+
+        let single = serde_json::from_value::<PolygonRequest>(serde_json::json!({
+            "points": [[0, 0], [4, 0], [0, 4]], "color": "纯黑", "fill": true, "colour": "纯黑"
+        }))
+        .unwrap_err()
+        .to_string();
+        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "polygon",
+            "points": [[0, 0], [4, 0], [0, 4]],
+            "color": "纯黑",
+            "fill": true,
+            "colour": "纯黑"
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(single.contains("unknown field"), "{single}");
+        assert_eq!(batch, single);
+
+        let schema = serde_json::to_value(schemars::schema_for!(PolygonRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let brush = &schema["properties"]["brush"];
+        assert_eq!(brush["type"], "integer", "{brush}");
+        assert_eq!(brush["enum"], serde_json::json!([1, 2, 4, 8]), "{brush}");
+        assert_eq!(schema["properties"]["fill"]["type"], "boolean", "{schema}");
+        for name in ["points", "color", "fill", "brush"] {
+            let description = schema["properties"][name]["description"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(!description.is_empty(), "{name}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{name}: {description}"
+            );
+        }
+        let color = schema["properties"]["color"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(color.contains("`-` 清为空格"), "{color}");
+        assert!(color.contains("不是 H2 白豆"), "{color}");
+    }
+
     /// Locks the measured serde behaviour that makes struct reuse safe:
     /// (1) an unknown field in a newtype payload is strictly rejected even
     /// though the enum-level `deny_unknown_fields` does not reach newtype
@@ -1829,7 +1921,7 @@ mod tests {
     fn draw_batch_schema_describes_every_operation_field() {
         let schema = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
         let variants = schema["oneOf"].as_array().expect("oneOf variants");
-        assert_eq!(variants.len(), 12, "{schema}");
+        assert_eq!(variants.len(), 13, "{schema}");
         let mut tags = Vec::new();
         for variant in variants {
             let description = variant["description"].as_str().unwrap_or_default();
@@ -1859,6 +1951,7 @@ mod tests {
                 "grid",
                 "line",
                 "pixels",
+                "polygon",
                 "rect",
                 "replace_color",
                 "triangle",
@@ -1935,6 +2028,21 @@ mod tests {
             grid_fields,
             ["flip_x", "flip_y", "legend", "rows", "scale", "x", "y"]
         );
+        // #66 (T3): the `polygon` payload is frozen to the vertex-list
+        // contract — points, color, fill and the stroke brush.
+        let polygon = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "polygon")
+            .expect("polygon variant");
+        let mut polygon_fields: Vec<&str> = polygon["properties"]
+            .as_object()
+            .expect("polygon properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        polygon_fields.sort_unstable();
+        assert_eq!(polygon_fields, ["brush", "color", "fill", "points"]);
     }
 
     fn assert_palette_enum(schema: &serde_json::Value, owner: &str) {
@@ -2111,6 +2219,26 @@ mod tests {
             item = curve
                 .pointer(reference.trim_start_matches('#'))
                 .unwrap_or_else(|| panic!("unresolvable $ref {reference} in {curve}"));
+        }
+        assert_eq!(item["minimum"], COORD_MIN, "{item}");
+        assert_eq!(item["maximum"], COORD_MAX, "{item}");
+
+        // #66 (T3): `polygon` `points` are 3..=1024 pairs of the same signed
+        // coordinates (the item schema is a `$ref`, so follow it exactly like
+        // the curve path points).
+        let polygon = serde_json::to_value(schemars::schema_for!(PolygonRequest)).unwrap();
+        let points = &polygon["properties"]["points"];
+        assert_eq!(points["minItems"], 3, "{points}");
+        assert_eq!(
+            points["maxItems"],
+            serde_json::json!(MAX_POLYGON_POINTS),
+            "{points}"
+        );
+        let mut item = &points["items"]["items"];
+        while let Some(reference) = item.get("$ref").and_then(|r| r.as_str()) {
+            item = polygon
+                .pointer(reference.trim_start_matches('#'))
+                .unwrap_or_else(|| panic!("unresolvable $ref {reference} in {polygon}"));
         }
         assert_eq!(item["minimum"], COORD_MIN, "{item}");
         assert_eq!(item["maximum"], COORD_MAX, "{item}");

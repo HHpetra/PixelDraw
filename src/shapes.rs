@@ -131,9 +131,8 @@ impl Clip {
 
     /// True when `(x, y)` lies inside the inclusive rectangle.
     ///
-    /// The rasterizers clip per row and column span, so this cell-level check
-    /// stays for tests.
-    #[cfg(test)]
+    /// The row/span rasterizers clip per row and column span; the polygon
+    /// stroke clips point by point, so this cell-level check is its clip.
     pub const fn contains(self, x: i32, y: i32) -> bool {
         self.x0 <= x && x <= self.x1 && self.y0 <= y && y <= self.y1
     }
@@ -535,6 +534,176 @@ pub fn triangle_fill_points(
         }
     }
     points
+}
+
+/// Filled cells of an arbitrary polygon under the even-odd rule.
+///
+/// A cell belongs to the fill when the closed polyline
+/// `p[0] → p[1] → … → p[n-1] → p[0]` crosses the horizontal line through its
+/// center `(gx + 0.5, gy + 0.5)` an odd number of times — or when that center
+/// lands exactly on the boundary, the same inclusive convention as the pixel
+/// circle / ellipse / diamond `<=` predicate, so single-cell corners and
+/// extremely narrow strips never drop a cell.
+///
+/// Everything is exact doubled-integer arithmetic: vertices double to even
+/// coordinates and a scanline sits at the odd `2*gy + 1`, so a scanline never
+/// hits a vertex, a horizontal edge never crosses anything and a duplicate
+/// vertex contributes a zero-length edge that vanishes. Each crossing is the
+/// exact rational `num / den` of its edge with the scanline, so a center on an
+/// edge is compared exactly instead of being rounded one way or the other.
+/// The closing edge is edge `n-1 → 0`, counted by exactly the same rule as
+/// every other edge.
+///
+/// Degenerate (zero-area / collinear) polygons fall out of the same rule with
+/// no special case: usually empty, but a chain that runs exactly through cell
+/// centers keeps those cells.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
+pub fn polygon_fill_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    polygon_fill_points_inner(points, None)
+}
+
+/// `polygon_fill_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn polygon_fill_points_clipped(points: &[(i32, i32)], clip: Clip) -> Vec<(i32, i32)> {
+    polygon_fill_points_inner(points, Some(clip))
+}
+
+fn polygon_fill_points_inner(points: &[(i32, i32)], clip: Option<Clip>) -> Vec<(i32, i32)> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    // The fill stays inside the vertices' bounding box (convex hull), and cell
+    // centers sit at `gy + 0.5`, so only rows `top ..= bottom - 1` can hold one.
+    let mut top = i64::from(points[0].1);
+    let mut bottom = top;
+    for &(_, y) in points {
+        let y = i64::from(y);
+        top = top.min(y);
+        bottom = bottom.max(y);
+    }
+    let (first, last) = match clip {
+        Some(clip) => match clip.rows(top, bottom - 1) {
+            Some(rows) => rows,
+            None => return Vec::new(),
+        },
+        None => (top, bottom - 1),
+    };
+    let doubled: Vec<(i64, i64)> = points
+        .iter()
+        .map(|&(x, y)| (2 * i64::from(x), 2 * i64::from(y)))
+        .collect();
+    let mut crossings: Vec<(i64, i64)> = Vec::with_capacity(points.len());
+    let mut spans: Vec<(i64, i64)> = Vec::new();
+    let mut out = Vec::new();
+    for gy in first..=last {
+        let scan = 2 * gy + 1;
+        crossings.clear();
+        for index in 0..doubled.len() {
+            let (x0, y0) = doubled[index];
+            let (x1, y1) = doubled[(index + 1) % doubled.len()];
+            if y0 == y1 {
+                continue;
+            }
+            // Half-open in `y` with the strict form: `scan` is odd and the
+            // endpoints are even, so equality is impossible and each shared
+            // vertex is counted by exactly one of its two edges.
+            if (y0 < scan && scan < y1) || (y1 < scan && scan < y0) {
+                let mut num = x0 * (y1 - y0) + (x1 - x0) * (scan - y0);
+                let mut den = y1 - y0;
+                if den < 0 {
+                    num = -num;
+                    den = -den;
+                }
+                crossings.push((num, den));
+            }
+        }
+        crossings.sort_unstable_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)));
+        spans.clear();
+        for pair in crossings.as_chunks::<2>().0 {
+            let (lo_num, lo_den) = pair[0];
+            let (hi_num, hi_den) = pair[1];
+            // Centers `2*gx + 1` inside `[lo, hi]` with both ends inclusive:
+            // `gx >= ceil((lo - 1) / 2)` and `gx <= floor((hi - 1) / 2)`, where
+            // `lo = lo_num / lo_den` and `hi = hi_num / hi_den` are the exact
+            // doubled crossing coordinates.
+            let lo = ceil_div(lo_num - lo_den, 2 * lo_den);
+            let hi = floor_div(hi_num - hi_den, 2 * hi_den);
+            if lo > hi {
+                continue;
+            }
+            match spans.last_mut() {
+                // Coincident crossings can hand the shared boundary cell to two
+                // spans; merge so every cell is emitted once.
+                Some(last) if lo <= last.1 + 1 => last.1 = last.1.max(hi),
+                _ => spans.push((lo, hi)),
+            }
+        }
+        for &(lo, hi) in &spans {
+            let (lo, hi) = match clip {
+                Some(clip) => match clip.cols(lo, hi) {
+                    Some(cols) => cols,
+                    None => continue,
+                },
+                None => (lo, hi),
+            };
+            let gy = i32::try_from(gy).expect("row fits i32");
+            for x in lo..=hi {
+                out.push((i32::try_from(x).expect("column fits i32"), gy));
+            }
+        }
+    }
+    out
+}
+
+/// `ceil(value / divisor)` for a positive divisor.
+fn ceil_div(value: i64, divisor: i64) -> i64 {
+    debug_assert!(divisor > 0);
+    value.div_euclid(divisor) + i64::from(value.rem_euclid(divisor) != 0)
+}
+
+/// `floor(value / divisor)` for a positive divisor.
+fn floor_div(value: i64, divisor: i64) -> i64 {
+    debug_assert!(divisor > 0);
+    value.div_euclid(divisor)
+}
+
+/// Closed vertex-to-vertex stroke of an arbitrary polygon.
+///
+/// Every `(points[i], points[(i + 1) % n])` pair — the closing edge included —
+/// is drawn with the symmetric [`line_points`] Bresenham, so the ring has no
+/// gap at the first/last vertex and a degenerate collinear polygon still draws
+/// its full (retraced) polyline. Segment direction never matters.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
+pub fn polygon_stroke_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    polygon_stroke_points_inner(points, None)
+}
+
+/// `polygon_stroke_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn polygon_stroke_points_clipped(points: &[(i32, i32)], clip: Clip) -> Vec<(i32, i32)> {
+    polygon_stroke_points_inner(points, Some(clip))
+}
+
+fn polygon_stroke_points_inner(points: &[(i32, i32)], clip: Option<Clip>) -> Vec<(i32, i32)> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for index in 0..points.len() {
+        let (x0, y0) = points[index];
+        let (x1, y1) = points[(index + 1) % points.len()];
+        for (x, y) in line_points(x0, y0, x1, y1) {
+            if let Some(clip) = clip
+                && !clip.contains(x, y)
+            {
+                continue;
+            }
+            out.push((x, y));
+        }
+    }
+    out
 }
 
 /// Filled pixel ellipse anchored at the top-left `(x, y)`.
@@ -2013,6 +2182,243 @@ mod tests {
         }
     }
 
+    // --- Polygon: even-odd cell-center fill and the closed vertex stroke ---
+
+    /// Cells rendered as `#` / `.` rows over the `(x0, y0)`-anchored
+    /// `width × height` box, so polygon expectations can be written as
+    /// hand-drawn literal art instead of re-derived point lists.
+    fn art(cells: &HashSet<(i32, i32)>, x0: i32, y0: i32, width: i32, height: i32) -> Vec<String> {
+        (0..height)
+            .map(|row| {
+                (0..width)
+                    .map(|col| {
+                        if cells.contains(&(x0 + col, y0 + row)) {
+                            '#'
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn rows(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| (*line).to_string()).collect()
+    }
+
+    /// #66 (T3): the polygon fill is the deterministic even-odd cell-center
+    /// scanline — a cell belongs to the fill when the closed polyline crosses
+    /// the horizontal line through its center `(gx + 0.5, gy + 0.5)` an odd
+    /// number of times to its left. The literal art is hand-derived from that
+    /// rule (the square's four centers sit strictly inside, the 45° triangle
+    /// keeps `4 - row` centers per row, the trapezoid's slanted sides take a
+    /// center in when it falls on or inside the side).
+    #[test]
+    fn polygon_fill_is_the_even_odd_cell_center_scanline() {
+        // Axis-aligned square over the four unit cells of the box.
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(0, 0), (2, 0), (2, 2), (0, 2)])),
+                0,
+                0,
+                4,
+                4
+            ),
+            rows(&["##..", "##..", "....", "...."])
+        );
+        // Right triangle with a 45° hypotenuse `x + y = 4`; the centers with
+        // `gx + gy + 1 <= 4` stay in, which is `4 - row` cells on row `row`.
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(0, 0), (4, 0), (0, 4)])),
+                0,
+                0,
+                4,
+                4
+            ),
+            rows(&["####", "###.", "##..", "#..."])
+        );
+        // Trapezoid `(1,0) (3,0) (4,4) (0,4)`: the sides reach the half-cell
+        // marks only from row 2 down, so the top rows stay one cell narrower.
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(1, 0), (3, 0), (4, 4), (0, 4)])),
+                0,
+                0,
+                4,
+                4
+            ),
+            rows(&[".##.", ".##.", "####", "####"])
+        );
+    }
+
+    /// #66 (T3): concave and self-intersecting polygons pair the sorted
+    /// crossings the even-odd way — one span per crossing pair, never the
+    /// winding fill. The U-shape crosses four times per interior row and keeps
+    /// two spans; the four-point star keeps its thin arms; the bowtie keeps
+    /// both lobes where the winding rule would drop one.
+    #[test]
+    fn polygon_fill_pairs_crossings_the_even_odd_way() {
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[
+                    (0, 0),
+                    (4, 0),
+                    (4, 4),
+                    (3, 4),
+                    (3, 1),
+                    (1, 1),
+                    (1, 4),
+                    (0, 4)
+                ])),
+                0,
+                0,
+                4,
+                4
+            ),
+            rows(&["####", "#..#", "#..#", "#..#"])
+        );
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[
+                    (4, 0),
+                    (5, 3),
+                    (8, 4),
+                    (5, 5),
+                    (4, 8),
+                    (3, 5),
+                    (0, 4),
+                    (3, 3)
+                ])),
+                0,
+                0,
+                8,
+                8
+            ),
+            rows(&[
+                "........", "...##...", "...##...", ".######.", ".######.", "...##...", "...##...",
+                "........",
+            ])
+        );
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(0, 0), (4, 0), (0, 4), (4, 4)])),
+                0,
+                0,
+                4,
+                4
+            ),
+            rows(&["####", ".##.", ".##.", "####"])
+        );
+    }
+
+    /// #66 (T3): horizontal edges cross no scanline, duplicate vertices are
+    /// zero-length edges, and the closing edge is one of the `n` edges — so
+    /// every spelling of the same square fills the same four cells.
+    #[test]
+    fn polygon_fill_ignores_horizontal_edges_duplicate_vertices_and_repeated_closure() {
+        let expected = rows(&["##..", "##..", "....", "...."]);
+        let squares: [&[(i32, i32)]; 4] = [
+            &[(0, 0), (2, 0), (2, 2), (0, 2)],
+            &[(0, 0), (2, 0), (2, 2), (2, 2), (0, 2)],
+            &[(0, 0), (2, 0), (2, 2), (0, 2), (0, 0)],
+            &[(0, 0), (2, 0), (2, 2), (0, 2), (0, 0), (0, 0)],
+        ];
+        for square in squares {
+            assert_eq!(
+                art(&unique(&polygon_fill_points(square)), 0, 0, 4, 4),
+                expected,
+                "{square:?}"
+            );
+        }
+    }
+
+    /// #66 (T3): a cell whose center lands exactly on an edge counts as
+    /// inside — the same inclusive convention as the pixel circle / ellipse /
+    /// diamond `<=` predicate — so single-cell corners and extremely narrow
+    /// strips never drop their cells. Degenerate (zero-area / collinear)
+    /// polygons fall out of the very same rule with no special case: usually
+    /// empty, but a chain running exactly through cell centers keeps those
+    /// cells. This is the defined degenerate-fill behaviour.
+    #[test]
+    fn polygon_fill_counts_boundary_centers_and_keeps_degenerate_chains_natural() {
+        // Extreme thin strip: both centers sit exactly on the slanted edges.
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(0, 0), (2, 0), (1, 1)])),
+                0,
+                0,
+                3,
+                2
+            ),
+            rows(&["##.", "..."])
+        );
+        // Single-cell corner rows: one center per row, each exactly on an edge.
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(0, 0), (1, 1), (0, 2)])),
+                0,
+                0,
+                2,
+                3
+            ),
+            rows(&["#.", "#.", ".."])
+        );
+        // Collinear along a horizontal line: no scanline ever crosses → empty.
+        assert!(polygon_fill_points(&[(0, 0), (2, 0), (4, 0)]).is_empty());
+        // Collinear diagonal chain: exactly the two cells whose centers lie on
+        // the doubled-over segment are kept.
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&[(0, 0), (1, 1), (2, 2)])),
+                0,
+                0,
+                3,
+                3
+            ),
+            rows(&["#..", ".#.", "..."])
+        );
+    }
+
+    /// #66 (T3): `fill: false` strokes every `(p[i], p[(i + 1) % n])` pair with
+    /// symmetric Bresenham — the closing edge included — so the ring has no
+    /// gap, the stroke of a degenerate collinear polygon retraces its full
+    /// polyline, and the thin tip triangle keeps its closing column.
+    #[test]
+    fn polygon_stroke_strokes_the_closed_ring_and_degenerate_chains() {
+        assert_eq!(
+            art(
+                &unique(&polygon_stroke_points(&[(0, 0), (2, 0), (2, 2), (0, 2)])),
+                0,
+                0,
+                3,
+                3
+            ),
+            rows(&["###", "#.#", "###"])
+        );
+        assert_eq!(
+            art(
+                &unique(&polygon_stroke_points(&[(0, 0), (2, 2), (4, 4)])),
+                0,
+                0,
+                5,
+                5
+            ),
+            rows(&["#....", ".#...", "..#..", "...#.", "....#"])
+        );
+        assert_eq!(
+            art(
+                &unique(&polygon_stroke_points(&[(0, 0), (1, 1), (0, 2)])),
+                0,
+                0,
+                2,
+                3
+            ),
+            rows(&["#.", "##", "#."])
+        );
+    }
+
     #[test]
     fn clipped_generators_equal_the_unclipped_cells_inside_the_clip() {
         let clips = [
@@ -2083,6 +2489,48 @@ mod tests {
                     unique(&diamond_stroke_points_clipped(x, y, width, height, clip)),
                     inside_clip(&stroke, clip),
                     "diamond stroke ({x},{y}) {width}x{height} clip {clip:?}"
+                );
+            }
+        }
+        // #66 (T3): the polygon fill and stroke generators clip the same way.
+        let polygons: [&[(i32, i32)]; 5] = [
+            &[(0, 0), (2, 0), (2, 2), (0, 2)],
+            &[(0, 0), (4, 0), (0, 4)],
+            &[
+                (0, 0),
+                (4, 0),
+                (4, 4),
+                (3, 4),
+                (3, 1),
+                (1, 1),
+                (1, 4),
+                (0, 4),
+            ],
+            &[
+                (4, 0),
+                (5, 3),
+                (8, 4),
+                (5, 5),
+                (4, 8),
+                (3, 5),
+                (0, 4),
+                (3, 3),
+            ],
+            &[(0, 0), (1, 1), (2, 2)],
+        ];
+        for polygon in polygons {
+            let fill = unique(&polygon_fill_points(polygon));
+            let stroke = unique(&polygon_stroke_points(polygon));
+            for clip in clips {
+                assert_eq!(
+                    unique(&polygon_fill_points_clipped(polygon, clip)),
+                    inside_clip(&fill, clip),
+                    "polygon fill {polygon:?} clip {clip:?}"
+                );
+                assert_eq!(
+                    unique(&polygon_stroke_points_clipped(polygon, clip)),
+                    inside_clip(&stroke, clip),
+                    "polygon stroke {polygon:?} clip {clip:?}"
                 );
             }
         }
