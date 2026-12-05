@@ -1,3 +1,8 @@
+// The pure `BFP1` codec seam of #79 (T2): encode / decode / `canvas_sha256`.
+// Its production callers land with the export and log tickets (T80 / T81 /
+// T82), so today only the unit tests drive it.
+#[allow(dead_code)]
+mod bfp;
 mod canvas;
 mod export;
 mod palette;
