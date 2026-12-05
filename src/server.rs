@@ -558,7 +558,7 @@ impl PixelDraw {
             Ok(paths) => paths,
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         };
-        let mut content = vec![ContentBlock::text(format!(
+        let mut text = format!(
             "已保存 {}x{}，output={}：{}\n已用颜色 {} 种、豆子共 {} 颗。",
             frame.width(),
             frame.height(),
@@ -570,7 +570,15 @@ impl PixelDraw {
                 .join(", "),
             outcome.used_colors,
             outcome.total_beads
-        ))];
+        );
+        // The compact low-frequency reference closes the answer when some code
+        // is that rare — text only, the saved files are already on disk and
+        // untouched by it.
+        if let Some(reference) = compact_low_frequency_reference(&outcome.counts) {
+            text.push('\n');
+            text.push_str(&reference);
+        }
+        let mut content = vec![ContentBlock::text(text)];
         for image in images {
             content.push(ContentBlock::image(image, "image/png"));
         }
@@ -1366,6 +1374,15 @@ fn low_frequency_reference(counts: &[(&str, usize)]) -> Option<String> {
         format!(
             "低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：{entries}"
         )
+    })
+}
+
+/// The compact low-frequency bead reference line of a `save_image` answer: the
+/// same codes and counts as [`low_frequency_reference`], with the advisory
+/// wording kept and only the merge hint dropped.
+fn compact_low_frequency_reference(counts: &[(&str, usize)]) -> Option<String> {
+    low_frequency_entries(counts).map(|entries| {
+        format!("低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留）：{entries}")
     })
 }
 
@@ -3527,16 +3544,56 @@ mod tests {
                 &[
                     // H7: 2 beads, F2: 1 bead and B5: 3 beads are all listed;
                     // G8: 4 beads is not.
-                    PixelUpdate { x: 0, y: 0, color: "纯黑".into() },
-                    PixelUpdate { x: 1, y: 0, color: "纯黑".into() },
-                    PixelUpdate { x: 2, y: 0, color: "正红".into() },
-                    PixelUpdate { x: 3, y: 0, color: "碧绿".into() },
-                    PixelUpdate { x: 4, y: 0, color: "碧绿".into() },
-                    PixelUpdate { x: 5, y: 0, color: "碧绿".into() },
-                    PixelUpdate { x: 6, y: 0, color: "暗棕".into() },
-                    PixelUpdate { x: 7, y: 0, color: "暗棕".into() },
-                    PixelUpdate { x: 8, y: 0, color: "暗棕".into() },
-                    PixelUpdate { x: 9, y: 0, color: "暗棕".into() },
+                    PixelUpdate {
+                        x: 0,
+                        y: 0,
+                        color: "纯黑".into(),
+                    },
+                    PixelUpdate {
+                        x: 1,
+                        y: 0,
+                        color: "纯黑".into(),
+                    },
+                    PixelUpdate {
+                        x: 2,
+                        y: 0,
+                        color: "正红".into(),
+                    },
+                    PixelUpdate {
+                        x: 3,
+                        y: 0,
+                        color: "碧绿".into(),
+                    },
+                    PixelUpdate {
+                        x: 4,
+                        y: 0,
+                        color: "碧绿".into(),
+                    },
+                    PixelUpdate {
+                        x: 5,
+                        y: 0,
+                        color: "碧绿".into(),
+                    },
+                    PixelUpdate {
+                        x: 6,
+                        y: 0,
+                        color: "暗棕".into(),
+                    },
+                    PixelUpdate {
+                        x: 7,
+                        y: 0,
+                        color: "暗棕".into(),
+                    },
+                    PixelUpdate {
+                        x: 8,
+                        y: 0,
+                        color: "暗棕".into(),
+                    },
+                    PixelUpdate {
+                        x: 9,
+                        y: 0,
+                        color: "暗棕".into(),
+                    },
                 ],
                 BrushSize::One,
             )
@@ -3559,10 +3616,7 @@ mod tests {
             .lines()
             .find(|row| row.starts_with("低频色号参考"))
             .unwrap();
-        assert!(
-            !reference.contains("G8"),
-            "four beads never list: {text}"
-        );
+        assert!(!reference.contains("G8"), "four beads never list: {text}");
         for word in ["孤立", "连通", "断连", "异常色块"] {
             assert!(!text.contains(word), "{text}");
         }
@@ -3571,14 +3625,46 @@ mod tests {
         let mut busy = Canvas::new_empty(8, 1, PaletteMode::Colors24).unwrap();
         busy.paint(
             &[
-                PixelUpdate { x: 0, y: 0, color: "纯黑".into() },
-                PixelUpdate { x: 1, y: 0, color: "纯黑".into() },
-                PixelUpdate { x: 2, y: 0, color: "纯黑".into() },
-                PixelUpdate { x: 3, y: 0, color: "纯黑".into() },
-                PixelUpdate { x: 4, y: 0, color: "正红".into() },
-                PixelUpdate { x: 5, y: 0, color: "正红".into() },
-                PixelUpdate { x: 6, y: 0, color: "正红".into() },
-                PixelUpdate { x: 7, y: 0, color: "正红".into() },
+                PixelUpdate {
+                    x: 0,
+                    y: 0,
+                    color: "纯黑".into(),
+                },
+                PixelUpdate {
+                    x: 1,
+                    y: 0,
+                    color: "纯黑".into(),
+                },
+                PixelUpdate {
+                    x: 2,
+                    y: 0,
+                    color: "纯黑".into(),
+                },
+                PixelUpdate {
+                    x: 3,
+                    y: 0,
+                    color: "纯黑".into(),
+                },
+                PixelUpdate {
+                    x: 4,
+                    y: 0,
+                    color: "正红".into(),
+                },
+                PixelUpdate {
+                    x: 5,
+                    y: 0,
+                    color: "正红".into(),
+                },
+                PixelUpdate {
+                    x: 6,
+                    y: 0,
+                    color: "正红".into(),
+                },
+                PixelUpdate {
+                    x: 7,
+                    y: 0,
+                    color: "正红".into(),
+                },
             ],
             BrushSize::One,
         )

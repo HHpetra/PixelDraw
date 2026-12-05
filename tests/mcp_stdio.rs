@@ -988,6 +988,77 @@ fn stdio_create_ops_and_draw_batch_append_the_low_frequency_reference() {
     assert!(!text.contains("低频色号参考"), "{text}");
 }
 
+/// #55 / #74 (T2): the `save_image` success text answers with the same compact
+/// bead statistics as the last canvas summary — used colors and total beads,
+/// word for word, 空格 excluded — plus the compact low-frequency reference line
+/// when one is present. The reference stays text-only: the export still
+/// succeeds and the saved picture is pixel-identical to the preview of the very
+/// same state.
+#[test]
+fn stdio_save_image_reports_the_summary_stats_and_low_frequency_reference() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    // A 10x1 empty sheet holding 中国红 x1, 碧绿 x2 and 纯黑 x4 over three 空格:
+    // 3 used colors, 7 beads (the 空格 excluded) and F5(1)、B5(2) low-frequency.
+    let drawn = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{
+            "width":10,"height":1,"palette":"24","background":"empty","preview":"pixel",
+            "ops":[{"type":"pixels","pixels":"0 0 中国红 1 0 碧绿 2 0 碧绿 3 0 纯黑 4 0 纯黑 5 0 纯黑 6 0 纯黑"}]
+        }}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let summary = drawn["content"][0]["text"].as_str().unwrap().to_string();
+    let preview = tool_png(&drawn);
+    let stats = summary
+        .split_once("已用颜色")
+        .and_then(|(_, tail)| tail.split_once('。'))
+        .map(|(head, _)| format!("已用颜色{head}。"))
+        .expect("summary bead statistics");
+    assert_eq!(stats, "已用颜色 3 种、豆子共 7 颗。", "{summary}");
+    let entries = summary
+        .split_once("低频色号参考")
+        .and_then(|(_, tail)| tail.split_once('：'))
+        .map(|(_, entries)| entries)
+        .expect("summary low-frequency reference");
+    assert_eq!(entries, "F5(1)、B5(2)", "{summary}");
+
+    let saved = process.request(
+        3,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"lowfreq","output":"pixel","return_preview":"pixel"}}),
+    );
+    assert_ne!(saved["isError"], true, "{saved}");
+    let text = saved["content"][0]["text"].as_str().unwrap();
+    // The summary's compact statistics, word for word.
+    assert!(text.contains(&stats), "{text}");
+    // The compact low-frequency reference: the summary's codes and counts with
+    // the advisory wording kept, and still no warning words.
+    assert!(
+        text.contains("低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留）"),
+        "{text}"
+    );
+    assert!(text.contains(entries), "{text}");
+    assert!(text.contains("output=pixel"), "{text}");
+    for word in ["孤立", "连通", "断连", "异常色块"] {
+        assert!(!text.contains(word), "{text}");
+    }
+
+    // Text layer only: the saved export is pixel-identical to the preview of
+    // the same state.
+    let exported = image::open(output.path().join("lowfreq.png"))
+        .unwrap()
+        .to_rgba8();
+    let expected = image::load_from_memory(&preview).unwrap().to_rgba8();
+    assert_eq!(exported.dimensions(), expected.dimensions(), "export size");
+    assert!(
+        exported.pixels().eq(expected.pixels()),
+        "the reference line changed the exported picture"
+    );
+}
+
 /// #58 (T3): the `create_canvas` / `draw_batch` descriptions and the server
 /// instructions document the new `ops` / `preview` parameters minimally and
 /// accurately — including the `pixel` / `grid` / `none` values — and the
