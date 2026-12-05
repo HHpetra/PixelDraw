@@ -27,6 +27,8 @@ const LUMINANCE_THRESHOLD: f32 = 140.0;
 const HEADER_H: u32 = 44;
 const BRAND_NAME: &str = "豆图工坊";
 const BRAND_GAP: f32 = 8.0;
+/// Breathing room between the header statistics text and the logo/brand.
+const HEADER_TEXT_GAP: f32 = 16.0;
 /// Bead-code font size as a fraction of cell edge. Large enough that codes
 /// stay legible after the sheet is scaled down for social apps.
 const CODE_PX_RATIO: f32 = 0.58;
@@ -52,6 +54,13 @@ pub fn counts(frame: &CanvasFrame) -> BTreeMap<&'static str, usize> {
 
 pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
     let counts = counts(frame);
+    let SheetPlan {
+        header,
+        ui_px,
+        brand_px,
+        cell,
+        layout,
+    } = plan_sheet(frame, &counts);
     let font = sheet_font();
     let mut glyphs = GlyphCache::default();
     let grid_w = frame.width();
@@ -62,8 +71,6 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
         .iter()
         .filter(|color| counts.contains_key(color.code))
         .collect();
-    let cell = resolve_cell_size(grid_w, grid_h, used.len());
-    let layout = plan_layout(grid_w, grid_h, cell, used.len());
     let grid_px_w = layout.grid_px_w;
     let grid_px_h = layout.grid_px_h;
     let pad = layout.pad;
@@ -71,41 +78,11 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
     let legend_gap = layout.gap;
     let swatch = layout.swatch;
     let section_gap = layout.section_gap;
+    let content_w = layout.content_w;
+    let per_row = layout.per_row;
+    let legend_rows = layout.legend_rows;
 
-    let ui_px = (HEADER_H as f32 * 0.42).clamp(12.0, 22.0);
-    let brand_px = (HEADER_H as f32 * 0.48).clamp(14.0, 24.0);
-    let header = format!(
-        "尺寸 {grid_w}\u{00D7}{grid_h}  /  色板 MARD {}  /  总颜色数 {}  /  总拼豆数 {}",
-        frame.mode().as_str(),
-        counts.len(),
-        counts.values().sum::<usize>()
-    );
-    let text_gap = 16.0;
-    let (logo_w, _) = logo_dest_size(sheet_logo());
-    let content_w = grid_px_w.max(
-        (measure_text(font, &header, ui_px)
-            + text_gap
-            + logo_w as f32
-            + BRAND_GAP
-            + measure_text(font, BRAND_NAME, brand_px))
-        .ceil() as u32,
-    );
-    // Legend spans the full content width (header may be wider than the grid).
-    let per_row = ((content_w + legend_gap) / (swatch + legend_gap)).max(1);
-    let legend_rows = if used.is_empty() {
-        0
-    } else {
-        (used.len() as u32).div_ceil(per_row)
-    };
-    let legend_block_h = if legend_rows == 0 {
-        0
-    } else {
-        pad + legend_rows * (swatch + legend_gap) - legend_gap + pad
-    };
-    let sheet_w = content_w + pad * 2;
-    let sheet_h = pad + HEADER_H + header_gap + grid_px_h + section_gap + legend_block_h + pad;
-
-    let mut image = RgbImage::from_pixel(sheet_w, sheet_h, Rgb(PAGE_RGB));
+    let mut image = RgbImage::from_pixel(layout.sheet_w, layout.sheet_h, Rgb(PAGE_RGB));
     let origin_x = pad;
     let origin_y = pad + HEADER_H + header_gap;
     draw_header(
@@ -220,7 +197,7 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
         );
     }
 
-    if !used.is_empty() {
+    if legend_rows > 0 {
         let legend_top = origin_y + grid_px_h + section_gap;
         let swatch_px = (swatch as f32 * LEGEND_PX_RATIO).clamp(9.0, 22.0);
         let line_gap = swatch_px * 1.15;
@@ -263,8 +240,66 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
     Ok(bytes.into_inner())
 }
 
-fn resolve_cell_size(grid_w: u32, grid_h: u32, legend_count: usize) -> u32 {
-    let fits = |c: u32| layout_fits(&plan_layout(grid_w, grid_h, c, legend_count));
+/// Everything the renderer needs, measured and solved once: the header text,
+/// its fitted font sizes, the cell edge and the sheet layout.
+struct SheetPlan {
+    header: String,
+    ui_px: f32,
+    brand_px: f32,
+    cell: u32,
+    layout: SheetLayout,
+}
+
+fn plan_sheet(frame: &CanvasFrame, counts: &BTreeMap<&'static str, usize>) -> SheetPlan {
+    let font = sheet_font();
+    let used_count = frame
+        .mode()
+        .colors()
+        .iter()
+        .filter(|color| counts.contains_key(color.code))
+        .count();
+    let ui_px = (HEADER_H as f32 * 0.42).clamp(12.0, 22.0);
+    let brand_px = (HEADER_H as f32 * 0.48).clamp(14.0, 24.0);
+    let header = format!(
+        "尺寸 {}\u{00D7}{}  /  色板 MARD {}  /  总颜色数 {}  /  总拼豆数 {}",
+        frame.width(),
+        frame.height(),
+        frame.mode().as_str(),
+        counts.len(),
+        counts.values().sum::<usize>()
+    );
+    // The header can be wider than the grid; measure it before solving cells so
+    // the legend can use that width instead of collapsing the cells.
+    let min_content_w = header_min_content_w(font, &header, ui_px, brand_px);
+    let cell = resolve_cell_size(frame.width(), frame.height(), used_count, min_content_w);
+    let layout = plan_layout(
+        frame.width(),
+        frame.height(),
+        cell,
+        used_count,
+        min_content_w,
+    );
+    SheetPlan {
+        header,
+        ui_px,
+        brand_px,
+        cell,
+        layout,
+    }
+}
+
+fn header_min_content_w(font: &Font, header: &str, ui_px: f32, brand_px: f32) -> u32 {
+    let (logo_w, _) = logo_dest_size(sheet_logo());
+    (measure_text(font, header, ui_px)
+        + HEADER_TEXT_GAP
+        + logo_w as f32
+        + BRAND_GAP
+        + measure_text(font, BRAND_NAME, brand_px))
+    .ceil() as u32
+}
+
+fn resolve_cell_size(grid_w: u32, grid_h: u32, legend_count: usize, min_content_w: u32) -> u32 {
+    let fits = |c: u32| layout_fits(&plan_layout(grid_w, grid_h, c, legend_count, min_content_w));
     let mut c = 32;
     while c > 1 && !fits(c) {
         c -= 1;
@@ -276,39 +311,55 @@ fn layout_fits(layout: &SheetLayout) -> bool {
     layout.sheet_w <= MAX_SHEET_SIDE && layout.sheet_h <= MAX_SHEET_SIDE
 }
 
+#[derive(Clone, Copy)]
 struct SheetLayout {
     pad: u32,
     gap: u32,
     swatch: u32,
     section_gap: u32,
     header_gap: u32,
+    content_w: u32,
+    per_row: u32,
+    legend_rows: u32,
     grid_px_w: u32,
     grid_px_h: u32,
     sheet_w: u32,
     sheet_h: u32,
 }
 
-fn plan_layout(grid_w: u32, grid_h: u32, cell: u32, legend_count: usize) -> SheetLayout {
+/// Sole source of the sheet's dimensions. The renderer consumes these values
+/// directly instead of recomputing them.
+fn plan_layout(
+    grid_w: u32,
+    grid_h: u32,
+    cell: u32,
+    legend_count: usize,
+    min_content_w: u32,
+) -> SheetLayout {
     let cell = cell.max(1);
     let grid_px_w = grid_w.saturating_add(2).saturating_mul(cell);
     let grid_px_h = grid_h.saturating_add(2).saturating_mul(cell);
     let pad = cell.max(16);
     let gap = (cell / 4).max(6);
     let swatch = (cell * 2).clamp(36, 64);
-    let per_row = ((grid_px_w.saturating_sub(pad * 2).max(swatch) + gap) / (swatch + gap)).max(1);
+    // The header may widen the content beyond the grid; the legend lays out
+    // against that width, with no padding subtracted.
+    let content_w = grid_px_w.max(min_content_w);
+    let per_row = ((content_w + gap) / (swatch + gap)).max(1);
     let legend_rows = if legend_count == 0 {
         0
     } else {
         (legend_count as u32).div_ceil(per_row)
     };
+    // Swatch rows only: no extra vertical padding inside the legend block.
     let legend_block_h = if legend_rows == 0 {
         0
     } else {
-        pad + legend_rows * (swatch + gap) - gap + pad
+        legend_rows * (swatch + gap) - gap
     };
     let section_gap = if legend_rows == 0 { 0 } else { pad };
     let header_gap = pad / 2;
-    let sheet_w = grid_px_w + pad * 2;
+    let sheet_w = content_w + pad * 2;
     let sheet_h = pad + HEADER_H + header_gap + grid_px_h + section_gap + legend_block_h + pad;
     SheetLayout {
         pad,
@@ -316,6 +367,9 @@ fn plan_layout(grid_w: u32, grid_h: u32, cell: u32, legend_count: usize) -> Shee
         swatch,
         section_gap,
         header_gap,
+        content_w,
+        per_row,
+        legend_rows,
         grid_px_w,
         grid_px_h,
         sheet_w,
@@ -629,10 +683,15 @@ mod tests {
         palette::PaletteMode,
     };
 
-    fn origins(width: u32, height: u32) -> (u32, u32, u32) {
-        let cell = resolve_cell_size(width, height, 0);
-        let pad = cell.max(16);
-        (cell, pad, pad + HEADER_H + pad / 2)
+    fn sheet_plan(c: &Canvas) -> SheetPlan {
+        plan_sheet(&c.frame(), &counts(&c.frame()))
+    }
+
+    /// Cell edge, page pad and grid origin of the sheet for this canvas.
+    fn origins(c: &Canvas) -> (u32, u32, u32) {
+        let plan = sheet_plan(c);
+        let pad = plan.layout.pad;
+        (plan.cell, pad, pad + HEADER_H + plan.layout.header_gap)
     }
 
     #[test]
@@ -679,7 +738,7 @@ mod tests {
         let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
             .unwrap()
             .to_rgb8();
-        let (cell, pad, origin_y) = origins(3, 1);
+        let (cell, pad, origin_y) = origins(&c);
         let inset = |x: u32, y: u32| {
             let x0 = pad + (x + 1) * cell;
             let y0 = origin_y + (y + 1) * cell;
@@ -732,7 +791,7 @@ mod tests {
         let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
             .unwrap()
             .to_rgb8();
-        let (cell, pad, origin_y) = origins(3, 1);
+        let (cell, pad, origin_y) = origins(&c);
         assert_eq!(im.get_pixel(pad + 4, origin_y + cell + 4).0, INDEX_RGB);
         let line_x = pad + cell - 1;
         assert_eq!(
@@ -785,7 +844,7 @@ mod tests {
         let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
             .unwrap()
             .to_rgb8();
-        let (cell, pad, _) = origins(1, 1);
+        let (cell, pad, _) = origins(&c);
         assert!(im.width() > (1 + 2) * cell + pad);
         assert!(counts(&c.frame()).is_empty());
         assert!((0..im.width()).any(|x| {
@@ -813,10 +872,166 @@ mod tests {
         assert!(im.height() <= MAX_SHEET_SIDE);
     }
 
+    fn decode(c: &Canvas) -> RgbImage {
+        image::load_from_memory(&encode_png(&c.frame()).unwrap())
+            .unwrap()
+            .to_rgb8()
+    }
+
+    /// Bounding box of the four-sided index band (the only INDEX_RGB pixels),
+    /// which frames the grid exactly.
+    fn index_band_bounds(im: &RgbImage) -> (u32, u32, u32, u32) {
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0, 0);
+        for y in 0..im.height() {
+            for x in 0..im.width() {
+                if im.get_pixel(x, y).0 == INDEX_RGB {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+
+    fn bottom_margin_to(im: &RgbImage, top: u32) -> u32 {
+        let content_bottom = (top..im.height())
+            .rev()
+            .find(|&y| (0..im.width()).any(|x| im.get_pixel(x, y).0 != PAGE_RGB))
+            .map(|y| y + 1)
+            .unwrap_or(top);
+        im.height() - content_bottom
+    }
+
+    /// Rightmost non-page pixel in a row range, for checking that content is
+    /// not clipped by the sheet edge.
+    fn ink_right_in_rows(im: &RgbImage, rows: std::ops::Range<u32>) -> Option<u32> {
+        let mut right = None;
+        for y in rows {
+            for x in 0..im.width() {
+                if im.get_pixel(x, y).0 != PAGE_RGB {
+                    right = Some(right.map_or(x, |r: u32| r.max(x)));
+                }
+            }
+        }
+        right
+    }
+
+    #[test]
+    fn narrow_grid_with_many_codes_keeps_cells_readable() {
+        // 12×16 with 180 distinct codes: the header widens the content, so the
+        // legend must lay out against that width instead of collapsing the
+        // cells to fit a legend squeezed into the grid width.
+        let mode = PaletteMode::Colors221;
+        let mut c = Canvas::new_empty(12, 16, mode).unwrap();
+        let updates: Vec<PixelUpdate> = mode
+            .colors()
+            .iter()
+            .take(180)
+            .enumerate()
+            .map(|(i, color)| PixelUpdate {
+                x: (i % 12) as u32,
+                y: (i / 12) as u32,
+                color: color.code.to_string(),
+            })
+            .collect();
+        c.paint(&updates, BrushSize::One).unwrap();
+        assert_eq!(counts(&c.frame()).len(), 180);
+
+        let im = decode(&c);
+        let (min_x, min_y, max_x, _) = index_band_bounds(&im);
+        let cell = (max_x - min_x + 1) / (12 + 2);
+        assert!(
+            cell >= 8,
+            "12×16 with 180 codes collapsed the cells to {cell}px"
+        );
+        assert!(im.width() <= MAX_SHEET_SIDE, "width {}", im.width());
+        assert!(im.height() <= MAX_SHEET_SIDE, "height {}", im.height());
+        // The sheet must widen for the header instead of clipping it: the
+        // header keeps at least the page pad on its right edge.
+        let header_right = ink_right_in_rows(&im, 0..min_y).expect("header ink");
+        let header_margin = im.width() - (header_right + 1);
+        assert!(
+            header_margin >= min_x,
+            "header was clipped: {header_margin}px right margin, pad {min_x}px"
+        );
+    }
+
+    #[test]
+    fn legend_bottom_margin_matches_page_padding() {
+        let mut c = Canvas::new_empty(8, 8, PaletteMode::Colors221).unwrap();
+        c.paint(
+            &[
+                PixelUpdate {
+                    x: 0,
+                    y: 0,
+                    color: "A1".into(),
+                },
+                PixelUpdate {
+                    x: 1,
+                    y: 0,
+                    color: "B5".into(),
+                },
+                PixelUpdate {
+                    x: 2,
+                    y: 0,
+                    color: "F5".into(),
+                },
+            ],
+            BrushSize::One,
+        )
+        .unwrap();
+        let im = decode(&c);
+        let (min_x, _, _, max_y) = index_band_bounds(&im);
+        // The grid starts at x = pad, so the index band's left edge is the pad.
+        let pad = min_x;
+        let grid_bottom = max_y + 1;
+        let bottom = bottom_margin_to(&im, grid_bottom);
+        assert!(
+            grid_bottom + bottom > grid_bottom,
+            "expected a legend below the grid"
+        );
+        assert_eq!(
+            bottom, pad,
+            "legend bottom margin was {bottom}px, pad {pad}px"
+        );
+        assert_ne!(bottom, pad * 3, "legend block kept its old doubled padding");
+    }
+
+    #[test]
+    fn empty_canvas_reserves_no_legend_height() {
+        let c = Canvas::new_empty(16, 16, PaletteMode::Colors221).unwrap();
+        let im = decode(&c);
+        let (min_x, min_y, max_x, max_y) = index_band_bounds(&im);
+        let pad = min_x;
+        let grid_bottom = max_y + 1;
+
+        // No legend block: the page below the grid is exactly the bottom pad.
+        assert_eq!(bottom_margin_to(&im, grid_bottom), pad);
+        assert!(
+            (grid_bottom..im.height())
+                .all(|y| (0..im.width()).all(|x| im.get_pixel(x, y).0 == PAGE_RGB))
+        );
+
+        // Header above the index band.
+        assert!((0..min_y).any(|y| (0..im.width()).any(|x| im.get_pixel(x, y).0 != PAGE_RGB)));
+        // Counting lines inside the grid.
+        assert!(
+            (min_y..grid_bottom)
+                .any(|y| { (min_x..max_x + 1).any(|x| im.get_pixel(x, y).0 == MAJOR_LINE_RGB) })
+        );
+        // Four-sided 1-based index band, complete on all four sides.
+        let cell = (max_x - min_x + 1) / (16 + 2);
+        assert!(cell >= 1);
+        assert_eq!(max_x - min_x + 1, (16 + 2) * cell);
+        assert_eq!(max_y - min_y + 1, (16 + 2) * cell);
+    }
+
     #[test]
     fn large_grid_is_downscaled_to_cap() {
         // Pathological layout: even cell=1 overflows the cap.
-        let cell = resolve_cell_size(3000, 8, 2);
+        let cell = resolve_cell_size(3000, 8, 2, 0);
         assert_eq!(cell, 1);
         let wide = RgbImage::from_pixel(3000, 8, Rgb(PAGE_RGB));
         let fitted = downscale_to_fit(wide);
