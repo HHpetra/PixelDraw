@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use fontdue::{Font, Metrics};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 
-use crate::{canvas::Canvas, palette};
+use crate::canvas::Canvas;
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/SheetFont.ttf");
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../assets/xiaohongshu-logo.png");
@@ -41,8 +41,11 @@ const LEGEND_PX_RATIO: f32 = 0.36;
 
 pub fn counts(canvas: &Canvas) -> BTreeMap<&'static str, usize> {
     let mut counts = BTreeMap::new();
-    for code in canvas.codes().iter().flatten() {
-        *counts.entry(*code).or_default() += 1;
+    let cells = (canvas.width() as usize) * (canvas.height() as usize);
+    for index in 0..cells {
+        if let Some(code) = canvas.code_at(index) {
+            *counts.entry(code).or_default() += 1;
+        }
     }
     counts
 }
@@ -167,13 +170,10 @@ pub fn encode_png(canvas: &Canvas) -> Result<Vec<u8>, image::ImageError> {
             }
             let x = gx - 1;
             let y = gy - 1;
-            let code = canvas.codes()[(y * grid_w + x) as usize];
-            let fill = code
-                .map(|code| {
-                    palette::resolve(canvas.mode(), code)
-                        .expect("canvas stores canonical palette codes")
-                })
-                .unwrap_or(PAGE_RGB);
+            // Read the stored cell directly: O(1) canonical code and RGB.
+            let index = (y * grid_w + x) as usize;
+            let code = canvas.code_at(index);
+            let fill = canvas.rgb_at(index).unwrap_or(PAGE_RGB);
             fill_rect(&mut image, x0, y0, x0 + cell, y0 + cell, fill);
             if let Some(code) = code {
                 let code_px = fit_code_px(font, code, cell);
@@ -738,7 +738,9 @@ mod tests {
         let legend_top = origin_y + (1 + 2) * cell + pad;
         assert_eq!(
             im.get_pixel(pad + 4, legend_top + 4).0,
-            palette::resolve(PaletteMode::Colors221, "H2").unwrap()
+            crate::palette::resolve_color(PaletteMode::Colors221, "H2")
+                .unwrap()
+                .rgb
         );
         assert_eq!(
             im.get_pixel(pad + swatch + gap + 4, legend_top + 4).0,
