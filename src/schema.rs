@@ -74,6 +74,13 @@ pub(crate) struct ListColorsRequest {
     #[serde(default)]
     #[schemars(with = "String", extend("enum" = ["24", "144", "221"]))]
     pub(crate) palette: Option<String>,
+    /// 可选 MARD 色系过滤：`A`、`B`、`C`、`D`、`E`、`F`、`G`、`H`、`M` 之一，忽略首尾空白、大小写不敏感，只列出该色系的颜色（每行为「中文名 色号 #RRGGBB」）；省略则列出全部。非法值（如 `Z`、空串）返回工具错误并列出合法色系。
+    #[serde(default)]
+    #[schemars(
+        with = "String",
+        extend("enum" = ["A", "B", "C", "D", "E", "F", "G", "H", "M"])
+    )]
+    pub(crate) series: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
@@ -1100,8 +1107,12 @@ mod tests {
         );
         assert_strict::<ListColorsRequest>(
             "list_colors",
-            r#"{"palette":"144"}"#,
-            &[r#"{"mode":"24"}"#, r#"{"format":"hex"}"#],
+            r#"{"palette":"144","series":"A"}"#,
+            &[
+                r#"{"mode":"24"}"#,
+                r#"{"format":"hex"}"#,
+                r#"{"series":"A","serie":"A"}"#,
+            ],
         );
         assert_strict::<DrawPixelsRequest>(
             "draw_pixels",
@@ -1226,6 +1237,48 @@ mod tests {
                 r#"{"ops":[],"steps":2}"#,
                 r#"{"operation":[]}"#,
             ],
+        );
+    }
+
+    /// #46: `ListColorsRequest` declares the optional `series` filter with a
+    /// Chinese field description and the nine legal MARD series letters, keeps
+    /// `deny_unknown_fields`, and still rejects a typo such as `serie`.
+    #[test]
+    fn list_colors_declares_the_series_filter() {
+        let request: ListColorsRequest =
+            serde_json::from_str(r#"{"palette":"144","series":"A"}"#).unwrap();
+        assert_eq!(request.palette.as_deref(), Some("144"));
+        assert_eq!(request.series.as_deref(), Some("A"));
+        let request: ListColorsRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(request.palette.is_none());
+        assert!(request.series.is_none());
+        for json in [
+            r#"{"series":"A","serie":"A"}"#,
+            r#"{"series":"A","format":"hex"}"#,
+            r#"{"series":"M","color_series":"M"}"#,
+        ] {
+            let err = serde_json::from_str::<ListColorsRequest>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unknown field"), "{json}: {err}");
+        }
+
+        let schema = serde_json::to_value(schemars::schema_for!(ListColorsRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let series = &schema["properties"]["series"];
+        assert_eq!(series["type"], "string", "{series}");
+        assert_eq!(
+            series["enum"],
+            serde_json::json!(["A", "B", "C", "D", "E", "F", "G", "H", "M"]),
+            "{series}"
+        );
+        let description = series["description"].as_str().unwrap_or_default();
+        assert!(!description.is_empty(), "{series}");
+        assert!(
+            description
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "{description}"
         );
     }
 

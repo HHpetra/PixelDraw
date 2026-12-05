@@ -2193,6 +2193,23 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
         );
     }
 
+    // #46: `list_colors` publishes the `series` filter with its nine legal MARD
+    // letters and a Chinese field description, and `deny_unknown_fields` stays
+    // `additionalProperties: false`.
+    let list_colors = &tool(&listed, "list_colors")["inputSchema"];
+    let series = resolve(list_colors, &list_colors["properties"]["series"]);
+    assert_eq!(series["type"], "string", "{series}");
+    assert_eq!(
+        series["enum"],
+        json!(["A", "B", "C", "D", "E", "F", "G", "H", "M"]),
+        "{series}"
+    );
+    assert!(
+        has_chinese(series["description"].as_str().unwrap_or_default()),
+        "{series}"
+    );
+    assert_eq!(list_colors["additionalProperties"], false, "{list_colors}");
+
     let create = &tool(&listed, "create_canvas")["inputSchema"];
     for name in ["width", "height"] {
         let side = &create["properties"][name];
@@ -2670,6 +2687,139 @@ fn stdio_batch_ops_reject_unknown_fields_without_touching_the_canvas() {
     assert_eq!(response_png(&undone), blank);
     let empty = process.exchange(id, "tools/call", json!({"name":"undo","arguments":{}}));
     assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #46: `list_colors` appends each bead's uppercase `#RRGGBB` value after the
+/// unchanged `{name} {code}` prefix, and the optional `series` filter — trimmed
+/// and case-insensitive — lists exactly one MARD series of the palette in use.
+/// An illegal series (`Z`, an empty value) is a tool error naming the legal
+/// series, and the `tools/list` description and schema advertise the same
+/// contract.
+#[test]
+fn stdio_list_colors_reports_hex_and_filters_by_series() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    let listed = process.request(2, "tools/list", json!({}));
+    let description = tool(&listed, "list_colors")["description"]
+        .as_str()
+        .expect("list_colors description")
+        .to_string();
+    assert!(description.contains("#RRGGBB"), "{description}");
+    assert!(description.contains("series"), "{description}");
+    assert!(
+        description.contains("A、B、C、D、E、F、G、H、M"),
+        "{description}"
+    );
+
+    /// The `{code}` of every `{name} {code} #RRGGBB` line, header excluded.
+    fn color_codes(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|line| line.contains(" #"))
+            .map(|line| line.split_whitespace().nth(1).expect("code"))
+            .collect()
+    }
+
+    // Without a canvas the 221 palette is listed: name, code and uppercase hex.
+    let all = process.request(
+        3,
+        "tools/call",
+        json!({"name": "list_colors", "arguments": {}}),
+    );
+    assert_ne!(all["isError"], true, "{all}");
+    let text = all["content"][0]["text"].as_str().unwrap();
+    for literal in [
+        "纯白 H1 #FDFBFF",
+        "雪白 H2 #FEFFFF",
+        "乳白 H18 #FFFDF0",
+        "暖白 H19 #F6EFE2",
+    ] {
+        assert!(text.contains(literal), "{literal} missing from {text}");
+    }
+    assert_eq!(color_codes(text).len(), 221, "{text}");
+
+    // Each MARD series filters to exactly that series, tolerating case and
+    // surrounding whitespace on the way in.
+    let mut id = 4u64;
+    for (series, count) in [
+        ("A", 26),
+        ("B", 32),
+        ("C", 29),
+        ("D", 26),
+        ("E", 24),
+        ("F", 25),
+        ("G", 21),
+        ("H", 23),
+        ("M", 15),
+    ] {
+        let listed = process.request(
+            id,
+            "tools/call",
+            json!({
+                "name": "list_colors",
+                "arguments": {"series": format!("  {}  ", series.to_ascii_lowercase())}
+            }),
+        );
+        id += 1;
+        assert_ne!(listed["isError"], true, "series {series}: {listed}");
+        let text = listed["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&format!("色系 {series}")), "{text}");
+        let codes = color_codes(text);
+        assert_eq!(codes.len(), count, "series {series}: {codes:?}");
+        assert!(
+            codes.iter().all(|code| code.starts_with(series)),
+            "series {series} leaked: {codes:?}"
+        );
+    }
+
+    // The padded lowercase listing is byte-identical to the uppercase one.
+    let mut texts = Vec::new();
+    for series in ["H", " h "] {
+        let listed = process.request(
+            id,
+            "tools/call",
+            json!({"name": "list_colors", "arguments": {"series": series}}),
+        );
+        id += 1;
+        texts.push(listed["content"][0]["text"].as_str().unwrap().to_string());
+    }
+    assert_eq!(texts[0], texts[1], "{texts:?}");
+
+    // An illegal series is a tool error naming the legal ones.
+    for bad in ["Z", "", "   ", "AA"] {
+        let response = process.exchange(
+            id,
+            "tools/call",
+            json!({"name": "list_colors", "arguments": {"series": bad}}),
+        );
+        id += 1;
+        assert!(tool_failed(&response), "{bad} -> {response}");
+        let text = failure_text(&response);
+        assert!(
+            text.contains("A、B、C、D、E、F、G、H、M"),
+            "{bad} must name the legal series: {text}"
+        );
+    }
+
+    // On a canvas the filter follows the locked palette and ignores `palette`.
+    process.request(
+        id,
+        "tools/call",
+        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "24"}}),
+    );
+    id += 1;
+    let locked = process.request(
+        id,
+        "tools/call",
+        json!({"name": "list_colors", "arguments": {"palette": "221", "series": "F"}}),
+    );
+    id += 1;
+    assert_ne!(locked["isError"], true, "{locked}");
+    let text = locked["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("当前图纸已锁定以下色表。"), "{text}");
+    assert!(text.contains("中国红 F5 #E7002F"), "{text}");
+    assert_eq!(color_codes(text), ["F5", "F2", "F11"], "{text}");
+    let _ = id;
 }
 
 /// #40: `draw_curve` accepts at most 1024 path points, in the single tool and

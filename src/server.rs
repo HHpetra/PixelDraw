@@ -109,7 +109,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "列出可用颜色（中文名与 MARD 色号）。已创建图纸时列出该图纸锁定的色表；未创建时可传 palette（\"24\"、\"144\" 或 \"221\"），默认 221。",
+        description = "列出可用颜色（中文名、MARD 色号与 #RRGGBB 色值，每行为「中文名 色号 #RRGGBB」）。已创建图纸时列出该图纸锁定的色表；未创建时可传 palette（\"24\"、\"144\" 或 \"221\"），默认 221。可选 series 只列出一个 MARD 色系，合法值为 A、B、C、D、E、F、G、H、M（忽略首尾空白、大小写不敏感），非法值（如 Z、空串）返回工具错误并列出合法色系。",
         annotations(
             title = "查询色表",
             read_only_hint = true,
@@ -120,7 +120,7 @@ impl PixelDraw {
     )]
     async fn list_colors(
         &self,
-        Parameters(ListColorsRequest { palette }): Parameters<ListColorsRequest>,
+        Parameters(ListColorsRequest { palette, series }): Parameters<ListColorsRequest>,
     ) -> Result<CallToolResult, McpError> {
         let (mode, locked) = {
             let guard = self.lock_canvas();
@@ -134,7 +134,12 @@ impl PixelDraw {
                 },
             }
         };
-        let mut text = palette::format_list(mode);
+        let mut text = match palette::format_list(mode, series.as_deref()) {
+            Ok(text) => text,
+            Err(err) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
+            }
+        };
         if locked {
             text = format!("当前图纸已锁定以下色表。\n{text}");
         }
@@ -2441,6 +2446,7 @@ mod tests {
         let listed = first
             .list_colors(Parameters(ListColorsRequest {
                 palette: Some("invalid".into()),
+                series: None,
             }))
             .await
             .unwrap();
@@ -2450,7 +2456,7 @@ mod tests {
             text,
             &format!(
                 "当前图纸已锁定以下色表。\n{}",
-                palette::format_list(PaletteMode::Colors24)
+                palette::format_list(PaletteMode::Colors24, None).unwrap()
             )
         );
         let painted = first

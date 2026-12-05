@@ -8,6 +8,14 @@ pub struct Color {
     pub rgb: [u8; 3],
 }
 
+impl Color {
+    /// The color's `#RRGGBB` value with uppercase hex digits.
+    pub fn hex(self) -> String {
+        let [r, g, b] = self.rgb;
+        format!("#{r:02X}{g:02X}{b:02X}")
+    }
+}
+
 /// Palette locked onto a canvas at creation time.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteMode {
@@ -333,17 +341,61 @@ pub fn resolve_index(mode: PaletteMode, input: &str) -> Option<(usize, &'static 
         .find(|(_, color)| color.name == input || color.code.eq_ignore_ascii_case(input))
 }
 
-pub fn format_list(mode: PaletteMode) -> String {
-    let colors = mode.colors();
-    let mut out = format!(
-        "{} 色模式，共 {} 色。请使用下列中文名或 MARD 色号（色号大小写不敏感）：\n",
-        mode.as_str(),
-        colors.len()
-    );
-    for color in colors {
-        let _ = writeln!(out, "{} {}", color.name, color.code);
+/// MARD series letters accepted by `format_list`'s `series` filter, in listing
+/// order.
+const SERIES: &[char] = &['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'M'];
+
+/// Parse the optional `series` filter into one uppercase MARD series letter.
+/// Surrounding whitespace is ignored and the letter is case-insensitive;
+/// anything else — including an empty or blank value — is an error naming the
+/// legal series.
+fn parse_series(input: Option<&str>) -> Result<Option<char>, String> {
+    let Some(raw) = input else {
+        return Ok(None);
+    };
+    let mut letters = raw.trim().chars();
+    match (letters.next(), letters.next()) {
+        (Some(letter), None) => {
+            let letter = letter.to_ascii_uppercase();
+            if SERIES.contains(&letter) {
+                Ok(Some(letter))
+            } else {
+                Err(illegal_series(raw))
+            }
+        }
+        _ => Err(illegal_series(raw)),
     }
-    out
+}
+
+fn illegal_series(raw: &str) -> String {
+    format!(
+        "色系参数无效：「{raw}」。合法色系为 A、B、C、D、E、F、G、H、M（忽略首尾空白、大小写不敏感）。"
+    )
+}
+
+pub fn format_list(mode: PaletteMode, series: Option<&str>) -> Result<String, String> {
+    let series = parse_series(series)?;
+    let colors: Vec<&Color> = mode
+        .colors()
+        .iter()
+        .filter(|color| series.is_none_or(|series| color.code.starts_with(series)))
+        .collect();
+    let mut out = match series {
+        Some(series) => format!(
+            "{} 色模式，色系 {series}，共 {} 色。请使用下列中文名或 MARD 色号（色号大小写不敏感）：\n",
+            mode.as_str(),
+            colors.len()
+        ),
+        None => format!(
+            "{} 色模式，共 {} 色。请使用下列中文名或 MARD 色号（色号大小写不敏感）：\n",
+            mode.as_str(),
+            colors.len()
+        ),
+    };
+    for color in colors {
+        let _ = writeln!(out, "{} {} {}", color.name, color.code, color.hex());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -526,18 +578,158 @@ mod tests {
         assert_eq!(resolve(PaletteMode::Colors221, "#FF0000"), None);
     }
 
+    /// Every `format_list` line is exactly `{name} {code} #RRGGBB`: the hex
+    /// value is uppercase and parses back to exactly that color's `Color.rgb`,
+    /// while the `{name} {code}` prefix every existing assertion relies on
+    /// stays intact. The four near-white values named in spec #18 stay
+    /// byte-exact.
+    #[test]
+    fn format_list_lines_carry_uppercase_hex_matching_rgb() {
+        for mode in [
+            PaletteMode::Colors24,
+            PaletteMode::Colors144,
+            PaletteMode::Colors221,
+        ] {
+            let text = format_list(mode, None).unwrap();
+            for color in mode.colors() {
+                let prefix = format!("{} {}", color.name, color.code);
+                let line = text
+                    .lines()
+                    .find(|line| line.starts_with(&prefix))
+                    .unwrap_or_else(|| panic!("{prefix} missing from {} list", mode.as_str()));
+                let mut fields = line.split_whitespace();
+                assert_eq!(fields.next(), Some(color.name), "{line}");
+                assert_eq!(fields.next(), Some(color.code), "{line}");
+                let hex = fields.next().expect("hex value").to_string();
+                assert_eq!(fields.next(), None, "{line} must be name code #RRGGBB");
+                assert!(hex.starts_with('#') && hex.len() == 7, "{hex}");
+                let digits = &hex[1..];
+                assert!(
+                    digits
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c)),
+                    "{hex} must use uppercase hex digits"
+                );
+                let value = u32::from_str_radix(digits, 16).unwrap();
+                assert_eq!(
+                    [(value >> 16) as u8, (value >> 8) as u8, value as u8],
+                    color.rgb,
+                    "{line}"
+                );
+            }
+        }
+        for literal in [
+            "雪白 H2 #FEFFFF",
+            "纯白 H1 #FDFBFF",
+            "乳白 H18 #FFFDF0",
+            "暖白 H19 #F6EFE2",
+            "中国红 F5 #E7002F",
+            "纯黑 H7 #000000",
+        ] {
+            assert!(
+                format_list(PaletteMode::Colors221, None)
+                    .unwrap()
+                    .contains(literal),
+                "{literal}"
+            );
+        }
+    }
+
+    /// The `series` filter lists exactly one MARD series and nothing else:
+    /// every listed code starts with that letter, the line count matches the
+    /// pinned per-series counts of the 221 table, and a subset palette filters
+    /// the same way (a series without colors lists none).
+    #[test]
+    fn format_list_filters_one_mard_series() {
+        for (series, count, first, last) in [
+            ("A", 26, "淡鹅黄 A1", "向日葵 A26"),
+            ("B", 32, "荧光黄绿 B1", "橄榄 B32"),
+            ("C", 29, "薄荷青 C1", "靛蓝 C29"),
+            ("D", 26, "淡紫 D1", "兰花紫 D26"),
+            ("E", 24, "浅粉 E1", "紫藤 E24"),
+            ("F", 25, "珊瑚红 F1", "朱砂红 F25"),
+            ("G", 21, "浅肤色 G1", "黄棕 G21"),
+            ("H", 23, "纯白 H1", "橄榄灰 H23"),
+            ("M", 15, "莫兰迪绿 M1", "莫兰迪中灰 M15"),
+        ] {
+            let text = format_list(PaletteMode::Colors221, Some(series)).unwrap();
+            let mut codes = Vec::new();
+            for line in text.lines().skip(1) {
+                let mut fields = line.split_whitespace();
+                fields.next().expect("name");
+                let code = fields.next().expect("code");
+                fields.next().expect("hex");
+                assert_eq!(fields.next(), None, "{line}");
+                assert!(
+                    code.starts_with(series),
+                    "{line} does not belong to series {series}"
+                );
+                codes.push(code);
+            }
+            assert_eq!(codes.len(), count, "series {series}: {codes:?}");
+            assert!(text.contains(first), "{first} missing from series {series}");
+            assert!(text.contains(last), "{last} missing from series {series}");
+            if series != "F" {
+                assert!(!text.contains("正红 F2"), "series {series} leaked F2");
+            }
+        }
+
+        let f24 = format_list(PaletteMode::Colors24, Some("F")).unwrap();
+        let codes: Vec<&str> = f24
+            .lines()
+            .skip(1)
+            .map(|line| line.split_whitespace().nth(1).unwrap())
+            .collect();
+        assert_eq!(codes, ["F5", "F2", "F11"]);
+        assert!(f24.contains("中国红 F5 #E7002F"));
+        let m24 = format_list(PaletteMode::Colors24, Some("M")).unwrap();
+        assert_eq!(m24.lines().count(), 1, "{m24}");
+    }
+
+    /// The `series` value ignores surrounding whitespace and letter case: a
+    /// padded lowercase letter lists exactly what the uppercase one lists.
+    #[test]
+    fn format_list_series_ignores_case_and_surrounding_whitespace() {
+        let expected = format_list(PaletteMode::Colors221, Some("H")).unwrap();
+        for input in ["h", " H ", "\tH\r\n", "  h"] {
+            assert_eq!(
+                format_list(PaletteMode::Colors221, Some(input)).unwrap(),
+                expected,
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            format_list(PaletteMode::Colors144, Some(" m ")).unwrap(),
+            format_list(PaletteMode::Colors144, Some("M")).unwrap()
+        );
+    }
+
+    /// Anything that is not one of the nine MARD series letters — including an
+    /// empty or blank value — is an error naming the legal series.
+    #[test]
+    fn format_list_rejects_illegal_series_by_naming_the_legal_ones() {
+        for input in ["Z", "", "   ", "\t", "AA", "A1", "1", "-"] {
+            let err = format_list(PaletteMode::Colors221, Some(input)).unwrap_err();
+            assert!(
+                err.contains("A、B、C、D、E、F、G、H、M"),
+                "{input:?} must name the legal series: {err}"
+            );
+        }
+        assert!(format_list(PaletteMode::Colors221, None).is_ok());
+    }
+
     #[test]
     fn format_list_mentions_mode_and_a_name() {
-        let list_221 = format_list(PaletteMode::Colors221);
+        let list_221 = format_list(PaletteMode::Colors221, None).unwrap();
         assert!(list_221.contains("221 色模式"));
         assert!(list_221.contains("正红 F2"));
         assert!(list_221.contains("纯白 H1"));
         assert!(list_221.contains("中国红 F5"));
-        let list_144 = format_list(PaletteMode::Colors144);
+        let list_144 = format_list(PaletteMode::Colors144, None).unwrap();
         assert!(list_144.contains("144 色模式"));
         assert!(list_144.contains("正红 F2"));
         assert!(list_144.contains("中国红 F5"));
-        let list_24 = format_list(PaletteMode::Colors24);
+        let list_24 = format_list(PaletteMode::Colors24, None).unwrap();
         assert!(list_24.contains("24 色模式"));
         assert!(list_24.contains("中国红 F5"));
         assert!(list_24.contains("雪白 H2"));
