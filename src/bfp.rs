@@ -27,6 +27,14 @@ const FLAG_HAS_BACKGROUND: u8 = 0b0001_0000;
 /// Largest `used_color_count` the format allows: 8 packs × 255 colors.
 const MAX_USED_COLORS: usize = 2040;
 
+/// Largest cell count one decode may materialize: 4 Mi cells.
+///
+/// `width` / `height` are `u16`, so a 14-byte header can claim 65535×65535
+/// cells (~4.29e9 [`BeadId`]s, ~17 GiB). The limit is checked right after the
+/// dimensions are read — before any cell vector is allocated — so a hostile
+/// header is answered with a clear error instead of an enormous allocation.
+const MAX_DECODE_CELLS: usize = 4 * 1024 * 1024;
+
 /// One decoded `.bfp` buffer: the final bead matrix plus the remembered
 /// background color, if the file carried one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +67,9 @@ pub fn encode_bfp(
             "BFP1 尺寸非法：width 与 height 必须在 1..=65535，实际 {width}x{height}。"
         ));
     }
-    let expected = usize::from(width) * usize::from(height);
+    let expected = usize::from(width)
+        .checked_mul(usize::from(height))
+        .ok_or_else(|| format!("BFP1 尺寸计算溢出：{width}×{height} 超出 usize 范围。"))?;
     if cells.len() != expected {
         return Err(format!(
             "BFP1 编码输入非法：格子数 {} 与 width*height={expected} 不符。",
@@ -228,6 +238,16 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
             "BFP1 尺寸非法：width 与 height 必须在 1..=65535，实际 {width}x{height}。"
         ));
     }
+    // 尺寸一读出来就查上限：格子向量、`symbols` 与 payload 长度全都按
+    // `width * height` 展开，恶意头部不该先吃掉一大块内存。
+    let total = usize::from(width)
+        .checked_mul(usize::from(height))
+        .ok_or_else(|| format!("BFP1 尺寸计算溢出：{width}×{height} 超出 usize 范围。"))?;
+    if total > MAX_DECODE_CELLS {
+        return Err(format!(
+            "BFP1 尺寸超出解码上限：{width}×{height}={total} 格 > 解码上限 {MAX_DECODE_CELLS} 格，拒绝超大分配。"
+        ));
+    }
     let pack_count = reader.take_u8("pack_count")?;
     if pack_count == 0 || pack_count > 8 {
         return Err(format!(
@@ -277,6 +297,11 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
                 "BFP1 used_color_count 超出上限：{k} > {MAX_USED_COLORS}。"
             ));
         }
+        if k <= 255 {
+            return Err(format!(
+                "BFP1 wide_cell_index=1 但 used_color_count={k}（≤ 255）：规范形式要求 K ≤ 255 时用窄索引（wide_cell_index=0）。"
+            ));
+        }
         k
     } else {
         usize::from(reader.take_u8("used_color_count")?)
@@ -298,9 +323,14 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
         }
         palette.push(bead);
     }
-    let total = usize::from(width) * usize::from(height);
     if k == 0 {
         // K = 0 ⟺ 全空格画布：矩阵隐式全空格，payload 必须是 0 字节。
+        if codec == 1 {
+            return Err(
+                "BFP1 K=0 却用 codec=1（PackBits RLE）：K=0 没有 payload 可压缩，规范形式必须 codec=0（raw）。"
+                    .to_string(),
+            );
+        }
         let rest = reader.rest().len();
         if rest != 0 {
             return Err(format!(
@@ -316,7 +346,12 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
     }
     let symbols: Vec<u16> = if codec == 0 {
         // raw：整个尾部就是 payload，长度必须恰好是 width*height 个符号。
-        let expected = total * symbol_size(wide);
+        let symbol_bytes = symbol_size(wide);
+        let expected = total.checked_mul(symbol_bytes).ok_or_else(|| {
+            format!(
+                "BFP1 payload 长度计算溢出：{total} 格 × {symbol_bytes} 字节/符号 超出 usize 范围。"
+            )
+        })?;
         let raw = reader.take(reader.rest().len(), "payload")?;
         if raw.len() != expected {
             return Err(format!(
@@ -468,7 +503,7 @@ fn read_bead_entry(
         })
     } else {
         let slot = reader.take_u8("色表项")?;
-        if slot & 0b1110_0000 != 0 {
+        if slot & 0b1111_1000 != 0 {
             return Err(format!(
                 "BFP1 pack_slot 高 5 位非零：0x{slot:02X}（pack_slot 只允许 0..=7）。"
             ));
@@ -1472,6 +1507,108 @@ mod tests {
                 let _ = decode_bfp(&bytes);
             }
         }
+    }
+
+    /// #78/#79 回归：`pack_slot` 只允许 `0..=7`，高 5 位（bits 3..=7）必须全零
+    /// —— `0x08` / `0x10` 这类「低 3 位看着像合法 slot」的高位脏位不能被当成
+    /// 合法下标再落到「pack_slot 越界」那条错误上，必须点名高 5 位非零。
+    #[test]
+    fn decode_rejects_pack_slots_with_any_of_the_high_five_bits_set() {
+        // 21 字节背景色向量（布局见下文手工推导）：偏移 15 是背景色项的
+        // pack_slot，偏移 18 是 local_palette 首项的 pack_slot。
+        let base: [u8; 21] = [
+            0x42, 0x46, 0x50, 0x31, 0x01, 0x10, 0x01, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00, 0x02,
+            0x00, 0x01, 0x07, 0x01, 0x00, 0x05, 0x01,
+        ];
+        assert!(decode_bfp(&base).is_ok(), "基础向量本身必须可解码");
+        for slot in [0x08u8, 0x10, 0x18, 0x20, 0x80, 0xF8] {
+            for at in [15usize, 18] {
+                let mut broken = base.to_vec();
+                broken[at] = slot;
+                let err = decode_bfp(&broken).unwrap_err();
+                assert!(
+                    err.contains("pack_slot 高 5 位非零"),
+                    "slot=0x{slot:02X}（偏移 {at}）必须点名高 5 位非零：{err}"
+                );
+                assert!(
+                    !err.contains("pack_slot 越界"),
+                    "slot=0x{slot:02X}（偏移 {at}）不能被当成越界的合法下标：{err}"
+                );
+            }
+        }
+    }
+
+    /// #78/#79：解码侧同样只接受规范化形式 —— `wide_cell_index = 1` 却
+    /// `K ≤ 255`（规范形式要求窄索引）与 `K = 0` 却 `codec = 1`（没有 payload
+    /// 可 RLE）都是被编码器排除、只可能来自手工伪造的非规范组合。
+    #[test]
+    fn decode_rejects_non_canonical_flag_and_payload_combinations() {
+        // 1×1、wide_cell_index=1（flags 0x08，非紧凑）却只有 K=1 个颜色：宽索引
+        // 只允许 K > 255。
+        let wide_but_narrow_k: [u8; 19] = [
+            0x42, 0x46, 0x50, 0x31, // magic "BFP1"
+            0x01, // version
+            0x08, // flags: wide_cell_index=1、codec=0、非紧凑
+            0x01, 0x00, // width = 1
+            0x01, 0x00, // height = 1
+            0x01, // pack_count = 1
+            0x01, 0x00, // pack_ids[0] = 1
+            0x01, 0x00, // used_color_count（u16）= 1
+            0x00, 0x05, // local_palette[0] = 项格式 [pack_slot=0, color_idx=5]
+            0x01, 0x00, // payload：1 个宽符号（取色表第 1 项）
+        ];
+        let err = decode_bfp(&wide_but_narrow_k).unwrap_err();
+        assert!(err.contains("wide_cell_index"), "{err}");
+        assert!(err.contains("255"), "{err}");
+
+        // 1×1 全空格头部（14 字节）但 codec=1（flags 0x05：紧凑 + RLE）：K=0
+        // 没有 payload 可压，编码器绝不会产出这种组合。
+        let mut k_zero_rle: [u8; 14] = [
+            0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00,
+        ];
+        assert!(decode_bfp(&k_zero_rle).is_ok(), "codec=0 的同一向量合法");
+        k_zero_rle[5] = 0x05;
+        let err = decode_bfp(&k_zero_rle).unwrap_err();
+        assert!(err.contains("K=0"), "{err}");
+        assert!(err.contains("codec=1"), "{err}");
+    }
+
+    /// #78/#79：解码上限 —— 14 字节的 65535×65535 头部若照 `width*height`
+    /// 分配格子向量，`K = 0` 早退路径要吃掉约 17 GiB。上限必须在任何分配之前
+    /// 拒绝，K = 0 与带 payload 的两条路径都一样。
+    #[test]
+    fn decode_rejects_absurd_dimensions_before_allocating_any_cells() {
+        // 全空格头部：magic | version | flags=0x04 | width=65535 | height=65535
+        // | pack_count=1 | pack_ids=[1] | K=0。
+        let huge: [u8; 14] = [
+            0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x01, 0x00, 0x00,
+        ];
+        let err = decode_bfp(&huge).unwrap_err();
+        assert!(err.contains("解码上限"), "{err}");
+        assert!(err.contains(&MAX_DECODE_CELLS.to_string()), "{err}");
+
+        // RLE payload 路径：同一超大头部 + K=1 的紧凑色表项 + 一个重复段
+        // 控制字节，仍未分配任何格子向量就报同一个上限错误。
+        let mut huge_rle = huge.to_vec();
+        huge_rle[13] = 0x01; // K = 1
+        huge_rle.extend([0x05, 0xFF, 0x01]); // 色表项 (1,5) + 重复 1 次
+        let err = decode_bfp(&huge_rle).unwrap_err();
+        assert!(err.contains("解码上限"), "{err}");
+
+        // raw payload 路径：K=1 + 1 字节 payload 也一样。
+        let mut huge_raw = huge.to_vec();
+        huge_raw[5] = 0x04; // codec=0
+        huge_raw[13] = 0x01;
+        huge_raw.extend([0x05, 0x01]);
+        let err = decode_bfp(&huge_raw).unwrap_err();
+        assert!(err.contains("解码上限"), "{err}");
+
+        // 上限之内（4 Mi 格 = 2048×2048）仍然合法：全空格画布可解码。
+        let wide_header: [u8; 14] = [
+            0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00,
+        ];
+        let decoded = decode_bfp(&wide_header).expect("2048×2048 = 4 Mi 格恰好在上限内");
+        assert_eq!(decoded.cells.len(), 2048 * 2048);
     }
 
     /// #79 (T2)：标志位与长度的规范化规则——单包必 `compact_single_pack = 1`、
