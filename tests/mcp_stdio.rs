@@ -9,6 +9,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// Xiaohongshu's export limit from the pattern-sheet spec: both sides of an
+/// exported sheet must stay at or below this many pixels.
+const SHEET_CAP: u32 = 2048;
 
 struct Process {
     child: Child,
@@ -329,8 +332,16 @@ fn stdio_exports_both_with_empty_background_and_clear() {
     assert_eq!(pixels.get_pixel(0, 0).0, [254, 255, 255, 255]);
     assert_eq!(pixels.get_pixel(8, 0).0, [0, 0, 0, 255]);
     assert_eq!(pixels.get_pixel(16, 0).0[3], 0);
-    let chart = image::open(output.path().join("test-pattern.png")).unwrap();
+    let chart = image::open(output.path().join("test-pattern.png"))
+        .unwrap()
+        .to_rgb8();
     assert!(chart.width() > pixels.width());
+    assert!(chart.width() <= SHEET_CAP, "sheet width {}", chart.width());
+    assert!(
+        chart.height() <= SHEET_CAP,
+        "sheet height {}",
+        chart.height()
+    );
 }
 
 #[test]
@@ -1825,8 +1836,16 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
     assert_eq!(pixels.get_pixel(24, 0).0[3], 0);
 
     // H2 is a bead, not a blank cell: the sheet grows a legend/count block.
-    let chart = image::load_from_memory(&chart_bytes).unwrap();
+    let chart = image::load_from_memory(&chart_bytes)
+        .expect("pattern export is a valid PNG")
+        .to_rgb8();
     assert!(chart.height() > blank_chart.height());
+    assert!(chart.width() <= SHEET_CAP, "sheet width {}", chart.width());
+    assert!(
+        chart.height() <= SHEET_CAP,
+        "sheet height {}",
+        chart.height()
+    );
     assert_ne!(
         chart_bytes,
         std::fs::read(output.path().join("blank-chart.png")).unwrap()
@@ -1884,4 +1903,116 @@ fn stdio_draw_pixels_names_thick_brush_footprint_overflow() {
     let text = thin["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("坐标越界"), "{text}");
     assert!(!text.contains('×'), "{text}");
+}
+
+/// #35, highest seam: the cap and the file contract hold through the MCP stdio
+/// process protocol, on the largest canvas with dozens of canonical codes.
+/// `pattern` and `both` must both yield decodable RGB PNGs no larger than the
+/// 2048px cap on either side, and `both` must write the pixel export and the
+/// `-pattern.png` sheet side by side.
+#[test]
+fn stdio_large_multi_code_pattern_exports_stay_within_the_cap() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"pattern-cap-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":128,"height":128,"palette":"221"}}),
+    );
+    // 48 distinct canonical codes as 2px-wide full-height stripes; the columns
+    // they do not cover stay on the H2 background bead (49 codes total).
+    let codes: Vec<String> = (1..=26)
+        .map(|n| format!("A{n}"))
+        .chain((1..=22).map(|n| format!("B{n}")))
+        .collect();
+    let ops: Vec<Value> = codes
+        .iter()
+        .enumerate()
+        .map(|(i, code)| {
+            let x0 = (i as u32) * 2;
+            json!({"type":"rect","x0":x0,"y0":0,"x1":x0 + 1,"y1":127,"color":code,"fill":true})
+        })
+        .collect();
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":ops}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+
+    let only = process.request(
+        4,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"big-pattern","output":"pattern"}}),
+    );
+    let only_png = tool_png(&only);
+    assert_eq!(
+        std::fs::read(output.path().join("big-pattern.png")).unwrap(),
+        only_png
+    );
+    let sheet = image::load_from_memory(&only_png)
+        .expect("pattern export is a valid PNG")
+        .to_rgb8();
+    assert!(sheet.width() > 0 && sheet.height() > 0);
+    assert!(
+        sheet.width() <= SHEET_CAP,
+        "pattern width {} exceeds the cap",
+        sheet.width()
+    );
+    assert!(
+        sheet.height() <= SHEET_CAP,
+        "pattern height {} exceeds the cap",
+        sheet.height()
+    );
+
+    let both = process.request(
+        5,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"big-both","output":"both"}}),
+    );
+    let images: Vec<_> = both["content"]
+        .as_array()
+        .expect("tool content")
+        .iter()
+        .filter(|block| block["type"] == "image")
+        .collect();
+    assert_eq!(
+        images.len(),
+        2,
+        "both must return the pixel art and the sheet"
+    );
+    // Both files exist on disk and the returned blocks are exactly their bytes.
+    for (block, name) in images.iter().zip(["big-both.png", "big-both-pattern.png"]) {
+        assert_eq!(
+            std::fs::read(output.path().join(name)).expect("both wrote this file"),
+            STANDARD
+                .decode(block["data"].as_str().expect("base64 image"))
+                .unwrap()
+        );
+    }
+    let pixel = image::open(output.path().join("big-both.png"))
+        .expect("pixel export is a valid PNG")
+        .to_rgb8();
+    assert_eq!(pixel.dimensions(), (128 * 8, 128 * 8));
+    let sheet = image::open(output.path().join("big-both-pattern.png"))
+        .expect("sheet export is a valid PNG")
+        .to_rgb8();
+    assert!(
+        sheet.width() <= SHEET_CAP,
+        "both sheet width {} exceeds the cap",
+        sheet.width()
+    );
+    assert!(
+        sheet.height() <= SHEET_CAP,
+        "both sheet height {} exceeds the cap",
+        sheet.height()
+    );
 }
