@@ -860,7 +860,7 @@ impl Canvas {
     /// Kept as the color-taking seam for callers that already have points; the
     /// shape painters stamp the resolved cell directly, so no production path
     /// calls it.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn paint_shape_points(
         &mut self,
         points: &[(i32, i32)],
@@ -1151,11 +1151,7 @@ impl Canvas {
     /// undo step, unlike a same-color repaint through [`Self::paint`].
     pub fn flood_fill(&mut self, x: u32, y: u32, color: &str) -> Result<usize, CanvasError> {
         self.require_point(x, y)?;
-        let fill = if color.trim() == "-" {
-            None
-        } else {
-            self.resolve_cell(color)?
-        };
+        let fill = self.resolve_optional_cell(color)?;
         let seed_index = (y * self.width + x) as usize;
         // Compare stored cells: empty cells and H2 share the same RGB.
         let target = self.cells[seed_index];

@@ -2119,6 +2119,10 @@ fn stdio_save_image_return_preview_matrix_decides_the_attached_pngs() {
                 Some("none") => {
                     assert!(images.is_empty(), "{name} must not attach a PNG: {saved}");
                     assert!(text.contains(&format!("{name}.png")), "{text}");
+                    assert!(
+                        text.contains("已用颜色 3 种、豆子共 64 颗。"),
+                        "{name}: {text}"
+                    );
                     if output_mode == "both" {
                         assert!(text.contains(&format!("{name}-pattern.png")), "{text}");
                     }
@@ -2509,6 +2513,45 @@ fn stdio_tool_surface_is_exactly_the_five_foundation_tools() {
     for name in removed {
         assert!(names.iter().all(|listed| *listed != name), "{name} listed");
     }
+
+    // The published `inputSchema` text itself never mentions the retired
+    // single-stroke tool names, and the diamond `color` field documents the
+    // `-` hollowing rule exactly like the other six primitives.
+    let schemas = listed.to_string();
+    for name in [
+        "redo",
+        "fill_background",
+        "move_region",
+        "draw_motif",
+        "flip_region",
+        "inspect_canvas",
+        "draw_pixels",
+        "draw_line",
+        "draw_rect",
+        "draw_triangle",
+        "draw_circle",
+        "draw_ellipse",
+        "draw_diamond",
+        "draw_curve",
+    ] {
+        assert!(
+            !schemas.contains(name),
+            "{name} still in the tools/list schema: {schemas}"
+        );
+    }
+    let batch_input = &tool(&listed, "draw_batch")["inputSchema"];
+    let diamond_color =
+        op_variant(&batch_ops(batch_input), "diamond")["properties"]["color"]["description"]
+            .as_str()
+            .unwrap_or_default();
+    assert!(
+        diamond_color.contains("- 清为空格"),
+        "diamond color: {diamond_color}"
+    );
+    assert!(
+        diamond_color.contains("不是 H2 白豆"),
+        "diamond color: {diamond_color}"
+    );
 
     // …and calling one fails exactly like calling a tool that never existed,
     // even with that tool's complete, legal argument list (which used to paint).

@@ -352,14 +352,21 @@ impl PixelDraw {
             return_preview,
         }): Parameters<SaveImageRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let frame = {
+        let (frame, outcome) = {
             let guard = self.lock_canvas();
             let Some(canvas) = guard.as_ref() else {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(
                     "尚未创建图纸。请先调用 create_canvas。",
                 )]));
             };
-            canvas.frame()
+            match canvas.inspect(None, None, None, None) {
+                Ok(outcome) => (canvas.frame(), outcome),
+                Err(err) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
+                        err.to_string(),
+                    )]));
+                }
+            }
         };
 
         let base = match filename.as_deref().map(sanitize_filename).transpose() {
@@ -415,7 +422,7 @@ impl PixelDraw {
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         };
         let mut content = vec![ContentBlock::text(format!(
-            "已保存 {}x{}，output={}：{}",
+            "已保存 {}x{}，output={}：{}\n已用颜色 {} 种、豆子共 {} 颗。",
             frame.width(),
             frame.height(),
             output.as_str(),
@@ -423,7 +430,9 @@ impl PixelDraw {
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            outcome.used_colors,
+            outcome.total_beads
         ))];
         for image in images {
             content.push(ContentBlock::image(image, "image/png"));
@@ -472,16 +481,8 @@ fn prepare_ops(ops: &[DrawOp]) -> Result<Vec<Option<ParsedPixels>>, String> {
 /// replace_color record nothing when nothing matches).
 fn clip_warned_op_name(op: &DrawOp) -> Option<&'static str> {
     match op {
-        DrawOp::Line(_) => Some("line"),
-        DrawOp::Rect(_) => Some("rect"),
-        DrawOp::Triangle(_) => Some("triangle"),
-        DrawOp::Circle(_) => Some("circle"),
-        DrawOp::Ellipse(_) => Some("ellipse"),
-        DrawOp::Diamond(_) => Some("diamond"),
-        DrawOp::Curve(_) => Some("curve"),
-        DrawOp::Pixels(_) => Some("pixels"),
-        DrawOp::CopyRegion(_) => Some("copy_region"),
         DrawOp::FloodFill(_) | DrawOp::ReplaceColor(_) => None,
+        _ => Some(op_name(op)),
     }
 }
 
@@ -500,34 +501,6 @@ fn op_name(op: &DrawOp) -> &'static str {
         DrawOp::CopyRegion(_) => "copy_region",
         DrawOp::Pixels(_) => "pixels",
     }
-}
-
-/// Pre-validate every step of one `ops` batch before a single step executes.
-///
-/// A scratch clone of the canvas runs every op through the very same
-/// [`apply_draw_op`] the real pass uses, so the pre-validation rejects exactly
-/// the parameter errors the execution path would — coordinate ranges, colors,
-/// the brush enum, `curve` point counts, `flood_fill` seeds, `copy_region`
-/// addressing and source regions, `replace_color` exclusions and map
-/// conflicts, `pixels` syntax — with byte-identical reasons. The clone is
-/// thrown away untouched, so no legal step can leak into the real canvas.
-/// Every error of a step is parameter-driven and a step reports at most one —
-/// the execution path's own first error, keeping the single-step priority
-/// (geometry outranks an unknown color on the same shape). The result is in
-/// ascending step order because the ops are walked in order.
-fn prevalidate_ops(
-    canvas: &Canvas,
-    ops: &[DrawOp],
-    parsed: &[Option<ParsedPixels>],
-) -> Vec<(usize, &'static str, String)> {
-    let mut scratch = canvas.clone();
-    let mut errors = Vec::new();
-    for (index, op) in ops.iter().enumerate() {
-        if let Err(err) = apply_draw_op(&mut scratch, op, parsed[index].as_ref()) {
-            errors.push((index + 1, op_name(op), err.to_string()));
-        }
-    }
-    errors
 }
 
 /// How many step errors one aggregated answer lists at most. A batch may be
@@ -582,26 +555,25 @@ impl StepOutcome {
 
 /// Run one prepared `ops` batch on `canvas` as a single atomic drawing step.
 ///
-/// The whole batch is pre-validated before the first step runs: any illegal
-/// step rejects the batch with the aggregated [`aggregated_error_message`],
-/// leaving the canvas at its pre-batch cells and history with no half-batch
-/// state. The ops then apply in order inside one [`Canvas::begin_batch`] /
-/// [`Canvas::end_batch`] step, so a successful batch records exactly one undo
-/// step when it wrote at least one cell. A step that clips down to zero cells
-/// contributes a non-blocking warning naming its 1-based step instead of
-/// failing.
+/// The batch runs in one speculative pass inside [`Canvas::begin_batch`] /
+/// [`Canvas::end_batch`]: every step is applied in order and every failing
+/// step is collected instead of failing fast, so one rejected batch reports
+/// all of its bad steps at once. If any step failed, [`Canvas::abort_batch`]
+/// restores the pre-batch cells and leaves the undo history untouched — no
+/// legal step can leak into the canvas — and the aggregated
+/// [`aggregated_error_message`] is returned. Only a fully legal batch reaches
+/// [`Canvas::end_batch`], which records exactly one undo step when it wrote at
+/// least one cell. A step that clips down to zero cells contributes a
+/// non-blocking warning naming its 1-based step instead of failing.
 fn apply_ops(
     canvas: &mut Canvas,
     ops: &[DrawOp],
     parsed: &[Option<ParsedPixels>],
 ) -> Result<(usize, Vec<String>), String> {
-    let errors = prevalidate_ops(canvas, ops, parsed);
-    if !errors.is_empty() {
-        return Err(aggregated_error_message(&errors));
-    }
     canvas.begin_batch();
     let mut total = 0usize;
     let mut warnings = Vec::new();
+    let mut errors = Vec::new();
     for (index, op) in ops.iter().enumerate() {
         match apply_draw_op(canvas, op, parsed[index].as_ref()) {
             Ok(step) => {
@@ -615,11 +587,12 @@ fn apply_ops(
                 }
                 total += step.written;
             }
-            Err(err) => {
-                canvas.abort_batch();
-                return Err(format!("批量第 {} 步失败，整批已拒绝：{err}", index + 1));
-            }
+            Err(err) => errors.push((index + 1, op_name(op), err.to_string())),
         }
+    }
+    if !errors.is_empty() {
+        canvas.abort_batch();
+        return Err(aggregated_error_message(&errors));
     }
     canvas.end_batch();
     Ok((total, warnings))

@@ -286,7 +286,7 @@ pub(crate) struct DrawDiamondRequest {
     /// 外接矩形高度（格子数），必须 ≥ 1；超过 512 按 512。格心落在菱形内才计入
     #[schemars(range(min = 1))]
     pub(crate) height: u32,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；- 清为空格（不是 H2 白豆）
     pub(crate) color: String,
     /// true 为填充，false 为该填充的 1 格轮廓
     pub(crate) fill: bool,
@@ -427,7 +427,7 @@ pub(crate) struct DrawCurveRequest {
     pub(crate) points: Vec<[i32; 2]>,
     /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
-    /// 线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 draw_pixels 一致），坐标不必对齐网格。
+    /// 线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 pixels 一致），坐标不必对齐网格。
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
@@ -436,7 +436,7 @@ pub(crate) struct DrawCurveRequest {
 #[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UndoRequest {
-    /// 撤回步数，必须是大于等于 1 的整数，默认 1。每次成功的绘制工具调用记为一步；draw_batch 整批记为一步。
+    /// 撤回步数，必须是大于等于 1 的整数，默认 1。每次成功的 draw_batch 调用记为一步（create_canvas 的初始 ops 不计步）。
     #[serde(default)]
     #[schemars(with = "u32", range(min = 1))]
     pub(crate) steps: Option<u32>,

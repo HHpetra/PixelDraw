@@ -104,17 +104,7 @@ fn outline_cells(fill: &[(i32, i32)]) -> Vec<(i32, i32)> {
 /// `|dx|² <= max_dx2`, with no second rounding rule.
 fn column_span(width: i64, max_dx2: i64) -> Option<(i64, i64)> {
     let max_dx = i64::try_from((max_dx2.max(0) as u64).isqrt()).expect("half-width fits i64");
-    // dx = 2*col + 1 - width, and |dx| <= max_dx.
-    // ceil((width - 1 - max_dx) / 2); the dividend is >= -1 for a real ellipse.
-    let span_start = width - 1 - max_dx;
-    let col_min = (if span_start >= 0 {
-        (span_start + 1) / 2
-    } else {
-        span_start / 2
-    })
-    .max(0);
-    let col_max = ((width - 1 + max_dx) / 2).min(width - 1);
-    (col_min <= col_max).then_some((col_min, col_max))
+    offset_span(width, max_dx)
 }
 
 /// Inclusive cell rectangle that keeps a rasterizer inside the drawable area.
