@@ -127,7 +127,7 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
                 if let Some(text) = label
                     && let Some(ix) = fit_cell_text_px(font, &text, cell, index_base_px)
                 {
-                    // Match bead-code weight: second pass thickens strokes.
+                    // Index numbers carry the same bold weight as bead codes.
                     draw_text_centered(
                         &mut image,
                         font,
@@ -137,16 +137,7 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
                         cy,
                         ix,
                         [255, 255, 255],
-                    );
-                    draw_text_centered(
-                        &mut image,
-                        font,
-                        &mut glyphs,
-                        &text,
-                        cx + 0.45,
-                        cy,
-                        ix,
-                        [255, 255, 255],
+                        true,
                     );
                 }
                 continue;
@@ -162,18 +153,18 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
                 && let Some(code_px) = fit_code_px(font, code, cell)
             {
                 let ink = contrast_text_rgb(fill);
-                // Second pass at +0.45px thickens strokes so codes survive
-                // platform downscale (XHS compress) without going muddy.
-                draw_text_centered(&mut image, font, &mut glyphs, code, cx, cy, code_px, ink);
+                // Codes are bold at the bitmap level so strokes survive platform
+                // downscale without the old sub-pixel redraw drift.
                 draw_text_centered(
                     &mut image,
                     font,
                     &mut glyphs,
                     code,
-                    cx + 0.45,
+                    cx,
                     cy,
                     code_px,
                     ink,
+                    true,
                 );
             }
         }
@@ -237,6 +228,7 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
                     cy - total_h * 0.5 + code_h * 0.5,
                     px,
                     text_rgb,
+                    false,
                 );
             }
             if let Some(px) = count_px {
@@ -249,6 +241,7 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
                     cy + total_h * 0.5 - count_h * 0.5,
                     px,
                     text_rgb,
+                    false,
                 );
             }
         }
@@ -495,15 +488,43 @@ struct Glyph {
 
 #[derive(Default)]
 struct GlyphCache {
-    glyphs: HashMap<(char, u32), Glyph>,
+    /// Keyed by glyph, font size bits and the bold flag, so a cell's position
+    /// can never influence the rasterized bitmap it draws.
+    glyphs: HashMap<(char, u32, bool), Glyph>,
 }
 
 impl GlyphCache {
-    fn get(&mut self, font: &Font, ch: char, px: f32) -> &Glyph {
-        self.glyphs.entry((ch, px.to_bits())).or_insert_with(|| {
-            let (metrics, bitmap) = font.rasterize(ch, px);
-            Glyph { metrics, bitmap }
-        })
+    fn get(&mut self, font: &Font, ch: char, px: f32, bold: bool) -> &Glyph {
+        self.glyphs
+            .entry((ch, px.to_bits(), bold))
+            .or_insert_with(|| {
+                let (metrics, mut bitmap) = font.rasterize(ch, px);
+                if bold {
+                    thicken_horizontally(&mut bitmap, metrics.width, metrics.height);
+                }
+                Glyph { metrics, bitmap }
+            })
+    }
+}
+
+/// Deterministic horizontal bold on the rasterized coverage mask: each pixel
+/// keeps the stronger of its own coverage and a fixed share of its left
+/// neighbour. The glyph box and advance width are left untouched, so centering
+/// and the fitted width budget cannot drift, and the result depends only on the
+/// glyph, its size and this flag — never on where it lands on the sheet.
+fn thicken_horizontally(bitmap: &mut [u8], width: usize, height: usize) {
+    /// Share of the left neighbour's coverage folded in (about one half).
+    const NEIGHBOUR_WEIGHT: u32 = 128;
+    for row in 0..height {
+        let base = row * width;
+        // Right to left so each pixel reads its neighbour's *original* coverage
+        // instead of cascading the thickening across the whole glyph.
+        for col in (1..width).rev() {
+            let mixed = ((u32::from(bitmap[base + col - 1]) * NEIGHBOUR_WEIGHT + 127) / 255) as u8;
+            if mixed > bitmap[base + col] {
+                bitmap[base + col] = mixed;
+            }
+        }
     }
 }
 
@@ -596,6 +617,7 @@ fn draw_header(
         cy + ui_px * 0.35,
         ui_px,
         INK_RGB,
+        false,
     );
     let logo = sheet_logo();
     let (logo_w_est, logo_h) = logo_dest_size(logo);
@@ -613,6 +635,7 @@ fn draw_header(
         cy + brand_px * 0.35,
         brand_px,
         INK_RGB,
+        false,
     );
 }
 
@@ -626,6 +649,7 @@ fn draw_text_centered(
     cy: f32,
     px: f32,
     rgb: [u8; 3],
+    bold: bool,
 ) {
     let text_w = measure_text(font, text, px);
     draw_text(
@@ -637,6 +661,7 @@ fn draw_text_centered(
         cy + px * 0.35,
         px,
         rgb,
+        bold,
     );
 }
 
@@ -650,13 +675,14 @@ fn draw_text(
     baseline: f32,
     px: f32,
     rgb: [u8; 3],
+    bold: bool,
 ) {
     if text.is_empty() || px < 4.0 {
         return;
     }
     let mut pen_x = x;
     for ch in text.chars() {
-        let glyph = cache.get(font, ch, px);
+        let glyph = cache.get(font, ch, px, bold);
         let metrics = &glyph.metrics;
         let glyph_x = pen_x + metrics.xmin as f32;
         let glyph_y = baseline - (metrics.height as f32 + metrics.ymin as f32);
@@ -1302,6 +1328,155 @@ mod tests {
             });
             assert!(inked, "3-digit index {gy} was not drawn");
         }
+    }
+
+    /// #34: bold strokes must be a property of the glyph, not of the cell
+    /// position. Two adjacent `H2` beads render the same code at the same font
+    /// size, so their in-cell ink masks have to match pixel for pixel.
+    #[test]
+    fn adjacent_h2_cells_render_identical_ink() {
+        let mode = PaletteMode::Colors221;
+        let c = Canvas::new(12, 12, mode).unwrap();
+        let plan = sheet_plan(&c);
+        let im = decode(&c);
+        let fill = crate::palette::resolve_color(mode, "H2").unwrap().rgb;
+        let cell = plan.cell;
+        let ink = |gx: u32, gy: u32| -> Vec<Vec<bool>> {
+            let x0 = plan.layout.pad + (gx + 1) * cell;
+            let y0 = plan.layout.pad + HEADER_H + plan.layout.header_gap + (gy + 1) * cell;
+            (0..cell)
+                .map(|dy| {
+                    (0..cell)
+                        .map(|dx| im.get_pixel(x0 + dx, y0 + dy).0 != fill)
+                        .collect()
+                })
+                .collect()
+        };
+        // Cells (1, 2) and (2, 2) sit between counting lines on all sides.
+        let left = ink(1, 2);
+        let right = ink(2, 2);
+        let count = |mask: &[Vec<bool>]| mask.iter().flatten().filter(|v| **v).count();
+        assert!(count(&left) > 0, "the H2 bead code was not drawn");
+        assert_eq!(
+            count(&left),
+            count(&right),
+            "adjacent H2 cells rendered different ink amounts"
+        );
+        assert_eq!(
+            left, right,
+            "adjacent H2 cells rendered different glyph bitmaps"
+        );
+    }
+
+    /// #34: boldening happens inside the glyph bitmap, so ink may never escape
+    /// the bead cell it labels (including the right-hand `CODE_FIT` margin).
+    #[test]
+    fn bold_code_ink_stays_inside_its_cell() {
+        let mode = PaletteMode::Colors221;
+        let mut c = Canvas::new_empty(128, 128, mode).unwrap();
+        let (gx, gy) = (6u32, 6u32);
+        c.paint(
+            &[PixelUpdate {
+                x: gx,
+                y: gy,
+                color: "A12".into(),
+            }],
+            BrushSize::One,
+        )
+        .unwrap();
+        let plan = sheet_plan(&c);
+        // The 2048px sheet cap squeezes this cell down to its tight layout.
+        assert!(plan.cell <= 16, "expected a tight cell, got {}", plan.cell);
+        let im = decode(&c);
+        let cell = plan.cell;
+        let x0 = plan.layout.pad + (gx + 1) * cell;
+        let y0 = plan.layout.pad + HEADER_H + plan.layout.header_gap + (gy + 1) * cell;
+        let fill = crate::palette::resolve_color(mode, "A12").unwrap().rgb;
+        let mut right = None;
+        for y in y0..y0 + cell {
+            for x in x0..x0 + cell {
+                if im.get_pixel(x, y).0 != fill {
+                    right = Some(right.map_or(x, |r: u32| r.max(x)));
+                }
+            }
+        }
+        let right = right.expect("the A12 code was not drawn");
+        // The right margin the layout reserves for a fitted code.
+        let margin = ((cell as f32 * (1.0 - CODE_FIT)) / 2.0).ceil() as u32;
+        assert!(
+            right + margin < x0 + cell,
+            "bold ink reached the cell edge: right {right}, margin {margin}, edge {}",
+            x0 + cell
+        );
+        // This cell is framed by counting lines, so its 2px ring is clean page.
+        for y in (y0 - 2)..(y0 + cell + 2) {
+            for x in (x0 - 2)..(x0 + cell + 2) {
+                if (x0..x0 + cell).contains(&x) && (y0..y0 + cell).contains(&y) {
+                    continue;
+                }
+                assert_eq!(
+                    im.get_pixel(x, y).0,
+                    PAGE_RGB,
+                    "bold ink escaped the cell at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    /// #34: the bold variant is cached per (char, size, bold) and is a pure
+    /// function of the glyph: same bitmap everywhere, same advance and bitmap
+    /// box as the plain glyph, and no ink outside that box.
+    #[test]
+    fn bold_glyph_bitmaps_are_deterministic_and_keep_the_glyph_box() {
+        let font = sheet_font();
+        let mut cache = GlyphCache::default();
+        let px = 20.0;
+        struct Snapshot {
+            bitmap: Vec<u8>,
+            box_: (usize, usize, i32, i32, f32),
+        }
+        let snapshot = |g: &Glyph| Snapshot {
+            bitmap: g.bitmap.clone(),
+            box_: (
+                g.metrics.width,
+                g.metrics.height,
+                g.metrics.xmin,
+                g.metrics.ymin,
+                g.metrics.advance_width,
+            ),
+        };
+        let first = snapshot(cache.get(font, 'H', px, true));
+        // Unrelated lookups must not change the cached bold variant.
+        let _ = cache.get(font, 'H', px, false);
+        let _ = cache.get(font, '2', px, true);
+        let second = snapshot(cache.get(font, 'H', px, true));
+        assert_eq!(
+            first.bitmap, second.bitmap,
+            "bold glyph bitmap depended on cache history"
+        );
+        assert_eq!(
+            first.box_, second.box_,
+            "bold glyph metrics depended on cache history"
+        );
+
+        let plain = snapshot(cache.get(font, 'H', px, false));
+        assert_eq!(
+            first.box_, plain.box_,
+            "bolding changed the advance width or glyph box"
+        );
+        assert_eq!(
+            first.bitmap.len(),
+            first.box_.0 * first.box_.1,
+            "bold glyph bitmap changed size"
+        );
+        let mut added = 0;
+        for (bold, plain) in first.bitmap.iter().zip(plain.bitmap.iter()) {
+            assert!(*bold >= *plain, "bolding removed glyph coverage");
+            if bold > plain {
+                added += 1;
+            }
+        }
+        assert!(added > 0, "bold glyph added no coverage");
     }
 
     #[test]
