@@ -617,4 +617,71 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (4, 1));
         assert_eq!(decoded.cells, vec![bead; 4]);
     }
+
+    /// #79 (T2)：RLE 仅在严格小于 raw 时采用，相等也回退 `codec = 0`；
+    /// 棋盘格这类抖动矩阵永远走 raw。
+    #[test]
+    fn rle_falls_back_to_raw_when_it_is_not_strictly_smaller() {
+        // 手工推导（LE）：符号 [1,1,1,2,3] → 重复段 2 字节 + 字面段 3 字节
+        // = 5 字节，与 raw 的 5 字节相等 → 回退 raw，flags=0x04、payload 原样。
+        let tie: [u8; 22] = [
+            0x42, 0x46, 0x50, 0x31, // magic "BFP1"
+            0x01, // version
+            0x04, // flags: codec=0 (raw), compact_single_pack=1
+            0x05, 0x00, // width = 5
+            0x01, 0x00, // height = 1
+            0x01, // pack_count = 1
+            0x01, 0x00, // pack_ids[0] = 1
+            0x03, // used_color_count K = 3
+            0x01, 0x02, 0x03, // local_palette: (1,1) (1,2) (1,3)
+            0x01, 0x01, 0x01, 0x02, 0x03, // payload: raw 原样 5 个符号
+        ];
+        let beads = [
+            BeadId {
+                pack_id: 1,
+                color_idx: 1,
+            },
+            BeadId {
+                pack_id: 1,
+                color_idx: 1,
+            },
+            BeadId {
+                pack_id: 1,
+                color_idx: 1,
+            },
+            BeadId {
+                pack_id: 1,
+                color_idx: 2,
+            },
+            BeadId {
+                pack_id: 1,
+                color_idx: 3,
+            },
+        ];
+        assert_eq!(encode_bfp(5, 1, &beads, None).unwrap(), tie);
+        assert_eq!(decode_bfp(&tie).unwrap().cells, beads);
+
+        // 2×2 棋盘格：符号 [1,2,2,1] 无长重复段，RLE 反而更大 → raw。
+        let checker = [
+            BeadId {
+                pack_id: 1,
+                color_idx: 1,
+            },
+            BeadId {
+                pack_id: 1,
+                color_idx: 2,
+            },
+            BeadId {
+                pack_id: 1,
+                color_idx: 2,
+            },
+            BeadId {
+                pack_id: 1,
+                color_idx: 1,
+            },
+        ];
+        let bytes = encode_bfp(2, 2, &checker, None).unwrap();
+        assert_eq!(bytes[5] & FLAG_CODEC, 0, "棋盘格必须回退 raw：{:02X?}", bytes);
+        assert_eq!(decode_bfp(&bytes).unwrap().cells, checker);
+    }
 }
