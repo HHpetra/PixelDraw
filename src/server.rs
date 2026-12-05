@@ -98,6 +98,7 @@ impl PixelDraw {
         // below: one illegal step fails the whole call, and the previous
         // canvas, its history and the current preview stay untouched.
         let ops_used = ops.is_some();
+        let mut warnings = Vec::new();
         if let Some(ops) = &ops {
             let parsed = match prepare_ops(ops) {
                 Ok(parsed) => parsed,
@@ -105,8 +106,11 @@ impl PixelDraw {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
                 }
             };
-            if let Err(message) = apply_ops(&mut canvas, ops, &parsed) {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
+            match apply_ops(&mut canvas, ops, &parsed) {
+                Ok((_, batch_warnings)) => warnings = batch_warnings,
+                Err(message) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
+                }
             }
             // The initial `ops` are the new canvas's initial picture, not an
             // undoable step: `undo` starts at 0 steps.
@@ -129,12 +133,11 @@ impl PixelDraw {
             mode.as_str()
         );
         if ops_used {
-            // The one-call build embeds the canvas summary. The batch's warning
-            // list is empty today — the fully-clipped-op producers land with
-            // the unified drawing contract — and an empty list renders no
-            // warning section.
+            // The one-call build embeds the canvas summary with the batch's
+            // non-blocking warning list; an empty list renders no warning
+            // section.
             text.push('\n');
-            text.push_str(&summary_message(&outcome, &[]));
+            text.push_str(&summary_message(&outcome, &warnings));
         }
         // No `ops` and no explicit `preview` answers with the text only; with
         // `ops` the preview defaults to `pixel`, and an explicit `none` is
@@ -276,15 +279,15 @@ impl PixelDraw {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
             }
         };
-        let (total, frame, outcome, width, height) = {
+        let (total, warnings, frame, outcome, width, height) = {
             let mut guard = self.lock_canvas();
             let Some(canvas) = guard.as_mut() else {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(
                     "尚未创建图纸。请先调用 create_canvas。",
                 )]));
             };
-            let total = match apply_ops(canvas, &ops, &parsed) {
-                Ok(total) => total,
+            let (total, warnings) = match apply_ops(canvas, &ops, &parsed) {
+                Ok(result) => result,
                 Err(message) => {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
                 }
@@ -296,6 +299,7 @@ impl PixelDraw {
                 .expect("a whole-canvas inspect cannot fail");
             (
                 total,
+                warnings,
                 canvas.frame(),
                 outcome,
                 canvas.width(),
@@ -303,12 +307,11 @@ impl PixelDraw {
             )
         };
         let steps = ops.len();
-        // The success text embeds the canvas summary. The batch's warning list
-        // is empty today — the fully-clipped-op producers land with the unified
-        // drawing contract — and an empty list renders no warning section.
+        // The success text embeds the canvas summary with the batch's
+        // non-blocking warning list; an empty list renders no warning section.
         let text = format!(
             "批量已执行 {steps} 步，共绘制 {total} 个格，当前图纸 {width}x{height}。\n{}",
-            summary_message(&outcome, &[])
+            summary_message(&outcome, &warnings)
         );
         match preview.unwrap_or(PreviewMode::Pixel) {
             PreviewMode::Pixel => image_result(text, encode_preview(frame).await?),
@@ -443,22 +446,57 @@ fn prepare_ops(ops: &[DrawOp]) -> Result<Vec<Option<ParsedPixels>>, String> {
     parse_batch_pixels(ops).map_err(|budget| budget.message())
 }
 
+/// The seven geometry ops, by wire name, for the fully-clipped warning list.
+///
+/// A geometry step whose legal parameters clip down to zero canvas cells is
+/// not an error: it writes nothing and the batch result warns about it. The
+/// non-geometry ops keep their own no-change semantics (flood_fill /
+/// replace_color / copy_region record nothing when nothing matches).
+fn geometry_op_name(op: &DrawOp) -> Option<&'static str> {
+    match op {
+        DrawOp::Line(_) => Some("line"),
+        DrawOp::Rect(_) => Some("rect"),
+        DrawOp::Triangle(_) => Some("triangle"),
+        DrawOp::Circle(_) => Some("circle"),
+        DrawOp::Ellipse(_) => Some("ellipse"),
+        DrawOp::Diamond(_) => Some("diamond"),
+        DrawOp::Curve(_) => Some("curve"),
+        DrawOp::FloodFill(_)
+        | DrawOp::ReplaceColor(_)
+        | DrawOp::CopyRegion(_)
+        | DrawOp::Pixels(_) => None,
+    }
+}
+
 /// Run one prepared `ops` batch on `canvas` as a single atomic drawing step.
 ///
 /// The ops apply in order inside one [`Canvas::begin_batch`] /
 /// [`Canvas::end_batch`] step, so a successful batch records exactly one undo
-/// step. Any failure aborts the batch and reports the failing 1-based step,
-/// leaving the canvas at its pre-batch cells and history.
+/// step when it wrote at least one cell. Any failure aborts the batch and
+/// reports the failing 1-based step, leaving the canvas at its pre-batch cells
+/// and history. A geometry step that clips down to zero cells contributes a
+/// non-blocking warning naming its 1-based step instead of failing.
 fn apply_ops(
     canvas: &mut Canvas,
     ops: &[DrawOp],
     parsed: &[Option<ParsedPixels>],
-) -> Result<usize, String> {
+) -> Result<(usize, Vec<String>), String> {
     canvas.begin_batch();
     let mut total = 0usize;
+    let mut warnings = Vec::new();
     for (index, op) in ops.iter().enumerate() {
         match apply_draw_op(canvas, op, parsed[index].as_ref()) {
-            Ok(count) => total += count,
+            Ok(count) => {
+                if count == 0 {
+                    if let Some(name) = geometry_op_name(op) {
+                        warnings.push(format!(
+                            "第 {} 步（{name}）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。",
+                            index + 1
+                        ));
+                    }
+                }
+                total += count;
+            }
             Err(err) => {
                 canvas.abort_batch();
                 return Err(format!("批量第 {} 步失败，整批已拒绝：{err}", index + 1));
@@ -466,7 +504,7 @@ fn apply_ops(
         }
     }
     canvas.end_batch();
-    Ok(total)
+    Ok((total, warnings))
 }
 
 fn apply_draw_op(
@@ -716,9 +754,8 @@ fn inspect_message(outcome: &InspectOutcome) -> String {
 /// The canvas summary embedded in a `create_canvas` (with `ops`) or
 /// `draw_batch` success text: [`inspect_message`]'s whole-canvas summary plus
 /// the batch's non-blocking warning list. The warning section is rendered only
-/// when the batch actually produced warnings — the fully-clipped-op producers
-/// land with the unified drawing contract, so an empty list is the expected
-/// state today.
+/// when the batch actually produced warnings — a fully clipped geometry step
+/// is the producer today — so an empty list renders no section at all.
 fn summary_message(outcome: &InspectOutcome, warnings: &[String]) -> String {
     let mut text = inspect_message(outcome);
     if !warnings.is_empty() {
@@ -1370,6 +1407,97 @@ mod tests {
                 .unwrap(),
             before
         );
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
+    }
+
+    /// #59 (T4): a geometry step whose legal parameters clip down to zero
+    /// canvas cells is not an error — the batch succeeds and the summary
+    /// carries a non-blocking warning naming the 1-based step — and a batch
+    /// that writes nothing at all records no undo step.
+    #[tokio::test]
+    async fn fully_clipped_geometry_steps_warn_with_1_based_step_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        let result = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "0 0 纯黑".into(),
+                        brush: None,
+                    }),
+                    DrawOp::Circle(DrawCircleRequest {
+                        x: 200,
+                        y: 200,
+                        diameter: 4,
+                        color: "纯黑".into(),
+                        fill: true,
+                        brush: None,
+                    }),
+                    DrawOp::Diamond(DrawDiamondRequest {
+                        x: -128,
+                        y: -128,
+                        width: 2,
+                        height: 2,
+                        color: "纯黑".into(),
+                        fill: true,
+                        brush: None,
+                    }),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result);
+        assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+        assert!(text.contains("第 2 步"), "{text}");
+        assert!(text.contains("circle"), "{text}");
+        assert!(text.contains("第 3 步"), "{text}");
+        assert!(text.contains("diamond"), "{text}");
+        assert!(!text.contains("第 1 步"), "{text}");
+        // The one written bead is one undo step despite the two warnings.
+        assert!(text.contains("可撤回 1 步"), "{text}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
+
+        // A batch that clips down to zero cells succeeds with warnings and
+        // records no undo step at all.
+        let empty = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    DrawOp::Line(DrawLineRequest {
+                        x0: 200,
+                        y0: 200,
+                        x1: 240,
+                        y1: 240,
+                        color: "纯黑".into(),
+                        brush: None,
+                    }),
+                    DrawOp::Rect(DrawRectRequest {
+                        x0: -50,
+                        y0: -50,
+                        x1: -40,
+                        y1: -40,
+                        color: "纯黑".into(),
+                        fill: false,
+                        brush: None,
+                    }),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(empty.is_error, Some(true), "{empty:?}");
+        let text = tool_text(&empty);
+        assert!(text.contains("第 1 步"), "{text}");
+        assert!(text.contains("第 2 步"), "{text}");
+        assert!(text.contains("可撤回 1 步"), "{text}");
         assert_eq!(
             server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
             1
