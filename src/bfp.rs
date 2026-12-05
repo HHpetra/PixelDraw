@@ -845,4 +845,54 @@ mod tests {
             expected
         );
     }
+
+    /// #79 (T2)：规范化确定性——同一最终矩阵不管绘制顺序、色卡包的出现顺序
+    /// 如何，编码出的字节逐字节相同；重复编码结果稳定。
+    #[test]
+    fn the_same_final_matrix_always_encodes_to_identical_canonical_bytes() {
+        // 手工推导（LE）：2×1 的 (3,2) 与 (1,4)——输入里色包 3 先于色包 1
+        // 出现，但 `pack_ids` 与 `local_palette` 一律按 (pack_id, color_idx)
+        // 严格升序：pack_ids=[1,3]，色表 [(1,4) → 项 1, (3,2) → 项 2]。
+        let expected: [u8; 22] = [
+            0x42, 0x46, 0x50, 0x31, // magic "BFP1"
+            0x01, // version
+            0x00, // flags: codec=0 (raw)，两包故不紧凑
+            0x02, 0x00, // width = 2
+            0x01, 0x00, // height = 1
+            0x02, // pack_count = 2
+            0x01, 0x00, // pack_ids[0] = 1
+            0x03, 0x00, // pack_ids[1] = 3
+            0x02, // used_color_count K = 2
+            0x00, 0x04, // local_palette[1] = (1,4)：pack_slot 0
+            0x01, 0x02, // local_palette[2] = (3,2)：pack_slot 1
+            0x02, 0x01, // payload: 第 1 格 (3,2) → 项 2、第 2 格 (1,4) → 项 1
+        ];
+        let first = BeadId {
+            pack_id: 3,
+            color_idx: 2,
+        };
+        let second = BeadId {
+            pack_id: 1,
+            color_idx: 4,
+        };
+        assert_eq!(encode_bfp(2, 1, &[first, second], None).unwrap(), expected);
+
+        // 不同绘制顺序落到同一最终矩阵 → 字节逐字节相同。
+        let mut painted = vec![BeadId::EMPTY; 2];
+        painted[0] = first;
+        painted[1] = second;
+        let mut painted_other_order = vec![BeadId::EMPTY; 2];
+        painted_other_order[1] = second;
+        painted_other_order[0] = first;
+        assert_eq!(
+            encode_bfp(2, 1, &painted, None).unwrap(),
+            encode_bfp(2, 1, &painted_other_order, None).unwrap()
+        );
+
+        // 重复编码结果稳定。
+        assert_eq!(
+            encode_bfp(2, 1, &[first, second], None).unwrap(),
+            encode_bfp(2, 1, &[first, second], None).unwrap()
+        );
+    }
 }
