@@ -632,18 +632,18 @@ impl ServerHandler for PixelDraw {
 
 fn apply_draw_op(canvas: &mut Canvas, op: &DrawOp) -> Result<usize, CanvasError> {
     match op {
-        DrawOp::Line {
+        DrawOp::Line(DrawLineRequest {
             x0,
             y0,
             x1,
             y1,
             color,
             brush,
-        } => {
+        }) => {
             let brush = BrushSize::parse(*brush)?;
             canvas.paint_line(*x0, *y0, *x1, *y1, color, brush)
         }
-        DrawOp::Rect {
+        DrawOp::Rect(DrawRectRequest {
             x0,
             y0,
             x1,
@@ -651,11 +651,11 @@ fn apply_draw_op(canvas: &mut Canvas, op: &DrawOp) -> Result<usize, CanvasError>
             color,
             fill,
             brush,
-        } => {
+        }) => {
             let brush = BrushSize::parse(*brush)?;
             canvas.paint_rect(*x0, *y0, *x1, *y1, color, *fill, brush)
         }
-        DrawOp::Triangle {
+        DrawOp::Triangle(DrawTriangleRequest {
             x0,
             y0,
             x1,
@@ -665,22 +665,22 @@ fn apply_draw_op(canvas: &mut Canvas, op: &DrawOp) -> Result<usize, CanvasError>
             color,
             fill,
             brush,
-        } => {
+        }) => {
             let brush = BrushSize::parse(*brush)?;
             canvas.paint_triangle(*x0, *y0, *x1, *y1, *x2, *y2, color, *fill, brush)
         }
-        DrawOp::Circle {
+        DrawOp::Circle(DrawCircleRequest {
             x,
             y,
             diameter,
             color,
             fill,
             brush,
-        } => {
+        }) => {
             let brush = BrushSize::parse(*brush)?;
             canvas.paint_circle(*x, *y, *diameter, color, *fill, brush)
         }
-        DrawOp::Ellipse {
+        DrawOp::Ellipse(DrawEllipseRequest {
             x,
             y,
             width,
@@ -688,11 +688,11 @@ fn apply_draw_op(canvas: &mut Canvas, op: &DrawOp) -> Result<usize, CanvasError>
             color,
             fill,
             brush,
-        } => {
+        }) => {
             let brush = BrushSize::parse(*brush)?;
             canvas.paint_ellipse(*x, *y, *width, *height, color, *fill, brush)
         }
-        DrawOp::Diamond {
+        DrawOp::Diamond(DrawDiamondRequest {
             cx,
             cy,
             rx,
@@ -700,22 +700,22 @@ fn apply_draw_op(canvas: &mut Canvas, op: &DrawOp) -> Result<usize, CanvasError>
             color,
             fill,
             brush,
-        } => {
+        }) => {
             let brush = BrushSize::parse(*brush)?;
             canvas.paint_diamond(*cx, *cy, *rx, *ry, color, *fill, brush)
         }
-        DrawOp::Curve {
+        DrawOp::Curve(DrawCurveRequest {
             points,
             color,
             brush,
-        } => {
+        }) => {
             let brush = BrushSize::parse(*brush)?;
             let path: Vec<(u32, u32)> = points.iter().map(|[x, y]| (*x, *y)).collect();
             canvas.paint_curve(&path, color, brush)
         }
-        DrawOp::FloodFill { x, y, color } => canvas.flood_fill(*x, *y, color),
-        DrawOp::FillBackground { color } => canvas.fill_background(color),
-        DrawOp::MoveRegion {
+        DrawOp::FloodFill(FloodFillRequest { x, y, color }) => canvas.flood_fill(*x, *y, color),
+        DrawOp::FillBackground(FillBackgroundRequest { color }) => canvas.fill_background(color),
+        DrawOp::MoveRegion(RegionRequest {
             x0,
             y0,
             x1,
@@ -724,10 +724,10 @@ fn apply_draw_op(canvas: &mut Canvas, op: &DrawOp) -> Result<usize, CanvasError>
             dy,
             tx,
             ty,
-        } => canvas
+        }) => canvas
             .move_region(*x0, *y0, *x1, *y1, *dx, *dy, *tx, *ty)
             .map(|outcome| outcome.written),
-        DrawOp::CopyRegion {
+        DrawOp::CopyRegion(RegionRequest {
             x0,
             y0,
             x1,
@@ -736,23 +736,23 @@ fn apply_draw_op(canvas: &mut Canvas, op: &DrawOp) -> Result<usize, CanvasError>
             dy,
             tx,
             ty,
-        } => canvas
+        }) => canvas
             .copy_region(*x0, *y0, *x1, *y1, *dx, *dy, *tx, *ty)
             .map(|outcome| outcome.written),
-        DrawOp::Pixels { pixels, brush } => {
+        DrawOp::Pixels(DrawPixelsRequest { pixels, brush }) => {
             let updates =
                 parse_pixels(pixels).map_err(|message| CanvasError::InvalidOp { message })?;
             let brush = BrushSize::parse(*brush)?;
             canvas.paint(&updates, brush)
         }
-        DrawOp::Motif {
+        DrawOp::Motif(DrawMotifRequest {
             name,
             x,
             y,
             color,
             scale,
             face,
-        } => canvas.paint_motif(name, *x, *y, color, *scale, *face),
+        }) => canvas.paint_motif(name, *x, *y, color, *scale, *face),
     }
 }
 
@@ -993,15 +993,15 @@ mod tests {
         let ok = server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::Line {
+                    DrawOp::Line(DrawLineRequest {
                         x0: 0,
                         y0: 0,
                         x1: 3,
                         y1: 0,
                         color: "纯黑".into(),
                         brush: Some(1),
-                    },
-                    DrawOp::Rect {
+                    }),
+                    DrawOp::Rect(DrawRectRequest {
                         x0: 0,
                         y0: 1,
                         x1: 3,
@@ -1009,7 +1009,7 @@ mod tests {
                         color: "中国红".into(),
                         fill: true,
                         brush: None,
-                    },
+                    }),
                 ],
             }))
             .await
@@ -1039,22 +1039,22 @@ mod tests {
         let bad = server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::Circle {
+                    DrawOp::Circle(DrawCircleRequest {
                         x: 1,
                         y: 1,
                         diameter: 1,
                         color: "明黄".into(),
                         fill: true,
                         brush: None,
-                    },
-                    DrawOp::Line {
+                    }),
+                    DrawOp::Line(DrawLineRequest {
                         x0: 0,
                         y0: 0,
                         x1: 1,
                         y1: 1,
                         color: "彩虹".into(),
                         brush: Some(1),
-                    },
+                    }),
                 ],
             }))
             .await
@@ -1146,22 +1146,22 @@ mod tests {
         let bad = server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::Line {
+                    DrawOp::Line(DrawLineRequest {
                         x0: 0,
                         y0: 0,
                         x1: 4,
                         y1: 0,
                         color: "明黄".into(),
                         brush: Some(1),
-                    },
-                    DrawOp::Circle {
+                    }),
+                    DrawOp::Circle(DrawCircleRequest {
                         x: 0,
                         y: 0,
                         diameter: 0,
                         color: "纯黑".into(),
                         fill: true,
                         brush: None,
-                    },
+                    }),
                 ],
             }))
             .await
@@ -1170,7 +1170,7 @@ mod tests {
         assert!(bad.content[0].as_text().unwrap().text.contains("直径"));
         let oob = server
             .draw_batch(Parameters(DrawBatchRequest {
-                ops: vec![DrawOp::Ellipse {
+                ops: vec![DrawOp::Ellipse(DrawEllipseRequest {
                     x: 16,
                     y: 0,
                     width: 4,
@@ -1178,7 +1178,7 @@ mod tests {
                     color: "纯黑".into(),
                     fill: false,
                     brush: None,
-                }],
+                })],
             }))
             .await
             .unwrap();
@@ -1279,15 +1279,15 @@ mod tests {
         let bad = server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::Line {
+                    DrawOp::Line(DrawLineRequest {
                         x0: 0,
                         y0: 0,
                         x1: 4,
                         y1: 0,
                         color: "明黄".into(),
                         brush: Some(1),
-                    },
-                    DrawOp::Diamond {
+                    }),
+                    DrawOp::Diamond(DrawDiamondRequest {
                         cx: 16,
                         cy: 0,
                         rx: 2,
@@ -1295,7 +1295,7 @@ mod tests {
                         color: "纯黑".into(),
                         fill: true,
                         brush: None,
-                    },
+                    }),
                 ],
             }))
             .await
@@ -1339,7 +1339,7 @@ mod tests {
         let batched = server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::Diamond {
+                    DrawOp::Diamond(DrawDiamondRequest {
                         cx: 2,
                         cy: 2,
                         rx: 0,
@@ -1347,8 +1347,8 @@ mod tests {
                         color: "中国红".into(),
                         fill: true,
                         brush: Some(8),
-                    },
-                    DrawOp::Diamond {
+                    }),
+                    DrawOp::Diamond(DrawDiamondRequest {
                         cx: 12,
                         cy: 4,
                         rx: 2,
@@ -1356,7 +1356,7 @@ mod tests {
                         color: "明黄".into(),
                         fill: false,
                         brush: None,
-                    },
+                    }),
                 ],
             }))
             .await
@@ -1460,74 +1460,74 @@ mod tests {
             .background_code();
 
         for op in [
-            DrawOp::Motif {
+            DrawOp::Motif(DrawMotifRequest {
                 name: "没有".into(),
                 x: 0,
                 y: 0,
                 color: "纯黑".into(),
                 scale: None,
                 face: None,
-            },
-            DrawOp::Motif {
+            }),
+            DrawOp::Motif(DrawMotifRequest {
                 name: "骰子面".into(),
                 x: 0,
                 y: 0,
                 color: "纯黑".into(),
                 scale: None,
                 face: None,
-            },
-            DrawOp::Motif {
+            }),
+            DrawOp::Motif(DrawMotifRequest {
                 name: "骰子面".into(),
                 x: 0,
                 y: 0,
                 color: "纯黑".into(),
                 scale: None,
                 face: Some(9),
-            },
-            DrawOp::Motif {
+            }),
+            DrawOp::Motif(DrawMotifRequest {
                 name: "十字".into(),
                 x: 0,
                 y: 0,
                 color: "纯黑".into(),
                 scale: None,
                 face: Some(1),
-            },
-            DrawOp::Motif {
+            }),
+            DrawOp::Motif(DrawMotifRequest {
                 name: "十字".into(),
                 x: 0,
                 y: 0,
                 color: "彩虹".into(),
                 scale: None,
                 face: None,
-            },
-            DrawOp::Motif {
+            }),
+            DrawOp::Motif(DrawMotifRequest {
                 name: "十字".into(),
                 x: 16,
                 y: 0,
                 color: "纯黑".into(),
                 scale: None,
                 face: None,
-            },
-            DrawOp::Motif {
+            }),
+            DrawOp::Motif(DrawMotifRequest {
                 name: "十字".into(),
                 x: 0,
                 y: 0,
                 color: "纯黑".into(),
                 scale: Some(0),
                 face: None,
-            },
+            }),
         ] {
             let bad = server
                 .draw_batch(Parameters(DrawBatchRequest {
                     ops: vec![
-                        DrawOp::Line {
+                        DrawOp::Line(DrawLineRequest {
                             x0: 0,
                             y0: 0,
                             x1: 4,
                             y1: 0,
                             color: "明黄".into(),
                             brush: Some(1),
-                        },
+                        }),
                         op,
                     ],
                 }))
@@ -1570,22 +1570,22 @@ mod tests {
         let batched = server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::Motif {
+                    DrawOp::Motif(DrawMotifRequest {
                         name: "小爱心".into(),
                         x: 0,
                         y: 0,
                         color: "中国红".into(),
                         scale: None,
                         face: None,
-                    },
-                    DrawOp::Line {
+                    }),
+                    DrawOp::Line(DrawLineRequest {
                         x0: 0,
                         y0: 15,
                         x1: 3,
                         y1: 15,
                         color: "明黄".into(),
                         brush: None,
-                    },
+                    }),
                 ],
             }))
             .await
@@ -1661,14 +1661,14 @@ mod tests {
         );
         let batched = server
             .draw_batch(Parameters(DrawBatchRequest {
-                ops: vec![DrawOp::Motif {
+                ops: vec![DrawOp::Motif(DrawMotifRequest {
                     name: "十字".into(),
                     x: 3,
                     y: 3,
                     color: "H7".into(),
                     scale: Some(8),
                     face: None,
-                }],
+                })],
             }))
             .await
             .unwrap();
@@ -1817,15 +1817,15 @@ mod tests {
         server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::Line {
+                    DrawOp::Line(DrawLineRequest {
                         x0: 0,
                         y0: 0,
                         x1: 3,
                         y1: 0,
                         color: "纯黑".into(),
                         brush: Some(1),
-                    },
-                    DrawOp::Rect {
+                    }),
+                    DrawOp::Rect(DrawRectRequest {
                         x0: 0,
                         y0: 1,
                         x1: 3,
@@ -1833,7 +1833,7 @@ mod tests {
                         color: "中国红".into(),
                         fill: true,
                         brush: None,
-                    },
+                    }),
                 ],
             }))
             .await
@@ -2158,17 +2158,17 @@ mod tests {
         let bad_batch = server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::FillBackground {
+                    DrawOp::FillBackground(FillBackgroundRequest {
                         color: "纯黑".into(),
-                    },
-                    DrawOp::Line {
+                    }),
+                    DrawOp::Line(DrawLineRequest {
                         x0: 0,
                         y0: 0,
                         x1: 1,
                         y1: 1,
                         color: "彩虹".into(),
                         brush: None,
-                    },
+                    }),
                 ],
             }))
             .await
@@ -2196,13 +2196,13 @@ mod tests {
         server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::FillBackground {
+                    DrawOp::FillBackground(FillBackgroundRequest {
                         color: "明黄".into(),
-                    },
-                    DrawOp::Pixels {
+                    }),
+                    DrawOp::Pixels(DrawPixelsRequest {
                         pixels: "0 0 纯黑".into(),
                         brush: Some(1),
-                    },
+                    }),
                 ],
             }))
             .await
@@ -2717,7 +2717,7 @@ mod tests {
         let batched = server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::MoveRegion {
+                    DrawOp::MoveRegion(RegionRequest {
                         x0: 0,
                         y0: 0,
                         x1: 1,
@@ -2726,11 +2726,11 @@ mod tests {
                         dy: Some(0),
                         tx: None,
                         ty: None,
-                    },
-                    DrawOp::Pixels {
+                    }),
+                    DrawOp::Pixels(DrawPixelsRequest {
                         pixels: "2 0 明黄".into(),
                         brush: Some(1),
-                    },
+                    }),
                 ],
             }))
             .await
@@ -2780,7 +2780,7 @@ mod tests {
         let bad = server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::MoveRegion {
+                    DrawOp::MoveRegion(RegionRequest {
                         x0: 0,
                         y0: 0,
                         x1: 1,
@@ -2789,11 +2789,11 @@ mod tests {
                         dy: Some(0),
                         tx: None,
                         ty: None,
-                    },
-                    DrawOp::Pixels {
+                    }),
+                    DrawOp::Pixels(DrawPixelsRequest {
                         pixels: "2 0 彩虹".into(),
                         brush: Some(1),
-                    },
+                    }),
                 ],
             }))
             .await
@@ -2806,11 +2806,11 @@ mod tests {
         let bad_move = server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::Pixels {
+                    DrawOp::Pixels(DrawPixelsRequest {
                         pixels: "0 0 纯黑".into(),
                         brush: Some(1),
-                    },
-                    DrawOp::CopyRegion {
+                    }),
+                    DrawOp::CopyRegion(RegionRequest {
                         x0: 0,
                         y0: 0,
                         x1: 0,
@@ -2819,7 +2819,7 @@ mod tests {
                         dy: None,
                         tx: Some(-1),
                         ty: Some(0),
-                    },
+                    }),
                 ],
             }))
             .await
@@ -2863,21 +2863,21 @@ mod tests {
         let failed = server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
-                    DrawOp::FillBackground {
+                    DrawOp::FillBackground(FillBackgroundRequest {
                         color: "明黄".into(),
-                    },
-                    DrawOp::Pixels {
+                    }),
+                    DrawOp::Pixels(DrawPixelsRequest {
                         pixels: "0 0 纯黑".into(),
                         brush: Some(1),
-                    },
-                    DrawOp::Line {
+                    }),
+                    DrawOp::Line(DrawLineRequest {
                         x0: 0,
                         y0: 0,
                         x1: 3,
                         y1: 3,
                         color: "彩虹".into(),
                         brush: None,
-                    },
+                    }),
                 ],
             }))
             .await

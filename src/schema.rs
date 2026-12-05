@@ -23,7 +23,8 @@ pub(crate) enum ExportOutput {
     Both,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateCanvasRequest {
     /// 图纸宽度（像素），范围 1..=128
     pub(crate) width: u32,
@@ -40,14 +41,16 @@ pub(crate) struct CreateCanvasRequest {
     pub(crate) background_color: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListColorsRequest {
     /// 未创建图纸时指定要列出的色表：`24`、`144` 或 `221`，默认 `221`。已有图纸时忽略此参数，列出当前锁定色表。
     #[serde(default)]
     pub(crate) palette: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DrawPixelsRequest {
     /// 全部像素写成一个字符串：`x y 颜色` 三元组，可用空格或换行分隔。例如 `0 0 正红 0 1 纯黑`。最多 1 MiB（1048576 字节）、65536 个落点。任一非法则整批拒绝。
     pub(crate) pixels: String,
@@ -56,7 +59,8 @@ pub(crate) struct DrawPixelsRequest {
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DrawLineRequest {
     /// 起点 X，必须在图纸范围内
     pub(crate) x0: u32,
@@ -73,7 +77,8 @@ pub(crate) struct DrawLineRequest {
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DrawRectRequest {
     /// 对角起点 X（可大于 x1，自动归一化）
     pub(crate) x0: u32,
@@ -92,7 +97,8 @@ pub(crate) struct DrawRectRequest {
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DrawTriangleRequest {
     /// 顶点 A 的 X，必须在图纸内
     pub(crate) x0: u32,
@@ -115,7 +121,7 @@ pub(crate) struct DrawTriangleRequest {
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawCircleRequest {
     /// 占据方形的左上角 X，必须在图纸内；右侧超出部分裁剪
@@ -133,7 +139,7 @@ pub(crate) struct DrawCircleRequest {
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawEllipseRequest {
     /// 占据矩形的左上角 X，必须在图纸内；右侧超出部分裁剪
@@ -153,7 +159,7 @@ pub(crate) struct DrawEllipseRequest {
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawDiamondRequest {
     /// 中心格 X，必须在图纸内。不是左上角锚点；越过边缘的部分裁剪
@@ -173,7 +179,7 @@ pub(crate) struct DrawDiamondRequest {
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawMotifRequest {
     /// 图形名。32 个预置小图形之一；骰子面再用 face 选 1–6。完整清单见工具描述
@@ -194,7 +200,8 @@ pub(crate) struct DrawMotifRequest {
     pub(crate) face: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DrawCurveRequest {
     /// 路径点列表，每项为 [x, y]，至少 2 个点，且都必须在图纸内。
     /// 2 点画直线；3 点为二次贝塞尔（中点为控制点）；4 点为三次贝塞尔（中间两点为控制点）；5 点及以上为过点平滑样条（Catmull-Rom，曲线经过每个点）。
@@ -206,14 +213,16 @@ pub(crate) struct DrawCurveRequest {
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct UndoRequest {
     /// 撤回步数，默认 1。每次成功的绘制工具调用记为一步；draw_batch 整批记为一步。
     #[serde(default)]
     pub(crate) steps: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct FloodFillRequest {
     /// 种子点 X，必须在图纸范围内
     pub(crate) x: u32,
@@ -223,13 +232,15 @@ pub(crate) struct FloodFillRequest {
     pub(crate) color: String,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct FillBackgroundRequest {
     /// 背景颜色（当前色表的中文名或 MARD 色号）。覆盖整张图纸的每一个格子。
     pub(crate) color: String,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RegionRequest {
     /// 源区域起点 X，含端点，可大于 x1，自动归一化
     pub(crate) x0: u32,
@@ -254,144 +265,54 @@ pub(crate) struct RegionRequest {
 }
 
 /// One drawing step inside `draw_batch`. Discriminated by `type`.
+// Each variant wraps the matching single-tool request struct, so a drawing
+// operation's parameter set is declared exactly once and the two layers can
+// never drift. Measured serde behaviour (locked in `mod tests`): with
+// `tag = "type"` the tag is consumed by the enum and never reaches the
+// payload, and the container-level `deny_unknown_fields` does NOT apply to
+// newtype payloads — strict rejection comes from each request struct's own
+// `#[serde(deny_unknown_fields)]`, which rejects unknown fields with the same
+// error text as the single-tool path.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum DrawOp {
     /// 直线
-    Line {
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-        color: String,
-        #[serde(default)]
-        brush: Option<u32>,
-    },
+    Line(DrawLineRequest),
     /// 矩形，fill 为 true 填充、false 描边
-    Rect {
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-        color: String,
-        fill: bool,
-        #[serde(default)]
-        brush: Option<u32>,
-    },
+    Rect(DrawRectRequest),
     /// 三角形
-    Triangle {
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-        x2: u32,
-        y2: u32,
-        color: String,
-        fill: bool,
-        #[serde(default)]
-        brush: Option<u32>,
-    },
+    Triangle(DrawTriangleRequest),
     /// 圆。左上角 (x,y) 与直径 diameter（≥1，超过 512 按 512）
-    Circle {
-        x: u32,
-        y: u32,
-        diameter: u32,
-        color: String,
-        fill: bool,
-        #[serde(default)]
-        brush: Option<u32>,
-    },
+    Circle(DrawCircleRequest),
     /// 椭圆。左上角 (x,y)，宽 width、高 height（≥1，超过 512 按 512）
-    Ellipse {
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-        color: String,
-        fill: bool,
-        #[serde(default)]
-        brush: Option<u32>,
-    },
+    Ellipse(DrawEllipseRequest),
     /// 像素菱形。中心格 (cx, cy) 与菱形半轴 rx、ry（宽高为 2*r+1，超过 255 按 255）
-    Diamond {
-        cx: u32,
-        cy: u32,
-        rx: u32,
-        ry: u32,
-        color: String,
-        fill: bool,
-        #[serde(default)]
-        brush: Option<u32>,
-    },
+    Diamond(DrawDiamondRequest),
     /// 曲线：points 为 [x,y] 列表；2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条
-    Curve {
-        points: Vec<[u32; 2]>,
-        color: String,
-        #[serde(default)]
-        brush: Option<u32>,
-    },
+    Curve(DrawCurveRequest),
     /// 油漆桶
-    FloodFill { x: u32, y: u32, color: String },
+    FloodFill(FloodFillRequest),
     /// 填充背景：用 color 覆盖每一个格子，强行替换已有内容
-    FillBackground { color: String },
+    FillBackground(FillBackgroundRequest),
     /// 移动区域：源矩形整块搬到目标，源区域改回当前背景色
-    MoveRegion {
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-        #[serde(default)]
-        dx: Option<i32>,
-        #[serde(default)]
-        dy: Option<i32>,
-        #[serde(default)]
-        tx: Option<i32>,
-        #[serde(default)]
-        ty: Option<i32>,
-    },
+    MoveRegion(RegionRequest),
     /// 复制区域：源矩形整块覆盖目标，源区域保留
-    CopyRegion {
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-        #[serde(default)]
-        dx: Option<i32>,
-        #[serde(default)]
-        dy: Option<i32>,
-        #[serde(default)]
-        tx: Option<i32>,
-        #[serde(default)]
-        ty: Option<i32>,
-    },
+    CopyRegion(RegionRequest),
     /// 与 draw_pixels 相同的点阵/方块笔刷落点
-    Pixels {
-        pixels: String,
-        #[serde(default)]
-        brush: Option<u32>,
-    },
+    Pixels(DrawPixelsRequest),
     /// 小图形。左上角 (x,y)，scale 1–8 默认 1；face 仅骰子面
-    Motif {
-        name: String,
-        x: u32,
-        y: u32,
-        color: String,
-        #[serde(default, deserialize_with = "deserialize_motif_scale")]
-        #[schemars(with = "u32", range(min = 1, max = 8))]
-        scale: Option<u32>,
-        #[serde(default, deserialize_with = "deserialize_motif_face")]
-        #[schemars(with = "u32", range(min = 1, max = 6))]
-        face: Option<u32>,
-    },
+    Motif(DrawMotifRequest),
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DrawBatchRequest {
     /// 有序绘制操作；按数组顺序执行。任一步失败则整批拒绝、画布不变。最多 256 步。
     pub(crate) ops: Vec<DrawOp>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SaveImageRequest {
     /// 可选文件名，例如 `cat.png`，不填则按时间戳自动命名，重名时最多尝试 100 个数字后缀。不覆盖已有文件。仅允许 ASCII 字母、数字、点、下划线和连字符；禁止路径、空名、尾点及 Windows 设备名，补全 .png 后最多 200 字节。
     pub(crate) filename: Option<String>,
@@ -568,7 +489,9 @@ mod tests {
         );
         let op: DrawOp =
             serde_json::from_str(r#"{"type":"fill_background","color":"正红"}"#).unwrap();
-        assert!(matches!(op, DrawOp::FillBackground { color } if color == "正红"));
+        assert!(
+            matches!(op, DrawOp::FillBackground(FillBackgroundRequest { color }) if color == "正红")
+        );
     }
 
     #[test]
@@ -632,13 +555,13 @@ mod tests {
         .unwrap();
         assert!(matches!(
             op,
-            DrawOp::Circle {
+            DrawOp::Circle(DrawCircleRequest {
                 x: 1,
                 y: 2,
                 diameter: 8,
                 fill: false,
                 ..
-            }
+            })
         ));
     }
 
@@ -688,14 +611,14 @@ mod tests {
         .unwrap();
         assert!(matches!(
             op,
-            DrawOp::Diamond {
+            DrawOp::Diamond(DrawDiamondRequest {
                 cx: 4,
                 cy: 5,
                 rx: 0,
                 ry: 3,
                 fill: false,
                 ..
-            }
+            })
         ));
     }
 
@@ -735,14 +658,14 @@ mod tests {
         .unwrap();
         assert!(matches!(
             op,
-            DrawOp::Motif {
+            DrawOp::Motif(DrawMotifRequest {
                 ref name,
                 x: 4,
                 y: 5,
                 face: Some(1),
                 scale: None,
                 ..
-            } if name == "骰子面"
+            }) if name == "骰子面"
         ));
 
         let scaled: DrawMotifRequest =
@@ -756,11 +679,11 @@ mod tests {
         .unwrap();
         assert!(matches!(
             dice_face,
-            DrawOp::Motif {
+            DrawOp::Motif(DrawMotifRequest {
                 face: Some(6),
                 scale: Some(1),
                 ..
-            }
+            })
         ));
 
         for json in [
@@ -904,5 +827,349 @@ mod tests {
         assert!(parse_pixels("0 0 正红 1").is_err());
         assert!(parse_pixels("a 0 正红").is_err());
         assert!(parse_pixels("0 -1 正红").is_err());
+    }
+
+    /// Every single-tool request body rejects unknown fields instead of
+    /// silently ignoring a typo such as `format`, `bg_color` or `width` in
+    /// place of `brush`.
+    #[test]
+    fn single_tool_requests_reject_unknown_fields() {
+        fn assert_strict<T: serde::de::DeserializeOwned>(tool: &str, valid: &str, bad: &[&str]) {
+            assert!(serde_json::from_str::<T>(valid).is_ok(), "{tool}: {valid}");
+            for json in bad {
+                let err = match serde_json::from_str::<T>(json) {
+                    Ok(_) => panic!("{tool}: {json} should be rejected"),
+                    Err(err) => err.to_string(),
+                };
+                assert!(
+                    err.contains("unknown field"),
+                    "{tool}: {json} should report an unknown field, got {err}"
+                );
+            }
+        }
+
+        assert_strict::<CreateCanvasRequest>(
+            "create_canvas",
+            r#"{"width":1,"height":1,"palette":"24","background":"white","background_color":"正红"}"#,
+            &[
+                r#"{"width":1,"height":1,"bg_color":"正红"}"#,
+                r#"{"width":1,"height":1,"format":"png"}"#,
+                r#"{"width":1,"height":1,"pallete":"24"}"#,
+            ],
+        );
+        assert_strict::<ListColorsRequest>(
+            "list_colors",
+            r#"{"palette":"144"}"#,
+            &[r#"{"mode":"24"}"#, r#"{"format":"hex"}"#],
+        );
+        assert_strict::<DrawPixelsRequest>(
+            "draw_pixels",
+            r#"{"pixels":"0 0 正红","brush":2}"#,
+            &[
+                r#"{"pixels":"0 0 正红","width":2}"#,
+                r#"{"pixels":"0 0 正红","scale":2}"#,
+            ],
+        );
+        assert_strict::<DrawLineRequest>(
+            "draw_line",
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"color":"纯黑","brush":1}"#,
+            &[
+                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"color":"纯黑","width":2}"#,
+                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"color":"纯黑","bg_color":"纯黑"}"#,
+            ],
+        );
+        assert_strict::<DrawRectRequest>(
+            "draw_rect",
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"color":"纯黑","fill":true}"#,
+            &[
+                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"color":"纯黑","fill":true,"width":2}"#,
+                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"color":"纯黑","fill":true,"border":1}"#,
+            ],
+        );
+        assert_strict::<DrawTriangleRequest>(
+            "draw_triangle",
+            r#"{"x0":0,"y0":0,"x1":1,"y1":0,"x2":0,"y2":1,"color":"纯黑","fill":false}"#,
+            &[
+                r#"{"x0":0,"y0":0,"x1":1,"y1":0,"x2":0,"y2":1,"color":"纯黑","fill":false,"width":2}"#,
+                r#"{"x0":0,"y0":0,"x1":1,"y1":0,"x2":0,"y2":1,"color":"纯黑","fill":false,"vertex":2}"#,
+            ],
+        );
+        assert_strict::<DrawCircleRequest>(
+            "draw_circle",
+            r#"{"x":0,"y":0,"diameter":4,"color":"纯黑","fill":true}"#,
+            &[
+                r#"{"x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"radius":2}"#,
+                r#"{"x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"format":"png"}"#,
+            ],
+        );
+        assert_strict::<DrawEllipseRequest>(
+            "draw_ellipse",
+            r#"{"x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true}"#,
+            &[
+                r#"{"x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"rx":2}"#,
+                r#"{"x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"cy":2}"#,
+            ],
+        );
+        assert_strict::<DrawDiamondRequest>(
+            "draw_diamond",
+            r#"{"cx":2,"cy":2,"rx":1,"ry":1,"color":"纯黑","fill":true}"#,
+            &[
+                r#"{"cx":2,"cy":2,"rx":1,"ry":1,"color":"纯黑","fill":true,"x":0}"#,
+                r#"{"cx":2,"cy":2,"rx":1,"ry":1,"color":"纯黑","fill":true,"radius":1}"#,
+            ],
+        );
+        assert_strict::<DrawMotifRequest>(
+            "draw_motif",
+            r#"{"name":"十字","x":0,"y":0,"color":"纯黑","scale":2,"face":1}"#,
+            &[
+                r#"{"name":"十字","x":0,"y":0,"color":"纯黑","brush":1}"#,
+                r#"{"name":"十字","x":0,"y":0,"color":"纯黑","width":2}"#,
+            ],
+        );
+        assert_strict::<DrawCurveRequest>(
+            "draw_curve",
+            r#"{"points":[[0,0],[4,4]],"color":"纯黑","brush":2}"#,
+            &[
+                r#"{"points":[[0,0],[4,4]],"color":"纯黑","width":2}"#,
+                r#"{"points":[[0,0],[4,4]],"color":"纯黑","segments":8}"#,
+            ],
+        );
+        assert_strict::<UndoRequest>(
+            "undo",
+            r#"{"steps":1}"#,
+            &[r#"{"count":1}"#, r#"{"format":"png"}"#],
+        );
+        assert_strict::<FloodFillRequest>(
+            "flood_fill",
+            r#"{"x":0,"y":0,"color":"纯黑"}"#,
+            &[
+                r#"{"x":0,"y":0,"color":"纯黑","tolerance":2}"#,
+                r#"{"x":0,"y":0,"color":"纯黑","fill":true}"#,
+            ],
+        );
+        assert_strict::<FillBackgroundRequest>(
+            "fill_background",
+            r#"{"color":"纯黑"}"#,
+            &[
+                r#"{"color":"纯黑","bg_color":"纯黑"}"#,
+                r#"{"colour":"纯黑"}"#,
+            ],
+        );
+        assert_strict::<RegionRequest>(
+            "move_region",
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0}"#,
+            &[
+                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}"#,
+                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"radius":1}"#,
+            ],
+        );
+        assert_strict::<RegionRequest>(
+            "copy_region",
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2}"#,
+            &[r#"{"x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2,"offset_x":1}"#],
+        );
+        assert_strict::<SaveImageRequest>(
+            "save_image",
+            r#"{"filename":"cat.png","output":"both"}"#,
+            &[
+                r#"{"filename":"cat.png","format":"png"}"#,
+                r#"{"filename":"cat.png","path":"out/cat.png"}"#,
+                r#"{"filename":"cat.png","scale":2}"#,
+            ],
+        );
+        assert_strict::<DrawBatchRequest>(
+            "draw_batch",
+            r#"{"ops":[]}"#,
+            &[
+                r#"{"ops":[],"format":"png"}"#,
+                r#"{"ops":[],"steps":2}"#,
+                r#"{"operation":[]}"#,
+            ],
+        );
+    }
+
+    /// Every `draw_batch` op payload rejects unknown fields exactly like its
+    /// single-tool request, including the retired circle/ellipse parameters,
+    /// while the diamond half-axes `rx`/`ry` stay legal on `diamond`.
+    #[test]
+    fn draw_batch_ops_reject_unknown_fields() {
+        let valid = [
+            r#"{"type":"line","x0":0,"y0":0,"x1":3,"y1":0,"color":"纯黑"}"#,
+            r#"{"type":"rect","x0":0,"y0":0,"x1":3,"y1":3,"color":"纯黑","fill":true}"#,
+            r#"{"type":"triangle","x0":0,"y0":0,"x1":3,"y1":0,"x2":1,"y2":3,"color":"纯黑","fill":false}"#,
+            r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true}"#,
+            r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true}"#,
+            r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":0,"color":"纯黑","fill":false}"#,
+            r#"{"type":"curve","points":[[0,0],[4,4]],"color":"纯黑"}"#,
+            r#"{"type":"flood_fill","x":0,"y":0,"color":"纯黑"}"#,
+            r#"{"type":"fill_background","color":"纯黑"}"#,
+            r#"{"type":"move_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0}"#,
+            r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2}"#,
+            r#"{"type":"pixels","pixels":"0 0 纯黑"}"#,
+            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"纯黑"}"#,
+        ];
+        for json in valid {
+            assert!(serde_json::from_str::<DrawOp>(json).is_ok(), "{json}");
+        }
+        let bad = [
+            r#"{"type":"line","x0":0,"y0":0,"x1":3,"y1":0,"color":"纯黑","width":2}"#,
+            r#"{"type":"rect","x0":0,"y0":0,"x1":3,"y1":3,"color":"纯黑","fill":true,"border":1}"#,
+            r#"{"type":"triangle","x0":0,"y0":0,"x1":3,"y1":0,"x2":1,"y2":3,"color":"纯黑","fill":false,"width":2}"#,
+            r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"bg_color":"纯黑"}"#,
+            r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"format":"png"}"#,
+            r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":0,"color":"纯黑","fill":false,"width":2}"#,
+            r#"{"type":"curve","points":[[0,0],[4,4]],"color":"纯黑","width":2}"#,
+            r#"{"type":"flood_fill","x":0,"y":0,"color":"纯黑","tolerance":2}"#,
+            r#"{"type":"fill_background","color":"纯黑","bg_color":"纯黑"}"#,
+            r#"{"type":"move_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}"#,
+            r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2,"offset_x":1}"#,
+            r#"{"type":"pixels","pixels":"0 0 纯黑","width":2}"#,
+            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"纯黑","brush":1}"#,
+            // Retired circle parameters: the whole batch is rejected.
+            r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"cx":0}"#,
+            r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"cy":0}"#,
+            r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"radius":2}"#,
+            r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"rx":2}"#,
+            r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"ry":2}"#,
+            // Retired ellipse parameters.
+            r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"cx":0}"#,
+            r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"cy":0}"#,
+            r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"radius":2}"#,
+            r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"rx":2}"#,
+            r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"ry":2}"#,
+            // The diamond keeps its own rx/ry half-axes but nothing else.
+            r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":0,"color":"纯黑","fill":false,"radius":1}"#,
+        ];
+        for json in bad {
+            let err = serde_json::from_str::<DrawOp>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("unknown field"),
+                "{json} should report an unknown field, got {err}"
+            );
+        }
+    }
+
+    /// Locks the measured serde behaviour that makes struct reuse safe:
+    /// (1) an unknown field in a newtype payload is strictly rejected even
+    /// though the enum-level `deny_unknown_fields` does not reach newtype
+    /// payloads, (2) the `type` tag is consumed by the enum and never leaks
+    /// into the payload, (3) both layers report the same error text, and
+    /// (4) `DrawMotifRequest` keeps its explicit-`null` rejection for
+    /// `scale`/`face` byte-identical in both layers.
+    #[test]
+    fn batch_payloads_reuse_request_structs_with_matching_errors() {
+        let single = serde_json::from_value::<DrawLineRequest>(serde_json::json!({
+            "x0": 0, "y0": 0, "x1": 1, "y1": 1, "color": "纯黑", "width": 3
+        }))
+        .unwrap_err()
+        .to_string();
+        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "line", "x0": 0, "y0": 0, "x1": 1, "y1": 1, "color": "纯黑", "width": 3
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(single.contains("unknown field"), "{single}");
+        assert_eq!(batch, single);
+
+        // The tag is stripped before the payload is parsed: a valid op carries
+        // no trace of `type`, and only the wrapped request fields are read.
+        let op: DrawOp = serde_json::from_str(
+            r#"{"type":"motif","name":"骰子面","x":4,"y":5,"color":"H7","face":2}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::Motif(DrawMotifRequest {
+                ref name,
+                x: 4,
+                y: 5,
+                ref color,
+                scale: None,
+                face: Some(2),
+            }) if name == "骰子面" && color == "H7"
+        ));
+
+        for (field, value) in [
+            ("scale", serde_json::json!(null)),
+            ("scale", serde_json::json!(0)),
+            ("scale", serde_json::json!(9)),
+            ("scale", serde_json::json!(1.5)),
+            ("face", serde_json::json!(null)),
+            ("face", serde_json::json!(7)),
+        ] {
+            let mut arguments = serde_json::json!({"name":"骰子面","x":0,"y":0,"color":"H7"});
+            arguments[field] = value;
+            let single = serde_json::from_value::<DrawMotifRequest>(arguments.clone())
+                .unwrap_err()
+                .to_string();
+            let mut tagged = arguments;
+            tagged["type"] = serde_json::json!("motif");
+            let batch = serde_json::from_value::<DrawOp>(tagged)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(batch, single, "{field}");
+        }
+        for json in [
+            serde_json::json!({"name":"十字","x":0,"y":0,"color":"H7","scale":null}),
+            serde_json::json!({"name":"十字","x":0,"y":0,"color":"H7","face":null}),
+        ] {
+            let single = serde_json::from_value::<DrawMotifRequest>(json.clone())
+                .unwrap_err()
+                .to_string();
+            assert!(single.contains("不能为 null"), "{single}");
+            let mut tagged = json;
+            tagged["type"] = serde_json::json!("motif");
+            let batch = serde_json::from_value::<DrawOp>(tagged)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(batch, single);
+        }
+    }
+
+    /// Field-level Chinese descriptions must survive into the generated JSON
+    /// Schema for every `draw_batch` operation, and the wire names of the op
+    /// discriminators stay frozen.
+    #[test]
+    fn draw_batch_schema_describes_every_operation_field() {
+        let schema = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
+        let variants = schema["oneOf"].as_array().expect("oneOf variants");
+        assert_eq!(variants.len(), 13, "{schema}");
+        let mut tags = Vec::new();
+        for variant in variants {
+            let description = variant["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "op description missing: {variant}");
+            for (name, property) in variant["properties"].as_object().expect("properties") {
+                if name == "type" {
+                    tags.push(property["const"].as_str().expect("type const").to_string());
+                    continue;
+                }
+                let description = property["description"].as_str().unwrap_or_default();
+                assert!(
+                    !description.is_empty(),
+                    "{name} missing description in {variant}"
+                );
+            }
+        }
+        tags.sort();
+        assert_eq!(
+            tags,
+            [
+                "circle",
+                "copy_region",
+                "curve",
+                "diamond",
+                "ellipse",
+                "fill_background",
+                "flood_fill",
+                "line",
+                "motif",
+                "move_region",
+                "pixels",
+                "rect",
+                "triangle",
+            ]
+        );
     }
 }

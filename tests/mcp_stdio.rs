@@ -2016,3 +2016,302 @@ fn stdio_large_multi_code_pattern_exports_stay_within_the_cap() {
         sheet.height()
     );
 }
+
+/// Collects the human-readable failure text of a `tools/call` response, no
+/// matter whether the server answered with a JSON-RPC error or a tool error.
+fn failure_text(response: &Value) -> String {
+    let mut text = String::new();
+    if let Some(message) = response["error"]["message"].as_str() {
+        text.push_str(message);
+    }
+    if let Some(blocks) = response["result"]["content"].as_array() {
+        for block in blocks {
+            if let Some(block_text) = block["text"].as_str() {
+                text.push_str(block_text);
+            }
+        }
+    }
+    text
+}
+
+/// A typo'd or retired parameter must fail the whole single-tool call with an
+/// explicit unknown-field error — never be silently ignored — and the canvas
+/// and the undo history must stay exactly as they were.
+#[test]
+fn stdio_single_tools_reject_unknown_fields_without_touching_the_canvas() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"unknown-fields-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let blank = response_png(&created);
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 纯黑"}}),
+    );
+    let painted = response_png(&drawn);
+
+    let bad = [
+        (
+            "create_canvas",
+            json!({"width":4,"height":4,"bg_color":"正红"}),
+            "bg_color",
+        ),
+        ("list_colors", json!({"format":"hex"}), "format"),
+        (
+            "draw_pixels",
+            json!({"pixels":"1 0 正红","width":2}),
+            "width",
+        ),
+        (
+            "draw_line",
+            json!({"x0":0,"y0":0,"x1":3,"y1":0,"color":"正红","width":2}),
+            "width",
+        ),
+        (
+            "draw_rect",
+            json!({"x0":0,"y0":0,"x1":3,"y1":3,"color":"正红","fill":true,"bg_color":"正红"}),
+            "bg_color",
+        ),
+        (
+            "draw_triangle",
+            json!({"x0":0,"y0":0,"x1":3,"y1":0,"x2":0,"y2":3,"color":"正红","fill":false,"width":2}),
+            "width",
+        ),
+        (
+            "draw_circle",
+            json!({"x":0,"y":0,"diameter":4,"color":"正红","fill":true,"radius":2}),
+            "radius",
+        ),
+        (
+            "draw_ellipse",
+            json!({"x":0,"y":0,"width":4,"height":4,"color":"正红","fill":true,"rx":2}),
+            "rx",
+        ),
+        (
+            "draw_diamond",
+            json!({"cx":2,"cy":2,"rx":1,"ry":1,"color":"正红","fill":true,"radius":1}),
+            "radius",
+        ),
+        (
+            "draw_motif",
+            json!({"name":"十字","x":0,"y":0,"color":"正红","brush":1}),
+            "brush",
+        ),
+        (
+            "draw_curve",
+            json!({"points":[[0,0],[4,4]],"color":"正红","width":2}),
+            "width",
+        ),
+        ("undo", json!({"count":1}), "count"),
+        (
+            "flood_fill",
+            json!({"x":0,"y":0,"color":"正红","tolerance":2}),
+            "tolerance",
+        ),
+        (
+            "fill_background",
+            json!({"color":"正红","bg_color":"正红"}),
+            "bg_color",
+        ),
+        (
+            "move_region",
+            json!({"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}),
+            "offset_x",
+        ),
+        (
+            "copy_region",
+            json!({"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}),
+            "offset_x",
+        ),
+        (
+            "save_image",
+            json!({"filename":"typo","format":"png"}),
+            "format",
+        ),
+    ];
+    let mut id = 4u64;
+    for (name, arguments, field) in bad {
+        let response = process.exchange(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        );
+        id += 1;
+        assert!(tool_failed(&response), "{name} {arguments} -> {response}");
+        let text = failure_text(&response);
+        assert!(text.contains("unknown field"), "{name} -> {text}");
+        assert!(text.contains(field), "{name} -> {text}");
+    }
+    assert_eq!(
+        std::fs::read_dir(output.path()).unwrap().count(),
+        0,
+        "the rejected save_image must not write a file"
+    );
+
+    // The canvas is exactly the painted one and the history holds only the one
+    // step from draw_pixels: the rejects recorded nothing.
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"single-typo","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(response_png(&still), painted);
+    let undone = process.request(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    id += 1;
+    assert_eq!(response_png(&undone), blank);
+    let empty = process.exchange(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// `draw_batch` applies the same unknown-field rule to every op payload —
+/// including the retired circle/ellipse `cx`/`cy`/`radius`/`rx`/`ry` — while
+/// the diamond half-axes `rx`/`ry` stay legal, and a rejected batch touches
+/// neither the canvas nor the undo history.
+#[test]
+fn stdio_batch_ops_reject_unknown_fields_without_touching_the_canvas() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"batch-unknown-fields-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let blank = response_png(&created);
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 纯黑"}}),
+    );
+    let painted = response_png(&drawn);
+
+    let circle = r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"正红","fill":true"#;
+    let ellipse =
+        r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":4,"color":"正红","fill":true"#;
+    let bad: [(&str, &str); 21] = [
+        (
+            r#"{"type":"line","x0":0,"y0":0,"x1":3,"y1":0,"color":"正红","width":2}"#,
+            "width",
+        ),
+        (
+            r#"{"type":"rect","x0":0,"y0":0,"x1":3,"y1":3,"color":"正红","fill":true,"border":1}"#,
+            "border",
+        ),
+        (
+            r#"{"type":"triangle","x0":0,"y0":0,"x1":3,"y1":0,"x2":0,"y2":3,"color":"正红","fill":false,"width":2}"#,
+            "width",
+        ),
+        (&format!("{circle},\"cx\":0}}"), "cx"),
+        (&format!("{circle},\"cy\":0}}"), "cy"),
+        (&format!("{circle},\"radius\":2}}"), "radius"),
+        (&format!("{circle},\"rx\":2}}"), "rx"),
+        (&format!("{circle},\"ry\":2}}"), "ry"),
+        (&format!("{ellipse},\"cx\":0}}"), "cx"),
+        (&format!("{ellipse},\"cy\":0}}"), "cy"),
+        (&format!("{ellipse},\"radius\":2}}"), "radius"),
+        (&format!("{ellipse},\"rx\":2}}"), "rx"),
+        (&format!("{ellipse},\"ry\":2}}"), "ry"),
+        (
+            r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":1,"color":"正红","fill":true,"radius":1}"#,
+            "radius",
+        ),
+        (
+            r#"{"type":"curve","points":[[0,0],[4,4]],"color":"正红","width":2}"#,
+            "width",
+        ),
+        (
+            r#"{"type":"flood_fill","x":0,"y":0,"color":"正红","tolerance":2}"#,
+            "tolerance",
+        ),
+        (
+            r#"{"type":"fill_background","color":"正红","bg_color":"正红"}"#,
+            "bg_color",
+        ),
+        (
+            r#"{"type":"move_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}"#,
+            "offset_x",
+        ),
+        (
+            r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}"#,
+            "offset_x",
+        ),
+        (
+            r#"{"type":"pixels","pixels":"1 0 正红","width":2}"#,
+            "width",
+        ),
+        (
+            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"正红","brush":1}"#,
+            "brush",
+        ),
+    ];
+    let mut id = 4u64;
+    for (op, field) in bad {
+        let response = process.exchange(
+            id,
+            "tools/call",
+            json!({
+                "name": "draw_batch",
+                "arguments": {"ops": [
+                    {"type":"pixels","pixels":"3 0 正红"},
+                    serde_json::from_str::<Value>(op).unwrap()
+                ]}
+            }),
+        );
+        id += 1;
+        assert!(tool_failed(&response), "{op} -> {response}");
+        let text = failure_text(&response);
+        assert!(text.contains("unknown field"), "{op} -> {text}");
+        assert!(text.contains(field), "{op} -> {text}");
+    }
+
+    // Rejected batches left the canvas and the single undo step untouched.
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"batch-typo","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(response_png(&still), painted);
+
+    // The diamond half-axes rx/ry remain the legal parameters: one batch step.
+    let diamond = process.request(
+        id,
+        "tools/call",
+        json!({
+            "name": "draw_batch",
+            "arguments": {"ops": [
+                {"type":"diamond","cx":4,"cy":4,"rx":1,"ry":0,"color":"A4","fill":true}
+            ]}
+        }),
+    );
+    id += 1;
+    assert_ne!(diamond["isError"], true, "{diamond}");
+    let undone = process.request(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    id += 1;
+    assert_eq!(response_png(&undone), painted);
+    let undone = process.request(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    id += 1;
+    assert_eq!(response_png(&undone), blank);
+    let empty = process.exchange(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
