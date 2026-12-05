@@ -62,7 +62,9 @@ impl PixelDraw {
             open_world_hint = false
         )
     )]
-    async fn create_canvas(
+    /// `pub(crate)` so the #82 (T5) acceptance tests drive the real recording
+    /// pipeline (tool handlers → session log) before replaying it offline.
+    pub(crate) async fn create_canvas(
         &self,
         Parameters(CreateCanvasRequest {
             width,
@@ -350,7 +352,8 @@ impl PixelDraw {
             open_world_hint = false
         )
     )]
-    async fn undo(
+    /// `pub(crate)` for the #82 (T5) acceptance tests (see [`Self::create_canvas`]).
+    pub(crate) async fn undo(
         &self,
         Parameters(UndoRequest { steps }): Parameters<UndoRequest>,
     ) -> Result<CallToolResult, McpError> {
@@ -420,7 +423,8 @@ impl PixelDraw {
             open_world_hint = false
         )
     )]
-    async fn draw_batch(
+    /// `pub(crate)` for the #82 (T5) acceptance tests (see [`Self::create_canvas`]).
+    pub(crate) async fn draw_batch(
         &self,
         Parameters(DrawBatchRequest {
             ops,
@@ -569,7 +573,8 @@ impl PixelDraw {
             open_world_hint = true
         )
     )]
-    async fn save_image(
+    /// `pub(crate)` for the #82 (T5) acceptance tests (see [`Self::create_canvas`]).
+    pub(crate) async fn save_image(
         &self,
         Parameters(SaveImageRequest {
             filename,
@@ -760,7 +765,9 @@ impl ServerHandler for PixelDraw {
 /// `pack` is the locked color-card pack the `sprites` legend values resolve
 /// against; it is required whenever `sprites` is non-empty and unused
 /// otherwise.
-fn prepare_ops(
+/// `pub(crate)` so the offline `verify-log` replayer (#82 (T5)) pre-validates
+/// logged batches through exactly this entry — one shared `DrawOp` pipeline.
+pub(crate) fn prepare_ops(
     ops: &[DrawOp],
     sprites: &BTreeMap<String, SpriteDef>,
     pack: Option<&'static PalettePack>,
@@ -925,7 +932,10 @@ impl From<CanvasError> for ApplyError {
 /// [`Canvas::end_batch`], which records exactly one undo step when it wrote at
 /// least one cell. A step that clips down to zero cells contributes a
 /// non-blocking warning naming its 1-based step instead of failing.
-fn apply_ops(
+/// `pub(crate)` so the offline `verify-log` replayer (#82 (T5)) replays logged
+/// batches through exactly this execution throat — one shared `DrawOp`
+/// pipeline, identical undo-step semantics.
+pub(crate) fn apply_ops(
     canvas: &mut Canvas,
     ops: &[DrawOp],
     prepared: &[PreparedOp],

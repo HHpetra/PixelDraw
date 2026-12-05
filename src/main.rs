@@ -1,7 +1,6 @@
 // The pure `BFP1` codec seam of #79 (T2): encode / decode / `canvas_sha256`.
-// Its production callers land with the export and log tickets (T80 / T81 /
-// T82), so today only the unit tests drive it.
-#[allow(dead_code)]
+// All three entries have production callers now (#80 (T3) hashing, #81 (T4)
+// export, #82 (T5) `verify-log` decoding), so the dead-code allowance is gone.
 mod bfp;
 mod canvas;
 mod export;
@@ -12,6 +11,7 @@ mod schema;
 mod server;
 mod session_log;
 mod shapes;
+mod verify;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -22,14 +22,21 @@ use tracing_subscriber::EnvFilter;
 use crate::server::PixelDraw;
 
 /// Usage text printed verbatim by `--help` / `-h`.
-const USAGE: &str = "PixelDraw: stdio MCP pixel art server\n\nUsage: pixeldraw [--output-dir PATH]\n\nDefault output: ./output relative to the working directory.\nExisting files are never overwritten.";
+const USAGE: &str = "PixelDraw: stdio MCP pixel art server\n\nUsage: pixeldraw [--output-dir PATH]\n       pixeldraw verify-log <log-path> [--bfp <bfp-path>]\n\nDefault output: ./output relative to the working directory.\nExisting files are never overwritten.";
 
 /// What the command line asks for, decided without touching the filesystem.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Help,
     Version,
-    Serve { output_dir: Option<PathBuf> },
+    Serve {
+        output_dir: Option<PathBuf>,
+    },
+    /// #82 (T5)：离线校验一份会话日志（可选交叉核对成品 `.bfp`）。
+    VerifyLog {
+        log_path: PathBuf,
+        bfp: Option<PathBuf>,
+    },
 }
 
 /// What `main` runs once the command line is understood.
@@ -37,7 +44,14 @@ enum Command {
 enum Action {
     Help,
     Version,
-    Serve { output_dir: PathBuf },
+    Serve {
+        output_dir: PathBuf,
+    },
+    /// #82 (T5)：离线校验一份会话日志（可选交叉核对成品 `.bfp`）。
+    VerifyLog {
+        log_path: PathBuf,
+        bfp: Option<PathBuf>,
+    },
 }
 
 /// Parse `argv` (the arguments after the program name) into a [`Command`].
@@ -55,6 +69,13 @@ where
     S: AsRef<OsStr>,
 {
     let mut args = args.into_iter();
+    // `verify-log` is a subcommand: it is recognized as the first argument
+    // only, and everything after it belongs to its own parser (#82 (T5)).
+    let first = args.next();
+    if matches!(first.as_ref(), Some(arg) if arg.as_ref() == OsStr::new("verify-log")) {
+        return parse_verify_args(args);
+    }
+    let mut args = first.into_iter().chain(args);
     let mut output_dir: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         let arg = arg.as_ref();
@@ -73,6 +94,58 @@ where
         }
     }
     Ok(Command::Serve { output_dir })
+}
+
+/// Parse the arguments after the `verify-log` subcommand (#82 (T5)).
+///
+/// The log path is the one required positional argument and `--bfp` consumes
+/// the next argument verbatim — exactly like `--output-dir` does, so a later
+/// `--bfp` wins over an earlier one and its value swallows even a `--help`.
+/// `--help` / `--version` still short-circuit like the root parser. Every
+/// rejection is a Chinese one-line reason plus the same usage hint.
+fn parse_verify_args<I, S>(args: I) -> Result<Command, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    const USAGE_HINT: &str = "用法：pixeldraw verify-log <log-path> [--bfp <bfp-path>]";
+    let mut log_path: Option<PathBuf> = None;
+    let mut bfp: Option<PathBuf> = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let arg = arg.as_ref();
+        match arg.to_str() {
+            Some("--bfp") => {
+                let value = args.next().ok_or(format!(
+                    "verify-log 的 --bfp 需要一个 .bfp 文件路径。\n{USAGE_HINT}"
+                ))?;
+                let value = value.as_ref();
+                if value.is_empty() {
+                    return Err(format!("verify-log 的 --bfp 需要非空路径。\n{USAGE_HINT}"));
+                }
+                bfp = Some(PathBuf::from(value));
+            }
+            Some("--help" | "-h") => return Ok(Command::Help),
+            Some("--version" | "-V") => return Ok(Command::Version),
+            _ => {
+                if arg.to_string_lossy().starts_with('-') {
+                    return Err(format!(
+                        "verify-log 不认识参数「{}」。\n{USAGE_HINT}",
+                        arg.to_string_lossy()
+                    ));
+                }
+                if log_path.is_some() {
+                    return Err(format!(
+                        "verify-log 只接受一个日志文件路径，多余的位置参数「{}」。\n{USAGE_HINT}",
+                        arg.to_string_lossy()
+                    ));
+                }
+                log_path = Some(PathBuf::from(arg));
+            }
+        }
+    }
+    let log_path = log_path.ok_or(format!("verify-log 需要一个日志文件路径。\n{USAGE_HINT}"))?;
+    Ok(Command::VerifyLog { log_path, bfp })
 }
 
 /// Finish a [`Command`] into the [`Action`] `main` runs.
@@ -96,6 +169,9 @@ fn resolve_action(
         Command::Serve { output_dir: None } => Action::Serve {
             output_dir: current_dir()?.join("output"),
         },
+        // #82 (T5)：`verify-log` 是纯只读校验，不碰工作目录 —— 与 `--help` /
+        // `--version` / 显式 `--output-dir` 同级，`current_dir` 一次都不调用。
+        Command::VerifyLog { log_path, bfp } => Action::VerifyLog { log_path, bfp },
     })
 }
 
@@ -126,6 +202,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let service = PixelDraw::new(output_dir).serve(stdio()).await?;
             service.waiting().await?;
+        }
+        // #82 (T5)：CLI 层只做文本输出与退出码，校验逻辑全在
+        // [`verify::verify_log`] 里。
+        Action::VerifyLog { log_path, bfp } => {
+            match verify::verify_log(&log_path, bfp.as_deref()) {
+                Ok(report) => {
+                    for warning in &report.warnings {
+                        println!("{warning}");
+                    }
+                    let mut text = format!(
+                        "校验通过：重放 {} 步操作，每步 after_sha256 与最终 canvas_sha256 全部一致（canvas_sha256={}）。",
+                        report.op_count, report.canvas_sha256
+                    );
+                    if report.bfp_checked {
+                        text.push_str("\n.bfp 交叉核对一致：文件字节哈希与解码矩阵都与日志一致。");
+                    }
+                    println!("{text}");
+                }
+                Err(err) => {
+                    eprintln!("{}", err.message());
+                    std::process::exit(1);
+                }
+            }
         }
     }
     Ok(())
@@ -270,12 +369,129 @@ mod tests {
         );
     }
 
-    /// The usage text printed by `--help` is frozen verbatim.
+    /// #82 (T5)：`verify-log` 子命令解析为独立的 [`Command::VerifyLog`] ——
+    /// 日志路径是唯一必填的位置参数，`--bfp` 可选且消耗下一个参数作为 `.bfp`
+    /// 路径；两个路径都逐字保留（不规范化），`--bfp` 后给覆盖先给，`--help` /
+    /// `--version` 仍然随时短路（与根解析器一致）。
+    #[test]
+    fn verify_log_subcommand_parses_the_log_path_and_the_optional_bfp() {
+        assert_eq!(
+            parse_args(["verify-log", "session.bflog.jsonl"]).unwrap(),
+            Command::VerifyLog {
+                log_path: PathBuf::from("session.bflog.jsonl"),
+                bfp: None,
+            }
+        );
+        assert_eq!(
+            parse_args([
+                "verify-log",
+                "session.bflog.jsonl.zst",
+                "--bfp",
+                "session.bfp"
+            ])
+            .unwrap(),
+            Command::VerifyLog {
+                log_path: PathBuf::from("session.bflog.jsonl.zst"),
+                bfp: Some(PathBuf::from("session.bfp")),
+            }
+        );
+        // 路径逐字保留；`--bfp` 在前也行（位置参数与选项可交错）。
+        assert_eq!(
+            parse_args([
+                "verify-log",
+                "--bfp",
+                r".\logs\session.bfp",
+                r"./logs/session.bflog.jsonl"
+            ])
+            .unwrap(),
+            Command::VerifyLog {
+                log_path: PathBuf::from(r"./logs/session.bflog.jsonl"),
+                bfp: Some(PathBuf::from(r".\logs\session.bfp")),
+            }
+        );
+        // 后给的 `--bfp` 覆盖先给的；`--help` 仍像根解析器一样随时短路。
+        assert_eq!(
+            parse_args(["verify-log", "a.jsonl", "--bfp", "x.bfp", "--bfp", "y.bfp"]).unwrap(),
+            Command::VerifyLog {
+                log_path: PathBuf::from("a.jsonl"),
+                bfp: Some(PathBuf::from("y.bfp")),
+            }
+        );
+        assert_eq!(
+            parse_args(["verify-log", "a.jsonl", "--help"]).unwrap(),
+            Command::Help
+        );
+    }
+
+    /// #82 (T5)：`verify-log` 的参数错误 —— 缺日志路径、`--bfp` 缺值 / 空值、
+    /// 未知选项与多余位置参数 —— 全部返回可读的中文原因加同一行用法提示；
+    /// `--bfp` 的值照旧吞掉下一个参数（含 `--help`），与 `--output-dir` 的
+    /// 既有怪癖一致。
+    #[test]
+    fn verify_log_argument_errors_carry_a_readable_usage_hint() {
+        const HINT: &str = "\n用法：pixeldraw verify-log <log-path> [--bfp <bfp-path>]";
+        assert_eq!(
+            parse_args(["verify-log"]).unwrap_err(),
+            format!("verify-log 需要一个日志文件路径。{HINT}")
+        );
+        assert_eq!(
+            parse_args(["verify-log", "a.jsonl", "--bfp"]).unwrap_err(),
+            format!("verify-log 的 --bfp 需要一个 .bfp 文件路径。{HINT}")
+        );
+        assert_eq!(
+            parse_args(["verify-log", "a.jsonl", "--bfp", ""]).unwrap_err(),
+            format!("verify-log 的 --bfp 需要非空路径。{HINT}")
+        );
+        assert_eq!(
+            parse_args(["verify-log", "a.jsonl", "--wtf"]).unwrap_err(),
+            format!("verify-log 不认识参数「--wtf」。{HINT}")
+        );
+        assert_eq!(
+            parse_args(["verify-log", "a.jsonl", "b.jsonl"]).unwrap_err(),
+            format!("verify-log 只接受一个日志文件路径，多余的位置参数「b.jsonl」。{HINT}")
+        );
+        // `--bfp` 的值吞掉下一个参数，哪怕那是 `--help`（`--output-dir` 同款）。
+        assert_eq!(
+            parse_args(["verify-log", "a.jsonl", "--bfp", "--help"]).unwrap(),
+            Command::VerifyLog {
+                log_path: PathBuf::from("a.jsonl"),
+                bfp: Some(PathBuf::from("--help")),
+            }
+        );
+    }
+
+    /// #82 (T5)：`verify-log` 是纯只读校验，`resolve_action` 不读工作目录 ——
+    /// 与 `--help` / `--version` / 显式 `--output-dir` 同级（spy 计数为 0），
+    /// 不可读 cwd 下照样能跑。
+    #[test]
+    fn verify_log_resolves_without_reading_the_working_directory() {
+        let reads = Cell::new(0usize);
+        let spy = || {
+            reads.set(reads.get() + 1);
+            inaccessible()
+        };
+        let command = parse_args(["verify-log", "a.bflog.jsonl.zst", "--bfp", "a.bfp"])
+            .expect("arguments parse");
+        let action = resolve_action(command, spy).expect("verify-log never reads the cwd");
+        assert_eq!(
+            action,
+            Action::VerifyLog {
+                log_path: PathBuf::from("a.bflog.jsonl.zst"),
+                bfp: Some(PathBuf::from("a.bfp")),
+            }
+        );
+        assert_eq!(reads.get(), 0, "verify-log must not read the cwd");
+    }
+
+    /// The usage text printed by `--help` is frozen verbatim. #82 (T5) adds the
+    /// `verify-log` synopsis as one new line; the four existing text lines stay
+    /// byte-identical (an explicit frozen-contract assertion update, nothing
+    /// deleted or relaxed).
     #[test]
     fn usage_text_is_frozen() {
         assert_eq!(
             USAGE,
-            "PixelDraw: stdio MCP pixel art server\n\nUsage: pixeldraw [--output-dir PATH]\n\nDefault output: ./output relative to the working directory.\nExisting files are never overwritten."
+            "PixelDraw: stdio MCP pixel art server\n\nUsage: pixeldraw [--output-dir PATH]\n       pixeldraw verify-log <log-path> [--bfp <bfp-path>]\n\nDefault output: ./output relative to the working directory.\nExisting files are never overwritten."
         );
     }
 
