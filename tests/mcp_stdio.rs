@@ -2629,12 +2629,12 @@ fn failure_kind(response: &Value) -> String {
     panic!("the call unexpectedly succeeded: {response}");
 }
 
-/// #56 (T1) / #66 (T3) / #68 (T5): `draw_batch` runs exactly the fourteen kept
-/// op types — and a removed op type (`motif` / `fill_background` /
+/// #56 (T1) / #66 (T3) / #68 (T5) / #69 (T6): `draw_batch` runs exactly the
+/// sixteen kept op types — and a removed op type (`motif` / `fill_background` /
 /// `move_region` / `flip_region`) is rejected as an unknown operation, so a
 /// batch holding one executes nothing at all and records no undo step.
 #[test]
-fn stdio_draw_batch_accepts_fourteen_ops_and_rejects_removed_op_types() {
+fn stdio_draw_batch_accepts_sixteen_ops_and_rejects_removed_op_types() {
     let output = tempfile::tempdir().expect("output directory");
     let mut process = handshake(output.path());
     let created = process.request(
@@ -2644,7 +2644,7 @@ fn stdio_draw_batch_accepts_fourteen_ops_and_rejects_removed_op_types() {
     );
     let blank = response_png(&created);
 
-    // All fourteen kept op types execute in one ordered batch: one undo step.
+    // All sixteen kept op types execute in one ordered batch: one undo step.
     let all = process.request(
         3,
         "tools/call",
@@ -2662,12 +2662,14 @@ fn stdio_draw_batch_accepts_fourteen_ops_and_rejects_removed_op_types() {
             {"type":"rounded_rect","x0":4,"y0":4,"x1":6,"y1":6,"radius":1,"color":"C4","fill":false},
             {"type":"flood_fill","x":7,"y":7,"color":"A4"},
             {"type":"replace_color","from":"纯黑","to":"F5"},
-            {"type":"copy_region","x0":0,"y0":0,"x1":0,"y1":0,"dx":0,"dy":0}
+            {"type":"copy_region","x0":0,"y0":0,"x1":0,"y1":0,"dx":0,"dy":0},
+            {"type":"mirror","axis":"horizontal"},
+            {"type":"outline","color":"纯黑"}
         ]}}),
     );
     assert_ne!(all["isError"], true, "{all}");
     let text = all["content"][0]["text"].as_str().unwrap().to_string();
-    assert!(text.contains("批量已执行 14 步"), "{text}");
+    assert!(text.contains("批量已执行 16 步"), "{text}");
     assert_ne!(response_png(&all), blank);
     let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
     assert_eq!(response_png(&undone), blank);
@@ -2705,6 +2707,188 @@ fn stdio_draw_batch_accepts_fourteen_ops_and_rejects_removed_op_types() {
     assert_eq!(response_png(&still), blank);
     let empty = process.exchange(id + 1, "tools/call", json!({"name":"undo","arguments":{}}));
     assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #69 (T6): `mirror` and `outline` run end to end over the protocol layer —
+/// `create_canvas` initial ops mirror-copy a bead and ring it, `draw_batch`
+/// mixes both ops with other steps in one undo step, a fully clipped mirror
+/// target warns while a zero-change outline stays quiet, illegal axis /
+/// connectivity / center values aggregate at their 1-based step numbers and
+/// leave the picture untouched, and the tool docs describe the mirror-copy
+/// wording (never an in-place flip) plus the outline's connectivity,
+/// background and one-cell ring rules.
+#[test]
+fn stdio_mirror_and_outline_ops_run_end_to_end() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let red = [0xFCu8, 0x3D, 0x46, 255];
+    let black = [0u8, 0, 0, 255];
+
+    // `create_canvas` initial ops accept both operations: a 5×1 empty canvas
+    // stamps (0,0), mirror-copies it to (4,0) at center 2.0 (center2 = 4) and
+    // rings both beads with a 4-connected outline over the empty background.
+    // The initial picture is no undo step.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":5,"height":1,"palette":"24","background":"empty","preview":"pixel","ops":[
+            {"type":"pixels","pixels":"0 0 正红"},
+            {"type":"mirror","axis":"horizontal","center":2.0},
+            {"type":"outline","color":"纯黑"}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = tool_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    // Hand-derived row: F2 H7 · H7 F2 — the ring sits on each bead's inner
+    // side only and the middle cell stays 空格 (transparent, not an H2 bead).
+    assert_eq!(rgba_at(&initial, 0, 0), red, "source bead");
+    assert_eq!(rgba_at(&initial, 4, 0), red, "mirrored bead");
+    assert_eq!(rgba_at(&initial, 1, 0), black, "ring of (0,0)");
+    assert_eq!(rgba_at(&initial, 3, 0), black, "ring of (4,0)");
+    assert_eq!(rgba_at(&initial, 2, 0)[3], 0, "the middle stays 空格");
+
+    // `draw_batch` mixes `pixels`, `outline` and `mirror` as one undo step:
+    // step 2's outline finds no ring cell left, step 3's mirror hits an
+    // already symmetric row — neither warns, the batch records one step.
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"pixels","pixels":"2 0 正红"},
+            {"type":"outline","color":"纯黑","connectivity":8},
+            {"type":"mirror","axis":"horizontal","center":2.0}
+        ]}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("批量已执行 3 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    assert!(!text.contains("非阻塞警告"), "{text}");
+    let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(tool_png(&undone), initial_png);
+
+    // A mirror whose whole target clips out warns with its 1-based step; a
+    // zero-change outline stays quiet. The zero-write batch records no step.
+    let warned = process.request(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"none","ops":[
+            {"type":"mirror","axis":"horizontal","center":0.0,"x0":3,"y0":0,"x1":3,"y1":0},
+            {"type":"outline","color":"纯黑","background":"H2"}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步（mirror）"), "{text}");
+    assert!(!text.contains("第 2 步"), "{text}");
+    assert!(text.contains("可撤回 0 步"), "{text}");
+
+    // Illegal mirror/outline parameters aggregate at their step numbers and
+    // leave the picture untouched.
+    let rejected = process.exchange(
+        6,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"mirror","axis":"diagonal"},
+            {"type":"outline","color":"纯黑","connectivity":5},
+            {"type":"mirror","axis":"vertical","center":0.25}
+        ]}}),
+    );
+    assert!(tool_failed(&rejected), "{rejected}");
+    let text = failure_text(&rejected);
+    assert!(
+        text.contains("批量预校验未通过，整批已拒绝，画布与 undo 历史不变："),
+        "{text}"
+    );
+    assert!(text.contains("- 第 1 步（mirror）："), "{text}");
+    assert!(
+        text.contains("axis 只能是 horizontal 或 vertical"),
+        "{text}"
+    );
+    assert!(text.contains("- 第 2 步（outline）："), "{text}");
+    assert!(text.contains("connectivity 只能是 4 或 8"), "{text}");
+    assert!(text.contains("- 第 3 步（mirror）："), "{text}");
+    assert!(text.contains("0.5 的整数倍"), "{text}");
+    let still = process.request(
+        7,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-mirror","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), initial_png);
+
+    // The tool docs describe both ops: the mirror-copy wording keeps the source
+    // (never an in-place flip), and the outline documents connectivity,
+    // background and the one-cell ring.
+    let listed = process.request(8, "tools/list", json!({}));
+    for name in ["create_canvas", "draw_batch"] {
+        let description = tool(&listed, name)["description"]
+            .as_str()
+            .unwrap_or_default();
+        for phrase in [
+            "16 种操作",
+            "mirror",
+            "镜像复制",
+            "轴线另一侧",
+            "源区域保留",
+            "skip_empty",
+            "center",
+            "outline",
+            "connectivity",
+            "background",
+            "1 格宽",
+        ] {
+            assert!(
+                description.contains(phrase),
+                "{phrase} missing from {name}: {description}"
+            );
+        }
+        assert!(
+            !description.contains("原地翻转"),
+            "{name} must not describe mirror as an in-place flip: {description}"
+        );
+    }
+    let docs = tempfile::tempdir().expect("instructions output directory");
+    let mut fresh = Process::spawn(
+        docs.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            docs.path().as_os_str(),
+        ],
+    );
+    let initialized = fresh.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "mirror-doc-test", "version": "1"}
+        }),
+    );
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in [
+        "16 种操作",
+        "mirror",
+        "镜像复制",
+        "轴线另一侧",
+        "skip_empty",
+        "outline",
+        "connectivity",
+        "background",
+        "1 格宽",
+    ] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+    assert!(
+        !instructions.contains("原地翻转"),
+        "instructions must not describe mirror as an in-place flip: {instructions}"
+    );
 }
 
 /// #64 (T1): `grid` runs end to end over the protocol layer — `create_canvas`
@@ -2819,7 +3003,7 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
         .as_str()
         .unwrap_or_default();
     for phrase in [
-        "14 种操作",
+        "16 种操作",
         "legend",
         "- 清为空格",
         "不是 H2 白豆",
@@ -2836,7 +3020,7 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
         .unwrap_or_default();
     assert!(create.contains("grid"), "{create}");
 
-    // The server instructions carry the same fourteen-op list with `grid`.
+    // The server instructions carry the same sixteen-op list with `grid`.
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
         docs.path(),
@@ -2855,7 +3039,7 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["14 种操作", "字符点阵", "legend", "16384", "互不相干"] {
+    for phrase in ["16 种操作", "字符点阵", "legend", "16384", "互不相干"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3018,13 +3202,13 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
     assert!(text.contains("第 1 步（polygon）"), "{text}");
     assert!(!text.contains("第 2 步"), "{text}");
 
-    // The docs list the fourteen ops with `polygon` and its vertex rules.
+    // The docs list the sixteen ops with `polygon` and its vertex rules.
     let listed = process.request(8, "tools/list", json!({}));
     let batch = tool(&listed, "draw_batch")["description"]
         .as_str()
         .unwrap_or_default();
     for phrase in [
-        "14 种操作",
+        "16 种操作",
         "polygon",
         "3 到 1024",
         "奇偶",
@@ -3037,7 +3221,7 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
         .as_str()
         .unwrap_or_default();
     assert!(create.contains("polygon"), "{create}");
-    assert!(create.contains("14 种操作"), "{create}");
+    assert!(create.contains("16 种操作"), "{create}");
 
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
@@ -3057,7 +3241,7 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["14 种操作", "polygon", "3 到 1024", "奇偶", "闭合"] {
+    for phrase in ["16 种操作", "polygon", "3 到 1024", "奇偶", "闭合"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3192,13 +3376,13 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
     assert!(text.contains("第 1 步（rounded_rect）"), "{text}");
     assert!(!text.contains("第 2 步"), "{text}");
 
-    // The docs list the fourteen ops with `rounded_rect` and its radius rules.
+    // The docs list the sixteen ops with `rounded_rect` and its radius rules.
     let listed = process.request(8, "tools/list", json!({}));
     let batch = tool(&listed, "draw_batch")["description"]
         .as_str()
         .unwrap_or_default();
     for phrase in [
-        "14 种操作",
+        "16 种操作",
         "rounded_rect",
         "反序自动归一化",
         "钳位",
@@ -3212,7 +3396,7 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
         .as_str()
         .unwrap_or_default();
     assert!(create.contains("rounded_rect"), "{create}");
-    assert!(create.contains("14 种操作"), "{create}");
+    assert!(create.contains("16 种操作"), "{create}");
 
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
@@ -3232,7 +3416,7 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["14 种操作", "rounded_rect", "钳位", "radius 为 0"] {
+    for phrase in ["16 种操作", "rounded_rect", "钳位", "radius 为 0"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3323,9 +3507,9 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
     assert!(batch.contains("一次"), "{batch}");
 }
 
-/// #41 / #56 / #66 (T3) / #68 (T5): every field of every `draw_batch` op still
-/// carries a Chinese `description`, and the fourteen kept op wire names stay
-/// frozen.
+/// #41 / #56 / #66 (T3) / #68 (T5) / #69 (T6): every field of every `draw_batch`
+/// op still carries a Chinese `description`, and the sixteen kept op wire names
+/// stay frozen.
 #[test]
 fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let output = tempfile::tempdir().expect("output directory");
@@ -3333,7 +3517,7 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let listed = process.request(2, "tools/list", json!({}));
     let input = &tool(&listed, "draw_batch")["inputSchema"];
     let variants = batch_ops(input);
-    assert_eq!(variants.len(), 14, "{input}");
+    assert_eq!(variants.len(), 16, "{input}");
 
     // The wire names of the op discriminators stay frozen.
     let kept_ops = [
@@ -3351,6 +3535,8 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
         "flood_fill",
         "replace_color",
         "copy_region",
+        "mirror",
+        "outline",
     ];
     let mut seen = Vec::new();
     for op in &variants {
@@ -3583,9 +3769,9 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert_eq!(copy["additionalProperties"], false, "{copy}");
 
     // #56: `DrawOp` reuses the kept request structs, so the batch payloads
-    // publish the same bounds and the fourteen frozen op names — the four
+    // publish the same bounds and the sixteen frozen op names — the four
     // removed op types are gone from the schema entirely.
-    assert_eq!(variants.len(), 14, "{batch}");
+    assert_eq!(variants.len(), 16, "{batch}");
 
     // #64 (T1): the `grid` payload publishes the signed anchor range, the
     // `rows` floor and the 1..=8 `scale` enum.
@@ -3630,6 +3816,68 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert_eq!(radius["type"], "integer", "{radius}");
     assert_eq!(radius["minimum"], 0, "{radius}");
     assert!(radius.get("maximum").is_none(), "{radius}");
+
+    // #69 (T6): the `mirror` payload publishes the `horizontal` / `vertical`
+    // axis enum and keeps the half-integer `center`, `skip_empty` and the four
+    // region coordinates optional; `outline` publishes the 4|8 `connectivity`
+    // enum and keeps its `color` / `background` / region fields strict.
+    let mirror = op_variant(&variants, "mirror");
+    let axis = resolve(mirror, &mirror["properties"]["axis"]);
+    assert_eq!(axis["type"], "string", "{axis}");
+    assert_eq!(axis["enum"], json!(["horizontal", "vertical"]), "{axis}");
+    let center = resolve(mirror, &mirror["properties"]["center"]);
+    assert_eq!(center["type"], json!(["number", "null"]), "{center}");
+    for name in ["x0", "y0", "x1", "y1", "center", "skip_empty"] {
+        let field = resolve(mirror, &mirror["properties"][name]);
+        assert!(
+            mirror["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item != name),
+            "{name} must stay optional: {mirror}"
+        );
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "{name}: {field}"
+        );
+    }
+    assert_eq!(mirror["additionalProperties"], false, "{mirror}");
+    let outline = op_variant(&variants, "outline");
+    let connectivity = resolve(outline, &outline["properties"]["connectivity"]);
+    assert_eq!(connectivity["type"], "integer", "{connectivity}");
+    assert_eq!(connectivity["enum"], json!([4, 8]), "{connectivity}");
+    let outline_color = resolve(outline, &outline["properties"]["color"]);
+    let outline_color_description = outline_color["description"].as_str().unwrap_or_default();
+    assert!(
+        outline_color_description.contains("清为空格"),
+        "{outline_color}"
+    );
+    assert!(
+        outline_color_description.contains("不是 H2 白豆"),
+        "{outline_color}"
+    );
+    let background = resolve(outline, &outline["properties"]["background"]);
+    assert!(
+        has_chinese(background["description"].as_str().unwrap_or_default()),
+        "{background}"
+    );
+    for name in ["x0", "y0", "x1", "y1", "background"] {
+        let field = resolve(outline, &outline["properties"][name]);
+        assert!(
+            outline["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item != name),
+            "{name} must stay optional: {outline}"
+        );
+        assert!(
+            has_chinese(field["description"].as_str().unwrap_or_default()),
+            "{name}: {field}"
+        );
+    }
+    assert_eq!(outline["additionalProperties"], false, "{outline}");
 
     // `deny_unknown_fields` stays `additionalProperties: false` everywhere.
     assert_eq!(create["additionalProperties"], false, "{create}");

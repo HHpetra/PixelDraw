@@ -170,6 +170,40 @@ pub struct RegionOutcome {
     pub dest_clipped_empty: bool,
 }
 
+/// Result of [`Canvas::mirror_region`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorOutcome {
+    /// Cells whose bead code changed. Zero when the mirror would not change any
+    /// cell: nothing is written then and no undo step is recorded.
+    pub written: usize,
+    /// Normalized inclusive source bounds: the whole canvas half when no region
+    /// was given, otherwise the normalized region rectangle.
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    /// True when every mirrored target cell fell outside the canvas: nothing is
+    /// written, and the batch reports a non-blocking warning. This is the only
+    /// warning trigger — a mirror that clips partially or changes nothing stays
+    /// quiet.
+    pub dest_clipped_empty: bool,
+}
+
+/// Result of [`Canvas::outline_region`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutlineOutcome {
+    /// Cells rewritten to the outline color. Zero when `color` and `background`
+    /// resolve to one target or when no ring cell exists: nothing is written
+    /// then and no undo step is recorded.
+    pub written: usize,
+    /// Normalized inclusive scan bounds: the whole canvas when no region was
+    /// given, otherwise the normalized region rectangle.
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
 /// Maximum number of undo snapshots kept per canvas.
 ///
 /// A one-way history for accidental strokes in one conversation round: pushing
@@ -1696,6 +1730,276 @@ impl Canvas {
         self.commit_undo(snapshot);
         self.batch_wrote = true;
         Ok(outcome)
+    }
+
+    /// Mirror-copy one source area onto the far side of an axis, keeping the
+    /// source (GLOSSARY wording: 镜像复制 — never an in-place flip).
+    ///
+    /// `axis` is `horizontal` (mirror along the vertical axis: `x` maps) or
+    /// `vertical` (mirror along the horizontal axis: `y` maps), ignoring
+    /// surrounding whitespace and case. `center` is the axis position on the
+    /// mirrored coordinate line: a finite multiple of `0.5` (such as `15.0` or
+    /// `15.5`) inside `0.0..=(width - 1)` for `horizontal` and
+    /// `0.0..=(height - 1)` for `vertical`; omitted it defaults to the
+    /// geometric center `(width - 1) / 2.0` / `(height - 1) / 2.0`, which lines
+    /// up for odd and even canvas sizes alike. With `center2 = round(center * 2)`
+    /// a source cell `(sx, sy)` lands on `(center2 - sx, sy)` (`horizontal`) or
+    /// `(sx, center2 - sy)` (`vertical`); targets outside the canvas clip away.
+    ///
+    /// The four region coordinates are all-or-none — omitted they select the
+    /// left half (`sx <= floor(center)`, `horizontal`) or the upper half
+    /// (`sy <= floor(center)`, `vertical`) — reversed endpoints normalize like
+    /// the transplant tools, and an endpoint outside the canvas rejects the
+    /// call. `skip_empty` decides what the source's empty cells (空格) do at the
+    /// target: `true` leaves whatever the target held under them, `false` covers
+    /// the mirrored block cell for cell. The source block is read completely
+    /// before a single target is written, so overlapping source and target never
+    /// sample this call's own writes. A mirror whose target rectangle misses the
+    /// canvas entirely reports [`MirrorOutcome::dest_clipped_empty`]; a mirror
+    /// whose result matches the pre-call grid cell for cell writes nothing and
+    /// records no undo step.
+    #[allow(clippy::too_many_arguments)] // Parameters mirror the drawing tool parameters.
+    pub fn mirror_region(
+        &mut self,
+        axis: &str,
+        x0: Option<u32>,
+        y0: Option<u32>,
+        x1: Option<u32>,
+        y1: Option<u32>,
+        center: Option<f64>,
+        skip_empty: bool,
+    ) -> Result<MirrorOutcome, CanvasError> {
+        let horizontal = match axis.trim().to_ascii_lowercase().as_str() {
+            "horizontal" => true,
+            "vertical" => false,
+            _ => {
+                return Err(CanvasError::InvalidOp {
+                    message: format!(
+                        "axis 只能是 horizontal 或 vertical（沿垂直中轴左右镜像复制 / 沿水平中轴上下镜像复制，忽略首尾空白、大小写不敏感），当前为「{axis}」。"
+                    ),
+                });
+            }
+        };
+        // The axis runs along one coordinate line of the canvas: `x` for the
+        // vertical axis (horizontal mirroring), `y` for the horizontal one.
+        let extent = if horizontal {
+            self.width - 1
+        } else {
+            self.height - 1
+        };
+        let default_center = f64::from(extent) / 2.0;
+        let center = center.unwrap_or(default_center);
+        // A legal center is a finite multiple of 0.5 (`15.0`, `15.5`), so its
+        // doubled value is an integer.
+        let doubled = center * 2.0;
+        if !center.is_finite() || doubled != doubled.round() {
+            return Err(CanvasError::InvalidOp {
+                message: format!(
+                    "center 必须是有限数值且为 0.5 的整数倍（如 15.0 或 15.5），当前为 {center}。"
+                ),
+            });
+        }
+        if !(0.0..=f64::from(extent)).contains(&center) {
+            let axis_name = if horizontal { "horizontal" } else { "vertical" };
+            return Err(CanvasError::InvalidOp {
+                message: format!(
+                    "center 超出画布范围：axis 为 {axis_name} 时 center 必须在 0.0..={extent} 之间，当前为 {center}。"
+                ),
+            });
+        }
+        let center2 = i64::from(doubled.round() as i32);
+        let floor_center = center.floor() as u32;
+        let (sx0, sy0, sx1, sy1) = match (x0, y0, x1, y1) {
+            (None, None, None, None) => {
+                if horizontal {
+                    (0, 0, floor_center, self.height - 1)
+                } else {
+                    (0, 0, self.width - 1, floor_center)
+                }
+            }
+            (Some(x0), Some(y0), Some(x1), Some(y1)) => {
+                self.require_point(x0, y0)?;
+                self.require_point(x1, y1)?;
+                let (left, top, right, bottom) =
+                    shapes::rect_bounds(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+                (left as u32, top as u32, right as u32, bottom as u32)
+            }
+            _ => {
+                return Err(CanvasError::InvalidOp {
+                    message: "区域坐标 x0/y0/x1/y1 必须 4 个全给或全省略，省略时 horizontal 取 sx <= floor(center) 的左半画布为源、vertical 取 sy <= floor(center) 的上半画布为源；当前只给了一部分。"
+                        .into(),
+                });
+            }
+        };
+        // Phase 1 reads every source cell from the pre-call grid and plans the
+        // target writes; only then are the writes applied, so source and target
+        // may overlap freely (the snapshot-then-blit transplant pattern).
+        let width = self.width;
+        let height = self.height;
+        let mut writes: Vec<(usize, Cell)> = Vec::new();
+        let mut dest_clipped_empty = true;
+        for y in sy0..=sy1 {
+            for x in sx0..=sx1 {
+                let (tx, ty) = if horizontal {
+                    (center2 - i64::from(x), i64::from(y))
+                } else {
+                    (i64::from(x), center2 - i64::from(y))
+                };
+                if tx < 0 || ty < 0 || tx >= i64::from(width) || ty >= i64::from(height) {
+                    continue;
+                }
+                dest_clipped_empty = false;
+                let source = self.cells[(y * width + x) as usize];
+                if skip_empty && source.is_none() {
+                    continue;
+                }
+                writes.push(((ty as u32 * width + tx as u32) as usize, source));
+            }
+        }
+        let outcome = MirrorOutcome {
+            written: 0,
+            x0: sx0,
+            y0: sy0,
+            x1: sx1,
+            y1: sy1,
+            dest_clipped_empty,
+        };
+        let mut next = self.cells.clone();
+        let mut written = 0;
+        for (index, source) in writes {
+            next[index] = source;
+            if next[index] != self.cells[index] {
+                written += 1;
+            }
+        }
+        if written == 0 {
+            // The result matches the pre-call grid cell for cell: nothing is
+            // written and no undo step is recorded.
+            return Ok(MirrorOutcome { written, ..outcome });
+        }
+        let snapshot = self.undo_snapshot();
+        self.cells = next;
+        self.commit_undo(snapshot);
+        self.batch_wrote = true;
+        Ok(MirrorOutcome { written, ..outcome })
+    }
+
+    /// Wrap the subject with a one-cell automatic outline ring.
+    ///
+    /// The scan covers the whole canvas or the one inclusive region (the four
+    /// coordinates are all-or-none, reversed endpoints normalize like the
+    /// transplant tools, an endpoint outside the canvas rejects the call).
+    /// Every scan cell is judged against the **pre-call** grid: a cell that
+    /// equals `background` and touches at least one neighbour that does not —
+    /// the subject — is rewritten to `color`. `connectivity` picks the
+    /// neighbourhood (`4` = orthogonal, the default; `8` = including the
+    /// diagonals) and neighbours may sit outside the scan region; only the
+    /// canvas border bounds them.
+    ///
+    /// Both phases read the pre-call grid and the writes happen only after the
+    /// whole ring is collected, so the result is exactly one cell wide and can
+    /// never cascade. `color` may be `-` to clear the ring cells to empty
+    /// (空格, never an H2 bead); a `color` and `background` resolving to one
+    /// target, or a ring of zero cells, writes nothing and records no undo
+    /// step — the accounting follows [`Canvas::replace_color`], not the
+    /// stamping primitives.
+    ///
+    /// [`Canvas::replace_color`]: Self::replace_color
+    #[allow(clippy::too_many_arguments)] // Parameters mirror the drawing tool parameters.
+    pub fn outline_region(
+        &mut self,
+        color: &str,
+        connectivity: Option<u32>,
+        background: Option<&str>,
+        x0: Option<u32>,
+        y0: Option<u32>,
+        x1: Option<u32>,
+        y1: Option<u32>,
+    ) -> Result<OutlineOutcome, CanvasError> {
+        let offsets: &[(i64, i64)] = match connectivity.unwrap_or(4) {
+            4 => &[(0, -1), (-1, 0), (1, 0), (0, 1)],
+            8 => &[
+                (0, -1),
+                (-1, 0),
+                (1, 0),
+                (0, 1),
+                (-1, -1),
+                (1, -1),
+                (-1, 1),
+                (1, 1),
+            ],
+            other => {
+                return Err(CanvasError::InvalidOp {
+                    message: format!(
+                        "connectivity 只能是 4 或 8（4 为上下左右邻域、8 含对角邻域，默认 4），当前为 {other}。"
+                    ),
+                });
+            }
+        };
+        let target = self.resolve_optional_cell(color)?;
+        let backdrop = self.resolve_optional_cell(background.unwrap_or("-"))?;
+        let (sx0, sy0, sx1, sy1) = match (x0, y0, x1, y1) {
+            (None, None, None, None) => (0, 0, self.width - 1, self.height - 1),
+            (Some(x0), Some(y0), Some(x1), Some(y1)) => {
+                self.require_point(x0, y0)?;
+                self.require_point(x1, y1)?;
+                let (left, top, right, bottom) =
+                    shapes::rect_bounds(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+                (left as u32, top as u32, right as u32, bottom as u32)
+            }
+            _ => {
+                return Err(CanvasError::InvalidOp {
+                    message: "区域坐标 x0/y0/x1/y1 必须 4 个全给或全省略，省略时扫描整张图纸；当前只给了一部分。"
+                        .into(),
+                });
+            }
+        };
+        let outcome = OutlineOutcome {
+            written: 0,
+            x0: sx0,
+            y0: sy0,
+            x1: sx1,
+            y1: sy1,
+        };
+        // `color` and `background` resolving to one target cannot rewrite a
+        // single cell — report the quiet zero-change outcome right away.
+        if target == backdrop {
+            return Ok(outcome);
+        }
+        // Phase 1 reads only the pre-call grid and collects the whole ring
+        // before anything is written, so a written ring cell can never seed
+        // another one and the outline stays exactly one cell wide.
+        let width = self.width;
+        let height = self.height;
+        let mut ring = Vec::new();
+        for y in sy0..=sy1 {
+            for x in sx0..=sx1 {
+                let index = (y * width + x) as usize;
+                if self.cells[index] != backdrop {
+                    continue;
+                }
+                let touches_subject = offsets.iter().any(|(dx, dy)| {
+                    let nx = i64::from(x) + dx;
+                    let ny = i64::from(y) + dy;
+                    (0..i64::from(width)).contains(&nx)
+                        && (0..i64::from(height)).contains(&ny)
+                        && self.cells[(ny as u32 * width + nx as u32) as usize] != backdrop
+                });
+                if touches_subject {
+                    ring.push(index);
+                }
+            }
+        }
+        if ring.is_empty() {
+            return Ok(outcome);
+        }
+        let written = ring.len();
+        let snapshot = self.undo_snapshot();
+        for index in ring {
+            self.write_cell(index, target);
+        }
+        self.commit_undo(snapshot);
+        Ok(OutlineOutcome { written, ..outcome })
     }
 
     fn require_point(&self, x: u32, y: u32) -> Result<(), CanvasError> {
@@ -6027,5 +6331,674 @@ mod tests {
         assert_eq!(canvas.codes(), [Some("H7"), None, None, None]);
         canvas.undo(1).unwrap();
         assert_eq!(canvas.codes(), [None, None, None, None]);
+    }
+
+    /// #69 (T6): `mirror` mirror-copies the source area onto the far side of the
+    /// axis and keeps the source. With the region omitted and
+    /// `axis: "horizontal"` the source is the left half (`sx <= floor(center)`)
+    /// and the default center is the geometric one `(width - 1) / 2.0`, so the
+    /// copy lands on the right axis partner.
+    #[test]
+    fn mirror_copies_the_left_half_onto_the_right_at_the_default_center() {
+        // 5-wide (odd): center = (5-1)/2 = 2.0, center2 = 4, so the source
+        // columns 0..=2 map x -> 4-x (0->4, 1->3, 2->2). Hand-derived row 0:
+        // F2 A4 · A4 F2, row 1 untouched.
+        let mut canvas = Canvas::new_empty(5, 2, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(1, 0, "明黄")], BrushSize::One)
+            .unwrap();
+        let before = canvas.undo_len();
+        let outcome = canvas
+            .mirror_region("horizontal", None, None, None, None, None, true)
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("A4"),
+                None,
+                Some("A4"),
+                Some("F2"),
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
+        );
+        assert_eq!(outcome.written, 2);
+        assert!(!outcome.dest_clipped_empty);
+        assert_eq!(canvas.undo_len(), before + 1);
+    }
+
+    /// #69 (T6): the omitted-region default centers line up for odd and even
+    /// canvas sizes alike — `vertical` mirrors the upper half (`sy <=
+    /// floor(center)`) downward and `horizontal` the left half rightward, each
+    /// around `(size - 1) / 2.0`. All expectations are hand-derived from the
+    /// `center2 = round(center * 2)` mapping.
+    #[test]
+    fn mirror_default_centers_align_for_odd_and_even_sizes() {
+        // Even height 6: center = 2.5, center2 = 5, source rows 0..=2 map
+        // y -> 5-y (0->5, 2->3). Column 0 holds F2 at row 0, column 1 H7 at
+        // row 2.
+        let mut canvas = Canvas::new_empty(2, 6, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(1, 2, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas
+            .mirror_region("VERTICAL", None, None, None, None, None, true)
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                None,
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                Some("H7"),
+                None,
+                None,
+                Some("F2"),
+                None,
+            ]
+        );
+
+        // Odd height 5: center = 2.0, center2 = 4, source rows 0..=2 map
+        // y -> 4-y (0->4, 2->2 onto itself).
+        let mut canvas = Canvas::new_empty(1, 5, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红")], BrushSize::One)
+            .unwrap();
+        canvas
+            .mirror_region("vertical", None, None, None, None, None, true)
+            .unwrap();
+        assert_eq!(canvas.codes(), [Some("F2"), None, None, None, Some("F2")]);
+
+        // Even width 6: center = 2.5, center2 = 5, source columns 0..=2 map
+        // x -> 5-x (0->5, 2->3); the trailing whitespace of the axis name is
+        // ignored as well.
+        let mut canvas = Canvas::new_empty(6, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(2, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas
+            .mirror_region("  horizontal  ", None, None, None, None, None, true)
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [Some("F2"), None, Some("H7"), Some("H7"), None, Some("F2")]
+        );
+    }
+
+    /// #69 (T6): a custom `.0` / `.5` center and an explicit source region (the
+    /// four coordinates given in reverse still normalize) drive the mirror, and
+    /// targets outside the canvas clip away — a fully clipped target is the
+    /// `dest_clipped_empty` warning case and writes nothing.
+    #[test]
+    fn mirror_takes_custom_half_integer_centers_and_explicit_regions() {
+        // center 3.5 on width 8: center2 = 7, region (1,0)-(0,0) normalizes to
+        // columns 0..=1 and maps x -> 7-x (0->7, 1->6).
+        let mut canvas = Canvas::new_empty(8, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(1, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let outcome = canvas
+            .mirror_region(
+                "horizontal",
+                Some(1),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(3.5),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                Some("H7"),
+                Some("F2")
+            ]
+        );
+        assert_eq!((outcome.x0, outcome.x1), (0, 1));
+        assert_eq!(outcome.written, 2);
+
+        // center 2.0: center2 = 4, columns 4..=5 map to 0 and -1 (clipped).
+        let mut canvas = Canvas::new_empty(8, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(4, 0, "纯黑"), stamp(5, 0, "正红")], BrushSize::One)
+            .unwrap();
+        let before = canvas.undo_len();
+        let outcome = canvas
+            .mirror_region(
+                "horizontal",
+                Some(4),
+                Some(0),
+                Some(5),
+                Some(0),
+                Some(2.0),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                Some("F2"),
+                None,
+                None
+            ]
+        );
+        assert_eq!(outcome.written, 1);
+        assert!(!outcome.dest_clipped_empty);
+        assert_eq!(canvas.undo_len(), before + 1);
+
+        // center 0.0: center2 = 0, column 5 maps to -5 — every target clips out.
+        let outcome = canvas
+            .mirror_region(
+                "horizontal",
+                Some(5),
+                Some(0),
+                Some(5),
+                Some(0),
+                Some(0.0),
+                true,
+            )
+            .unwrap();
+        assert!(outcome.dest_clipped_empty);
+        assert_eq!(outcome.written, 0);
+        assert_eq!(canvas.undo_len(), before + 1);
+    }
+
+    /// #69 (T6): `skip_empty` decides what the source's empty cells (空格) do at
+    /// the target, and a source overlapping its own target never samples this
+    /// call's own writes (the snapshot-then-blit transplant pattern).
+    #[test]
+    fn mirror_skip_empty_and_overlapping_regions_never_pollute() {
+        // Default region on width 4: center 1.5, center2 = 3, columns 0..=1 map
+        // to 3 and 2. With `skip_empty` the empty source column 0 leaves the
+        // target's A4 in place.
+        let mut canvas = Canvas::new_empty(4, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(1, 0, "纯黑"),
+                    stamp(2, 0, "明黄"),
+                    stamp(3, 0, "明黄"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let outcome = canvas
+            .mirror_region("horizontal", None, None, None, None, None, true)
+            .unwrap();
+        assert_eq!(canvas.codes(), [None, Some("H7"), Some("H7"), Some("A4")]);
+        assert_eq!(outcome.written, 1);
+
+        // Whole-row source overlapping its own target, center 1.5 (center2 = 3,
+        // mapping x -> 3-x). The pre-call row F2 · H7 · is read as a snapshot:
+        // `skip_empty: false` covers the reversed block cell for cell (empty
+        // cells included), `skip_empty: true` only moves the beads.
+        let mut canvas = Canvas::new_empty(4, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(2, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let outcome = canvas
+            .mirror_region(
+                "horizontal",
+                Some(0),
+                Some(0),
+                Some(3),
+                Some(0),
+                Some(1.5),
+                false,
+            )
+            .unwrap();
+        assert_eq!(canvas.codes(), [None, Some("H7"), None, Some("F2")]);
+        assert_eq!(outcome.written, 4);
+
+        let mut canvas = Canvas::new_empty(4, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(2, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let outcome = canvas
+            .mirror_region(
+                "horizontal",
+                Some(0),
+                Some(0),
+                Some(3),
+                Some(0),
+                Some(1.5),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [Some("F2"), Some("H7"), Some("H7"), Some("F2")]
+        );
+        assert_eq!(outcome.written, 2);
+    }
+
+    /// #69 (T6): an illegal axis, a center that is not a finite 0.5-multiple or
+    /// leaves the canvas, a partial region and an endpoint outside the canvas
+    /// each reject the whole call — the canvas and the undo history stay as
+    /// they were.
+    #[test]
+    fn mirror_rejects_illegal_axis_center_and_region_arguments() {
+        let mut canvas = Canvas::new_empty(6, 2, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes();
+        let undo = canvas.undo_len();
+
+        for axis in ["diagonal", "", "x", "左右"] {
+            let err = canvas
+                .mirror_region(axis, None, None, None, None, None, true)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("axis 只能是 horizontal 或 vertical"),
+                "{axis}: {err}"
+            );
+        }
+        for center in [0.25, f64::NAN, f64::INFINITY, -1.0] {
+            let err = canvas
+                .mirror_region("horizontal", None, None, None, None, Some(center), true)
+                .unwrap_err()
+                .to_string();
+            if center == -1.0 {
+                assert!(err.contains("center 超出画布范围"), "{center}: {err}");
+            } else {
+                assert!(err.contains("0.5 的整数倍"), "{center}: {err}");
+            }
+        }
+        // The range follows the axis: horizontal reads the width, vertical the
+        // height (here 6 wide but only 2 high).
+        let err = canvas
+            .mirror_region("horizontal", None, None, None, None, Some(6.0), true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("center 超出画布范围"), "{err}");
+        let err = canvas
+            .mirror_region("vertical", None, None, None, None, Some(2.0), true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("center 超出画布范围"), "{err}");
+
+        let err = canvas
+            .mirror_region("horizontal", Some(0), None, None, None, None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("必须 4 个全给或全省略"), "{err}");
+        let err = canvas
+            .mirror_region("horizontal", Some(6), Some(0), Some(6), Some(0), None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("坐标越界"), "{err}");
+
+        assert_eq!(canvas.codes(), before);
+        assert_eq!(canvas.undo_len(), undo);
+    }
+
+    /// #69 (T6): a mirror whose result matches the pre-call grid cell for cell
+    /// writes nothing and records no undo step — the accounting follows
+    /// `copy_region`, not the stamping primitives.
+    #[test]
+    fn mirror_records_no_undo_step_when_the_result_is_unchanged() {
+        // Already symmetric about center 2.0: F2 A4 · A4 F2 mirrors onto itself.
+        let mut canvas = Canvas::new_empty(5, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(0, 0, "正红"),
+                    stamp(1, 0, "明黄"),
+                    stamp(3, 0, "明黄"),
+                    stamp(4, 0, "正红"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let before = canvas.codes();
+        let undo = canvas.undo_len();
+        for skip_empty in [true, false] {
+            let outcome = canvas
+                .mirror_region("horizontal", None, None, None, None, None, skip_empty)
+                .unwrap();
+            assert_eq!(outcome.written, 0, "skip_empty={skip_empty}");
+            assert!(!outcome.dest_clipped_empty);
+        }
+        assert_eq!(canvas.codes(), before);
+        assert_eq!(canvas.undo_len(), undo);
+    }
+
+    /// #69 (T6): `outline` wraps the subject with a one-cell ring over the
+    /// cells that equal `background` and touch a non-`background` neighbour.
+    /// With the default `connectivity: 4` and the default `background` (`-`,
+    /// the empty cell) a 2×2 subject grows its orthogonal ring only — the
+    /// diagonal corners stay empty and nothing cascades.
+    #[test]
+    fn outline_wraps_the_subject_with_a_one_cell_4_connected_ring() {
+        // Pre-call grid (`.` = empty, F = subject):
+        //   . . . . .
+        //   . F F . .
+        //   . F F . .
+        //   . . . . .
+        //   . . . . .
+        let mut canvas = Canvas::new_empty(5, 5, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(1, 1, "正红"),
+                    stamp(2, 1, "正红"),
+                    stamp(1, 2, "正红"),
+                    stamp(2, 2, "正红"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let before = canvas.undo_len();
+        let outcome = canvas
+            .outline_region("纯黑", None, None, None, None, None, None)
+            .unwrap();
+        // Hand-derived result (`H` = ring): the eight orthogonal neighbours of
+        // the 2×2 block and nothing else — (0,0), (3,0), (0,3), (3,3) are two
+        // cells away and stay empty.
+        assert_eq!(
+            canvas.codes(),
+            [
+                None,
+                Some("H7"),
+                Some("H7"),
+                None,
+                None,
+                Some("H7"),
+                Some("F2"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                Some("H7"),
+                Some("F2"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                None,
+                Some("H7"),
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+        assert_eq!(outcome.written, 8);
+        assert_eq!(canvas.undo_len(), before + 1);
+    }
+
+    /// #69 (T6): `connectivity: 8` rings the diagonal cells too, so the same
+    /// 2×2 subject grows a strictly larger ring than the 4-connected default.
+    #[test]
+    fn outline_eight_connectivity_also_rings_the_diagonal_cells() {
+        // Same pre-call grid as the 4-connected ring test; the four diagonal
+        // corners (0,0), (3,0), (0,3), (3,3) join the ring now.
+        let mut canvas = Canvas::new_empty(5, 5, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(1, 1, "正红"),
+                    stamp(2, 1, "正红"),
+                    stamp(1, 2, "正红"),
+                    stamp(2, 2, "正红"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let outcome = canvas
+            .outline_region("纯黑", Some(8), None, None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                // y=0
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                None,
+                // y=1
+                Some("H7"),
+                Some("F2"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                // y=2
+                Some("H7"),
+                Some("F2"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                // y=3
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                None,
+                // y=4
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+        assert_eq!(outcome.written, 12);
+    }
+
+    /// #69 (T6): `background` names the "outside" target — a white canvas sends
+    /// `H2`, and only the `H2` cells touching the subject are rewritten — while
+    /// the optional region limits where cells may be rewritten. Neighbours are
+    /// read from the whole pre-call grid, so a subject outside the region still
+    /// rings the cells inside it.
+    #[test]
+    fn outline_takes_the_background_target_and_the_scan_region() {
+        // White 5×5 canvas, subject at (2,2); scan only columns 0..=1. The
+        // in-region cell (1,2) touches the out-of-region subject and becomes the
+        // ring; (1,1) and (1,3) touch only white cells and stay white.
+        let mut canvas = Canvas::new(5, 5, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(2, 2, "正红")], BrushSize::One)
+            .unwrap();
+        let outcome = canvas
+            .outline_region("纯黑", None, Some("H2"), Some(0), Some(0), Some(1), Some(4))
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                // y=0
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                // y=1
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                // y=2
+                Some("H2"),
+                Some("H7"),
+                Some("F2"),
+                Some("H2"),
+                Some("H2"),
+                // y=3
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                // y=4
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+            ]
+        );
+        assert_eq!(outcome.written, 1);
+    }
+
+    /// #69 (T6): `color: "-"` clears the ring cells to empty (空格, never an H2
+    /// bead), `color` and `background` resolving to one target rewrite nothing,
+    /// and every zero-change outline records no undo step.
+    #[test]
+    fn outline_dash_clears_the_ring_and_zero_change_records_no_undo() {
+        // White canvas + 2×2 subject: the eight `H2` ring cells become empty.
+        let mut canvas = Canvas::new(5, 5, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(1, 1, "正红"),
+                    stamp(2, 1, "正红"),
+                    stamp(1, 2, "正红"),
+                    stamp(2, 2, "正红"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let before = canvas.undo_len();
+        let outcome = canvas
+            .outline_region("-", None, Some("H2"), None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                // y=0: the ring cleared (1,0) and (2,0)
+                Some("H2"),
+                None,
+                None,
+                Some("H2"),
+                Some("H2"),
+                // y=1: (0,1) and (3,1) cleared, the subject stays
+                None,
+                Some("F2"),
+                Some("F2"),
+                None,
+                Some("H2"),
+                // y=2
+                None,
+                Some("F2"),
+                Some("F2"),
+                None,
+                Some("H2"),
+                // y=3: (1,3) and (2,3) cleared
+                Some("H2"),
+                None,
+                None,
+                Some("H2"),
+                Some("H2"),
+                // y=4
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+            ]
+        );
+        assert_eq!(outcome.written, 8);
+        assert_eq!(canvas.undo_len(), before + 1);
+
+        // `color` and `background` resolving to one target rewrite nothing.
+        let mut canvas = Canvas::new(5, 5, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(2, 2, "正红")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes();
+        let undo = canvas.undo_len();
+        let outcome = canvas
+            .outline_region("H2", None, Some("H2"), None, None, None, None)
+            .unwrap();
+        assert_eq!(outcome.written, 0);
+        assert_eq!(canvas.codes(), before);
+        assert_eq!(canvas.undo_len(), undo);
+
+        // The default background is the empty cell: a canvas without empty cells
+        // has no ring candidates at all.
+        let outcome = canvas
+            .outline_region("纯黑", None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(outcome.written, 0);
+        assert_eq!(canvas.codes(), before);
+        assert_eq!(canvas.undo_len(), undo);
+    }
+
+    /// #69 (T6): an illegal `connectivity`, a partial region, an endpoint
+    /// outside the canvas and an unknown color (with its closest locked-palette
+    /// candidates) each reject the whole call — the canvas and the undo history
+    /// stay as they were.
+    #[test]
+    fn outline_rejects_illegal_connectivity_region_and_colors() {
+        let mut canvas = Canvas::new_empty(4, 4, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes();
+        let undo = canvas.undo_len();
+
+        for connectivity in [0, 1, 5, 7, 9] {
+            let err = canvas
+                .outline_region("纯黑", Some(connectivity), None, None, None, None, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("connectivity 只能是 4 或 8"),
+                "{connectivity}: {err}"
+            );
+        }
+        let err = canvas
+            .outline_region("纯黑", None, None, Some(0), Some(0), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("必须 4 个全给或全省略"), "{err}");
+        assert!(err.contains("扫描整张图纸"), "{err}");
+        let err = canvas
+            .outline_region("纯黑", None, None, Some(0), Some(0), Some(4), Some(0))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("坐标越界"), "{err}");
+        for color in ["彩虹", "蓝"] {
+            let err = canvas
+                .outline_region(color, None, None, None, None, None, None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("未知颜色"), "{color}: {err}");
+            assert!(err.contains("最接近的候选"), "{color}: {err}");
+        }
+        let err = canvas
+            .outline_region("纯黑", None, Some("彩虹"), None, None, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("未知颜色"), "{err}");
+        assert!(err.contains("最接近的候选"), "{err}");
+
+        assert_eq!(canvas.codes(), before);
+        assert_eq!(canvas.undo_len(), undo);
     }
 }

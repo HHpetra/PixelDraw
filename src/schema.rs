@@ -600,6 +600,63 @@ pub(crate) struct RegionRequest {
     pub(crate) skip_empty: bool,
 }
 
+/// The `mirror` payload of the `draw_batch` `mirror` op: mirror-copy one source
+/// area onto the far side of an axis while keeping the source (never an
+/// in-place flip).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MirrorRequest {
+    /// 可选源区域起点 X，含端点，可大于 x1，自动归一化。x0/y0/x1/y1 必须 4 个全给或全省略，端点必须在画布内；省略时 horizontal 取 sx <= floor(center) 的左半画布为源、vertical 取 sy <= floor(center) 的上半画布为源
+    #[serde(default)]
+    pub(crate) x0: Option<u32>,
+    /// 可选源区域起点 Y。与 x0/x1/y1 同时给出或同时省略
+    #[serde(default)]
+    pub(crate) y0: Option<u32>,
+    /// 可选源区域终点 X。与 x0/y0/y1 同时给出或同时省略
+    #[serde(default)]
+    pub(crate) x1: Option<u32>,
+    /// 可选源区域终点 Y。与 x0/y0/x1 同时给出或同时省略
+    #[serde(default)]
+    pub(crate) y1: Option<u32>,
+    /// 镜像轴：horizontal 沿垂直中轴把源区域镜像复制到左右另一侧（x 映射）、vertical 沿水平中轴镜像复制到上下另一侧（y 映射），源区域一律保留。忽略首尾空白、大小写不敏感
+    #[schemars(with = "String", extend("enum" = ["horizontal", "vertical"]))]
+    pub(crate) axis: String,
+    /// 镜像中轴位置，必须是有限数值且为 0.5 的整数倍（如 15.0 或 15.5）：axis 为 horizontal 时范围 0.0..=(width-1)、vertical 时 0.0..=(height-1)；省略时默认几何中心 (width-1)/2.0 / (height-1)/2.0，奇偶宽高都对齐。设 center2=round(center*2)，源格 (sx,sy) 映射到 (center2-sx, sy)（horizontal）或 (sx, center2-sy)（vertical），越出画布的格子裁剪
+    #[serde(default)]
+    pub(crate) center: Option<f64>,
+    /// 是否跳过源空格，默认 true：为 true 时源区域的空格不覆盖目标已有格子，false 时目标整块覆盖（空格也覆盖）；源与目标重叠时先完整快照源区域再写目标
+    #[serde(default)]
+    pub(crate) skip_empty: Option<bool>,
+}
+
+/// The `outline` payload of the `draw_batch` `outline` op: wrap the subject with
+/// a one-cell automatic outline ring.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OutlineRequest {
+    /// 描边颜色：规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
+    pub(crate) color: String,
+    /// 邻域连通方式：4 为上下左右 4 邻域（默认 4）、8 为含对角的 8 邻域；扫描格等于 background 且邻域内至少 1 格不等于 background（即主体豆子）时改写为 color
+    #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [4, 8]))]
+    pub(crate) connectivity: Option<u32>,
+    /// 视为「外部底色」的格目标：当前色表的中文名、MARD 色号，或 -（空格，`-` 清为空格（不是 H2 白豆），默认 -）；白豆底可传 H2——只有等于它且紧邻主体的格子才会被描边改写
+    #[serde(default)]
+    pub(crate) background: Option<String>,
+    /// 可选扫描区域起点 X，含端点，可大于 x1，自动归一化。x0/y0/x1/y1 必须 4 个全给或全省略，端点必须在画布内；省略时扫描整张图纸
+    #[serde(default)]
+    pub(crate) x0: Option<u32>,
+    /// 可选扫描区域起点 Y。与 x0/x1/y1 同时给出或同时省略
+    #[serde(default)]
+    pub(crate) y0: Option<u32>,
+    /// 可选扫描区域终点 X。与 x0/y0/y1 同时给出或同时省略
+    #[serde(default)]
+    pub(crate) x1: Option<u32>,
+    /// 可选扫描区域终点 Y。与 x0/y0/x1 同时给出或同时省略
+    #[serde(default)]
+    pub(crate) y1: Option<u32>,
+}
+
 /// One drawing step inside `draw_batch`. Discriminated by `type`.
 // Each variant wraps the matching single-tool request struct, so a drawing
 // operation's parameter set is declared exactly once and the two layers can
@@ -638,6 +695,10 @@ pub(crate) enum DrawOp {
     ReplaceColor(ReplaceColorRequest),
     /// 复制区域：源矩形保留，目标矩形允许超出画布并按画布裁剪（完全裁空产生警告且不改画布）；skip_empty 为 true 时源空格不覆盖目标格子
     CopyRegion(RegionRequest),
+    /// 镜像复制（源区域保留）：把源区域沿轴线镜像复制到轴线另一侧。axis 取 horizontal（沿垂直中轴左右镜像复制，x 映射）或 vertical（沿水平中轴上下镜像复制，y 映射），忽略首尾空白、大小写不敏感；center 为 0.5 整数倍的中轴（省略默认几何中心 (width-1)/2.0 / (height-1)/2.0，奇偶宽高都对齐）；设 center2=round(center*2)，源格 (sx,sy) 映射到 (center2-sx, sy) 或 (sx, center2-sy)，越出画布裁剪；可选源区域 x0/y0/x1/y1 必须 4 个全给或全省略（省略取 sx <= floor(center) 的左半 / sy <= floor(center) 的上半）；skip_empty 默认 true 不拿源空格覆盖目标已有格子；结果无变化不写画布、不记 undo
+    Mirror(MirrorRequest),
+    /// 自动外轮廓描边：对扫描范围（可选区域 x0/y0/x1/y1 必须 4 个全给或全省略，省略时整图）内每个格子读操作前快照，等于 background（默认 - 空格）且 4/8 邻域（connectivity，默认 4）内至少 1 格不等于 background 的格子改写为 color；邻域判定读操作前整图快照、只避开画布越界（区域外的主体也算邻居），两阶段写入只包 1 格宽、绝不连锁蔓延；color 为 - 时把描边格清为空格（不是 H2 白豆）
+    Outline(OutlineRequest),
     /// 散点/方块笔刷落点，与 `x y 颜色` 三元组文本同义；坐标为 -128..=256 的有界有符号整数，粗笔刷向右下铺 N×N 并裁剪
     Pixels(DrawPixelsRequest),
 }
@@ -1714,6 +1775,10 @@ mod tests {
             r#"{"type":"polygon","points":[[0,0],[4,0],[0,4]],"color":"纯黑","fill":true,"brush":2}"#,
             r#"{"type":"rounded_rect","x0":0,"y0":0,"x1":3,"y1":3,"radius":1,"color":"纯黑","fill":true}"#,
             r#"{"type":"rounded_rect","x0":3,"y0":3,"x1":0,"y1":0,"radius":0,"color":"-","fill":false,"brush":8}"#,
+            r#"{"type":"mirror","axis":"horizontal"}"#,
+            r#"{"type":"mirror","axis":"vertical","center":3.5,"x0":0,"y0":0,"x1":3,"y1":3,"skip_empty":false}"#,
+            r#"{"type":"outline","color":"纯黑"}"#,
+            r#"{"type":"outline","color":"-","connectivity":8,"background":"H2","x0":0,"y0":0,"x1":4,"y1":4}"#,
         ];
         for json in valid {
             assert!(serde_json::from_str::<DrawOp>(json).is_ok(), "{json}");
@@ -1755,6 +1820,12 @@ mod tests {
             r#"{"type":"rounded_rect","x0":0,"y0":0,"x1":3,"y1":3,"radius":1,"color":"纯黑","fill":true,"corner":2}"#,
             r#"{"type":"rounded_rect","x0":0,"y0":0,"x1":3,"y1":3,"radius":1,"color":"纯黑","fill":true,"diameter":2}"#,
             r#"{"type":"rounded_rect","x0":0,"y0":0,"x1":3,"y1":3,"radius":1,"color":"纯黑","fill":true,"cx":0}"#,
+            // The mirror keeps only the axis/center/region contract.
+            r#"{"type":"mirror","axis":"horizontal","flip":true}"#,
+            r#"{"type":"mirror","axis":"horizontal","dx":1}"#,
+            // The outline keeps only its color/connectivity/background fields.
+            r#"{"type":"outline","color":"纯黑","tolerance":2}"#,
+            r#"{"type":"outline","color":"纯黑","connectivity":8,"border":1}"#,
         ];
         for json in bad {
             let err = serde_json::from_str::<DrawOp>(json)
@@ -1918,6 +1989,221 @@ mod tests {
         assert!(color.contains("不是 H2 白豆"), "{color}");
     }
 
+    /// #69 (T6): `MirrorRequest` is strict and machine-readable — `axis` is the
+    /// `horizontal` / `vertical` enum, `center` an optional number documented as
+    /// a finite 0.5-multiple, `skip_empty` an optional boolean documented with
+    /// its default `true`, and the four optional region coordinates carry the
+    /// all-or-none rule. An unknown field is rejected with exactly the
+    /// single-request error text, and every field keeps a Chinese description
+    /// that says the source is kept (镜像复制, never an in-place flip).
+    #[test]
+    fn mirror_declares_the_axis_center_and_optional_region() {
+        let op: DrawOp = serde_json::from_str(r#"{"type":"mirror","axis":"horizontal"}"#).unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::Mirror(MirrorRequest {
+                x0: None,
+                y0: None,
+                x1: None,
+                y1: None,
+                ref axis,
+                center: None,
+                skip_empty: None,
+            }) if axis == "horizontal"
+        ));
+        let op: DrawOp = serde_json::from_str(
+            r#"{"type":"mirror","axis":"vertical","center":3.5,"x0":1,"y0":0,"x1":2,"y1":3,"skip_empty":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::Mirror(MirrorRequest {
+                x0: Some(1),
+                y0: Some(0),
+                x1: Some(2),
+                y1: Some(3),
+                ref axis,
+                center: Some(center),
+                skip_empty: Some(false),
+            }) if axis == "vertical" && center == 3.5
+        ));
+
+        let single = serde_json::from_value::<MirrorRequest>(serde_json::json!({
+            "axis": "horizontal", "colour": "纯黑"
+        }))
+        .unwrap_err()
+        .to_string();
+        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "mirror", "axis": "horizontal", "colour": "纯黑"
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(single.contains("unknown field"), "{single}");
+        assert_eq!(batch, single);
+
+        let schema = serde_json::to_value(schemars::schema_for!(MirrorRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let axis = &schema["properties"]["axis"];
+        assert_eq!(axis["type"], "string", "{axis}");
+        assert_eq!(
+            axis["enum"],
+            serde_json::json!(["horizontal", "vertical"]),
+            "{axis}"
+        );
+        let center = &schema["properties"]["center"];
+        assert_eq!(
+            center["type"],
+            serde_json::json!(["number", "null"]),
+            "{center}"
+        );
+        let skip_empty = &schema["properties"]["skip_empty"];
+        assert_eq!(
+            skip_empty["type"],
+            serde_json::json!(["boolean", "null"]),
+            "{skip_empty}"
+        );
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .map(|item| item.as_str().expect("required name"))
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["axis"], "{schema}");
+        for name in ["x0", "y0", "x1", "y1", "axis", "center", "skip_empty"] {
+            let field = &schema["properties"][name];
+            let description = field["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{name}: {field}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{name}: {description}"
+            );
+            if name.starts_with('x') || name.starts_with('y') {
+                assert!(
+                    schema["required"]
+                        .as_array()
+                        .map(|required| required.iter().all(|item| item != name))
+                        .unwrap_or(true),
+                    "{name} must stay optional: {schema}"
+                );
+            }
+        }
+        // The wire wording says mirror-copy onto the far side of the axis with
+        // the source kept — never an in-place flip.
+        let axis_description = schema["properties"]["axis"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(axis_description.contains("镜像复制"), "{axis_description}");
+        let center_description = schema["properties"]["center"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(center_description.contains("0.5"), "{center_description}");
+        let skip_description = schema["properties"]["skip_empty"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(skip_description.contains("默认 true"), "{skip_description}");
+    }
+
+    /// #69 (T6): `OutlineRequest` is strict and machine-readable — `color`
+    /// accepts the canonical bead code or `-`, `connectivity` is the 4 / 8 enum
+    /// (missing = 4), `background` names the outside target (missing = `-`), and
+    /// the four optional region coordinates carry the all-or-none rule. An
+    /// unknown field is rejected with exactly the single-request error text, and
+    /// the `color` description spells out `- 清为空格（不是 H2 白豆）`.
+    #[test]
+    fn outline_declares_the_color_connectivity_background_and_region() {
+        let op: DrawOp = serde_json::from_str(r#"{"type":"outline","color":"纯黑"}"#).unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::Outline(OutlineRequest {
+                ref color,
+                connectivity: None,
+                background: None,
+                x0: None,
+                y0: None,
+                x1: None,
+                y1: None,
+            }) if color == "纯黑"
+        ));
+        let op: DrawOp = serde_json::from_str(
+            r#"{"type":"outline","color":"-","connectivity":8,"background":"H2","x0":0,"y0":1,"x1":2,"y1":3}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::Outline(OutlineRequest {
+                ref color,
+                connectivity: Some(8),
+                ref background,
+                x0: Some(0),
+                y0: Some(1),
+                x1: Some(2),
+                y1: Some(3),
+            }) if color == "-" && background.as_deref() == Some("H2")
+        ));
+
+        let single = serde_json::from_value::<OutlineRequest>(serde_json::json!({
+            "color": "纯黑", "tolerance": 2
+        }))
+        .unwrap_err()
+        .to_string();
+        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "outline", "color": "纯黑", "tolerance": 2
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(single.contains("unknown field"), "{single}");
+        assert_eq!(batch, single);
+
+        let schema = serde_json::to_value(schemars::schema_for!(OutlineRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let connectivity = &schema["properties"]["connectivity"];
+        assert_eq!(connectivity["type"], "integer", "{connectivity}");
+        assert_eq!(
+            connectivity["enum"],
+            serde_json::json!([4, 8]),
+            "{connectivity}"
+        );
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .map(|item| item.as_str().expect("required name"))
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["color"], "{schema}");
+        for name in [
+            "color",
+            "connectivity",
+            "background",
+            "x0",
+            "y0",
+            "x1",
+            "y1",
+        ] {
+            let field = &schema["properties"][name];
+            let description = field["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{name}: {field}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{name}: {description}"
+            );
+        }
+        let color = schema["properties"]["color"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(color.contains("`-` 清为空格"), "{color}");
+        assert!(color.contains("不是 H2 白豆"), "{color}");
+        let background = schema["properties"]["background"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(background.contains("外部底色"), "{background}");
+    }
+
     /// Locks the measured serde behaviour that makes struct reuse safe:
     /// (1) an unknown field in a newtype payload is strictly rejected even
     /// though the enum-level `deny_unknown_fields` does not reach newtype
@@ -1959,7 +2245,7 @@ mod tests {
     fn draw_batch_schema_describes_every_operation_field() {
         let schema = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
         let variants = schema["oneOf"].as_array().expect("oneOf variants");
-        assert_eq!(variants.len(), 14, "{schema}");
+        assert_eq!(variants.len(), 16, "{schema}");
         let mut tags = Vec::new();
         for variant in variants {
             let description = variant["description"].as_str().unwrap_or_default();
@@ -1988,6 +2274,8 @@ mod tests {
                 "flood_fill",
                 "grid",
                 "line",
+                "mirror",
+                "outline",
                 "pixels",
                 "polygon",
                 "rect",
@@ -2100,6 +2388,50 @@ mod tests {
         assert_eq!(
             rounded_fields,
             ["brush", "color", "fill", "radius", "x0", "x1", "y0", "y1"]
+        );
+        // #69 (T6): the `mirror` payload is frozen to the mirror-copy contract —
+        // the axis, the half-integer center, `skip_empty` and the optional
+        // source region — and `outline` to the ring contract — the color, the
+        // connectivity, the background target and the optional scan region.
+        let mirror = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "mirror")
+            .expect("mirror variant");
+        let mut mirror_fields: Vec<&str> = mirror["properties"]
+            .as_object()
+            .expect("mirror properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        mirror_fields.sort_unstable();
+        assert_eq!(
+            mirror_fields,
+            ["axis", "center", "skip_empty", "x0", "x1", "y0", "y1"]
+        );
+        let outline = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "outline")
+            .expect("outline variant");
+        let mut outline_fields: Vec<&str> = outline["properties"]
+            .as_object()
+            .expect("outline properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        outline_fields.sort_unstable();
+        assert_eq!(
+            outline_fields,
+            [
+                "background",
+                "color",
+                "connectivity",
+                "x0",
+                "x1",
+                "y0",
+                "y1"
+            ]
         );
     }
 

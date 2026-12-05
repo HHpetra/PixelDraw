@@ -19,9 +19,9 @@ use crate::schema::{
     Background, CreateCanvasRequest, DrawBatchRequest, DrawCircleRequest, DrawCurveRequest,
     DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawOp, DrawPixelsRequest,
     DrawRectRequest, DrawTriangleRequest, ExportOutput, FloodFillRequest, GridRequest,
-    ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, ParsedPixels, PolygonRequest, PreviewMode,
-    RegionRequest, ReplaceColorRequest, ReturnPreview, RoundedRectRequest, SaveImageRequest,
-    UndoRequest, check_grid_budget, parse_batch_pixels,
+    ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, MirrorRequest, OutlineRequest,
+    ParsedPixels, PolygonRequest, PreviewMode, RegionRequest, ReplaceColorRequest, ReturnPreview,
+    RoundedRectRequest, SaveImageRequest, UndoRequest, check_grid_budget, parse_batch_pixels,
 };
 
 #[derive(Clone)]
@@ -42,7 +42,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "创建指定尺寸的像素图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明，不计豆数）。可选 background_color 为当前色表的中文名或 MARD 色号：整张铺该色豆；省略时与只传 background 相同。background 为 empty 时不能同时传 background_color。宽和高必须在 1 到 128 之间。(0,0) 为左上角。palette 为色表模式：\"24\"、\"144\" 或 \"221\"，默认 \"221\"。色表在创建时锁定，绘制中途不可更改；要换色表请重新 create_canvas（会覆盖当前图纸）。颜色非法时不创建、不覆盖已有图纸。可选 ops 携带初始绘制（与 draw_batch 的 ops 同构、含 grid 字符点阵、polygon 多边形与 rounded_rect 圆角矩形在内的 14 种操作，1 到 1024 步、按顺序原子执行；任一步非法则整次失败，不覆盖已有图纸与历史），成功后初始 ops 就是初始画面、undo 从 0 步开始。polygon 用 points（3 到 1024 个 [x, y] 顶点，末点到首点自动闭合）画任意多边形：fill=true 按格心奇偶规则填充内部、fill=false 沿顶点连线首尾闭合描边（描边可用 brush），color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称，fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush），color 可用 - 清为空格（不是 H2 白豆）。可选 preview 取 pixel（8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）；带 ops 时省略默认 pixel，未传 ops 且省略时只返回文本。创建后用 draw_batch 作画，画错可用 undo 撤回；带 ops 的成功文本内含画布摘要。",
+        description = "创建指定尺寸的像素图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明，不计豆数）。可选 background_color 为当前色表的中文名或 MARD 色号：整张铺该色豆；省略时与只传 background 相同。background 为 empty 时不能同时传 background_color。宽和高必须在 1 到 128 之间。(0,0) 为左上角。palette 为色表模式：\"24\"、\"144\" 或 \"221\"，默认 \"221\"。色表在创建时锁定，绘制中途不可更改；要换色表请重新 create_canvas（会覆盖当前图纸）。颜色非法时不创建、不覆盖已有图纸。可选 ops 携带初始绘制（与 draw_batch 的 ops 同构、含 grid 字符点阵、polygon 多边形、rounded_rect 圆角矩形、mirror 镜像复制与 outline 自动外轮廓在内的 16 种操作，1 到 1024 步、按顺序原子执行；任一步非法则整次失败，不覆盖已有图纸与历史），成功后初始 ops 就是初始画面、undo 从 0 步开始。polygon 用 points（3 到 1024 个 [x, y] 顶点，末点到首点自动闭合）画任意多边形：fill=true 按格心奇偶规则填充内部、fill=false 沿顶点连线首尾闭合描边（描边可用 brush），color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称，fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush），color 可用 - 清为空格（不是 H2 白豆）。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 取 horizontal（沿垂直中轴左右镜像复制）或 vertical（沿水平中轴上下镜像复制）；center 为 0.5 的整数倍中轴（如 15.0 或 15.5），省略默认几何中心 (width-1)/2.0 / (height-1)/2.0、奇偶宽高都对齐；可选源区域 x0/y0/x1/y1 必须 4 个全给或全省略；skip_empty 默认 true 不拿源空格覆盖目标已有格子。outline 自动外轮廓描边：connectivity 取 4（默认）或 8，background 指定视为外部底色的格（默认 - 空格，白豆底传 H2），对等于 background 且紧邻主体的格子改写为 color，操作前快照只包 1 格宽、绝不连锁蔓延；color 可用 - 清为空格（不是 H2 白豆）。可选 preview 取 pixel（8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）；带 ops 时省略默认 pixel，未传 ops 且省略时只返回文本。创建后用 draw_batch 作画，画错可用 undo 撤回；带 ops 的成功文本内含画布摘要。",
         annotations(
             title = "新建像素图纸",
             read_only_hint = false,
@@ -258,7 +258,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "批量绘制：多笔有序操作一次提交、原子执行，只返回最终一张预览。适合多笔绘制：需要多笔时一次画完，避免拆成多次调用打乱顺序。ops 数组按顺序执行，每项用 type 区分 14 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region（字段见各操作的 Schema 说明；grid 为字符点阵操作，与 preview 的 grid 网格预览模式互不相干）。任一步非法则整批拒绝且画布不变；成功时整批只记一次 undo。执行前预校验并聚合报错：一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。可选 preview 取 pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。成功文本内含画布摘要：宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数（空格不计）与按色表顺序的 code: count 列表。最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点；单个 grid 展开前（行数×列数）不超过 16384 格、单批所有 grid 的非跳过单元（非 . 字符）总数不超过 65536，超出时执行前整批拒绝。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号，用 - 清为空格，不是 H2 白豆）；大面积再用图元。矩形、圆角矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边用 brush=1|2|4|8 控制线宽（向右下扩展 N×N，坐标不必对齐网格），填充与 flood_fill 忽略 brush；pixels 的粗笔刷同样从落点向右下涂满 N×N 并裁剪到画布，不要求网格对齐。8 个图元 line/rect/triangle/circle/ellipse/diamond/curve/polygon 的 color 可用 - 挖空为空格（不是 H2 白豆）。它们的坐标（curve 的全部路径点与 polygon 的全部顶点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。circle 用左上角 (x, y) 与直径 diameter；ellipse 用左上角 (x, y)、宽 width、高 height；diamond 用左上角 (x, y) 与外接矩形宽 width、高 height（三者的尺寸均为 ≥1 的整数，超过 512 按 512；ellipse 宽高相等时与同直径的圆逐格相同；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形。grid 用多行字符点阵一次画出图案（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到当前色表的规范化色号或 -；- 清为空格（不是 H2 白豆），. 固定跳过不覆盖已有格子；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行剔除后的列数必须一致，空行、行宽不一致或未知字符会报错并指明 1 基行列位置。x、y 为左上角（有界有符号整数 -128..=256，负坐标与右下越界自动裁剪出贴边图形）；可选 scale 为 1 到 8 的逐格放大倍数（默认 1，每格铺成 scale×scale 实心方块），可选 flip_x、flip_y 先于 scale 做左右/上下翻转；legend 的键必须恰好单个字符，不得重定义 .、- 或空白字符。polygon 用 points（3 到 1024 个 [x, y] 顶点，末点到首点自动闭合，顶点坐标同为有界有符号整数 -128..=256）画任意多边形：fill=true 在垂直包围盒内按格心 (x+0.5, y+0.5) 做确定性奇偶（even-odd）扫描线填充，水平边、重复顶点与首尾闭合边都不会重复计数；fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边，退化共线多边形也可正确画出，描边用 brush=1|2|4|8 向右下扩展 N×N 并裁剪、填充忽略 brush；polygon 的 color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）；rounded_rect 的 color 可用 - 清为空格（不是 H2 白豆）。flood_fill 从种子点四连通替换同色号区域。replace_color 换色有两种互斥写法：from 与 to 成对给定（把 from 的格子全部改写为 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、A→B 与 B→C 不串色，多个键解析为同一源却映射不同新值按冲突拒绝）；可选含端点区域 x0/y0/x1/y1（4 个坐标全给或全省略，反序归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 二选一），源区域端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空时产生非阻塞警告且不改画布。颜色用当前色表的中文名或 MARD 色号；完整色表调用 list_colors。严格拒绝未知字段。",
+        description = "批量绘制：多笔有序操作一次提交、原子执行，只返回最终一张预览。适合多笔绘制：需要多笔时一次画完，避免拆成多次调用打乱顺序。ops 数组按顺序执行，每项用 type 区分 16 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline（字段见各操作的 Schema 说明；grid 为字符点阵操作，与 preview 的 grid 网格预览模式互不相干）。任一步非法则整批拒绝且画布不变；成功时整批只记一次 undo。执行前预校验并聚合报错：一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。可选 preview 取 pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。成功文本内含画布摘要：宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数（空格不计）与按色表顺序的 code: count 列表。最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点；单个 grid 展开前（行数×列数）不超过 16384 格、单批所有 grid 的非跳过单元（非 . 字符）总数不超过 65536，超出时执行前整批拒绝。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号，用 - 清为空格，不是 H2 白豆）；大面积再用图元。矩形、圆角矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边用 brush=1|2|4|8 控制线宽（向右下扩展 N×N，坐标不必对齐网格），填充与 flood_fill 忽略 brush；pixels 的粗笔刷同样从落点向右下涂满 N×N 并裁剪到画布，不要求网格对齐。8 个图元 line/rect/triangle/circle/ellipse/diamond/curve/polygon 的 color 可用 - 挖空为空格（不是 H2 白豆）。它们的坐标（curve 的全部路径点与 polygon 的全部顶点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。circle 用左上角 (x, y) 与直径 diameter；ellipse 用左上角 (x, y)、宽 width、高 height；diamond 用左上角 (x, y) 与外接矩形宽 width、高 height（三者的尺寸均为 ≥1 的整数，超过 512 按 512；ellipse 宽高相等时与同直径的圆逐格相同；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形。grid 用多行字符点阵一次画出图案（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到当前色表的规范化色号或 -；- 清为空格（不是 H2 白豆），. 固定跳过不覆盖已有格子；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行剔除后的列数必须一致，空行、行宽不一致或未知字符会报错并指明 1 基行列位置。x、y 为左上角（有界有符号整数 -128..=256，负坐标与右下越界自动裁剪出贴边图形）；可选 scale 为 1 到 8 的逐格放大倍数（默认 1，每格铺成 scale×scale 实心方块），可选 flip_x、flip_y 先于 scale 做左右/上下翻转；legend 的键必须恰好单个字符，不得重定义 .、- 或空白字符。polygon 用 points（3 到 1024 个 [x, y] 顶点，末点到首点自动闭合，顶点坐标同为有界有符号整数 -128..=256）画任意多边形：fill=true 在垂直包围盒内按格心 (x+0.5, y+0.5) 做确定性奇偶（even-odd）扫描线填充，水平边、重复顶点与首尾闭合边都不会重复计数；fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边，退化共线多边形也可正确画出，描边用 brush=1|2|4|8 向右下扩展 N×N 并裁剪、填充忽略 brush；polygon 的 color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）；rounded_rect 的 color 可用 - 清为空格（不是 H2 白豆）。flood_fill 从种子点四连通替换同色号区域。replace_color 换色有两种互斥写法：from 与 to 成对给定（把 from 的格子全部改写为 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、A→B 与 B→C 不串色，多个键解析为同一源却映射不同新值按冲突拒绝）；可选含端点区域 x0/y0/x1/y1（4 个坐标全给或全省略，反序归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 二选一），源区域端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空时产生非阻塞警告且不改画布。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 取 horizontal（沿垂直中轴左右镜像复制）或 vertical（沿水平中轴上下镜像复制），忽略首尾空白、大小写不敏感；center 为 0.5 的整数倍中轴（如 15.0 或 15.5），省略默认几何中心 (width-1)/2.0 / (height-1)/2.0、奇偶宽高都对齐，设 center2=round(center*2) 后源格 (sx,sy) 映射到 (center2-sx, sy) 或 (sx, center2-sy)、越出画布裁剪；可选源区域 x0/y0/x1/y1 必须 4 个全给或全省略（含端点、反序归一化、端点越界整次拒绝），省略取 sx <= floor(center) 的左半或上半；skip_empty 默认 true 不拿源空格覆盖目标已有格子、false 目标整块覆盖，源与目标重叠时先快照源区域再写目标；结果无变化不写画布、不记 undo，镜像目标全裁出画布时按全裁空警告提示。outline 自动外轮廓描边：connectivity 取 4（默认）或 8（含对角），background 指定视为外部底色的格目标（默认 - 空格，白豆底传 H2）；对扫描范围（可选区域 x0/y0/x1/y1 全给或全省略，省略整图）内等于 background 且 4/8 邻域内至少 1 格不等于 background 的格子改写为 color，操作前快照只包 1 格宽、绝不连锁蔓延（区域外的主体也算邻居）；color 与 background 相同或 0 格改写时不写画布、不记 undo；color 可用 - 清为空格（不是 H2 白豆）。颜色用当前色表的中文名或 MARD 色号；完整色表调用 list_colors。严格拒绝未知字段。",
         annotations(
             title = "批量有序绘制",
             read_only_hint = false,
@@ -451,7 +451,7 @@ impl ServerHandler for PixelDraw {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "PixelDraw：用强约束像素指令绘图，不要直接文生图。共 5 个工具。流程：create_canvas(width, height, palette?, background?, background_color?, ops?, preview?) 建图并锁定色表（ops 可带初始绘制，与 draw_batch 的 ops 同构、按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸；初始 ops 就是初始画面，undo 从 0 步开始；preview 取 pixel/grid/none，带 ops 时默认 pixel，未传 ops 且省略时只回文本）→ draw_batch 多笔一次提交作画（ops 有序数组，原子执行；preview 可选 pixel（默认）/grid/none，成功文本内含画布摘要；多笔请合并进一次调用，禁止并行调用多个工具，会打乱顺序）→ 看 8 倍预览继续修改调整（画错用 undo 撤回）→ save_image 保存。需要查色时用 list_colors（可按 series 过滤色系）。draw_batch 的 ops 用 type 区分 14 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region（grid 为字符点阵操作，与 preview 的 grid 网格预览模式互不相干）。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号；用 - 清为空格，不是 H2 白豆），大面积再用图元；9 个几何图元的 color 同样可用 - 挖空为空格。矩形、圆角矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N 并裁剪；pixels 的粗笔刷同样向右下扩展 N×N 并裁剪到画布，不要求网格对齐）。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y)、宽 width 与高 height，diamond 用左上角 (x,y) 与外接矩形宽 width、高 height（尺寸均为 ≥1 的整数，超过 512 按 512；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，fill=false 取该填充的 1 格轮廓；diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形）。9 个图元 line/rect/rounded_rect/triangle/circle/ellipse/diamond/curve/polygon 的坐标（curve 的全部路径点与 polygon 的全部顶点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点。polygon 用 points 画任意多边形：3 到 1024 个 [x, y] 顶点，末点到首点自动闭合；fill=true 在垂直包围盒内按格心 (x+0.5, y+0.5) 做确定性奇偶（even-odd）扫描线填充，水平边、重复顶点与首尾闭合边不会重复计数；fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边，退化共线多边形也可正确画出；描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush；polygon 的 color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）；rounded_rect 的 color 可用 - 清为空格（不是 H2 白豆）。grid 用多行字符点阵一次画出图案（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到当前色表的规范化色号或 -；- 清为空格（不是 H2 白豆），. 固定跳过不覆盖已有格子；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行列数必须一致，空行、行宽不一致或未知字符会报错并指明 1 基行列位置。x、y 为左上角（有界有符号整数 -128..=256，负坐标与右下越界自动裁剪）；可选 scale 为 1 到 8 的逐格放大倍数（默认 1，每格铺成 scale×scale 实心方块），可选 flip_x、flip_y 先于 scale 做左右/上下翻转；legend 的键必须恰好单个字符，不得重定义 .、- 或空白字符。flood_fill 从种子点四连通替换同色号区域。replace_color 无状态换色有两种互斥写法：from 与 to 成对给定（把 from 在整张图纸或可选含端点区域 (x0,y0)-(x1,y1)（4 个坐标全给或全省略，反序归一化）内全部改成 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、不串色，同源不同目标按冲突拒绝）；恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域到 dx/dy 或 tx/ty 指定的位置（两组寻址只能给一组），源端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空产生非阻塞警告且不改画布。所有操作严格拒绝未知字段；颜色非法、坐标超出 -128..=256 范围时整批拒绝、画布不变；执行前预校验并聚合报错，一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。draw_batch 最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；单个 grid 展开前（行数×列数）不超过 16384 格、单批所有 grid 的非跳过单元（非 . 字符）总数不超过 65536，超出时同样执行前整批拒绝。每次成功的 draw_batch 记一步 undo，create_canvas 清空历史，undo 历史最多保留 16 步且撤回后无法再恢复；undo({ steps? }) 撤回最近步骤（默认 1，0 报错）。颜色只用当前锁定色表的中文名或 MARD 色号；完整色表用 list_colors（每行「中文名 色号 #RRGGBB」，series 取 A、B、C、D、E、F、G、H、M）。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both，不覆盖已有文件；return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（output 为 pattern 或 both 时也不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。tools/list 的 JSON Schema 带枚举/范围/长度约束，各工具带标准 MCP Tool Annotations。",
+                "PixelDraw：用强约束像素指令绘图，不要直接文生图。共 5 个工具。流程：create_canvas(width, height, palette?, background?, background_color?, ops?, preview?) 建图并锁定色表（ops 可带初始绘制，与 draw_batch 的 ops 同构、按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸；初始 ops 就是初始画面，undo 从 0 步开始；preview 取 pixel/grid/none，带 ops 时默认 pixel，未传 ops 且省略时只回文本）→ draw_batch 多笔一次提交作画（ops 有序数组，原子执行；preview 可选 pixel（默认）/grid/none，成功文本内含画布摘要；多笔请合并进一次调用，禁止并行调用多个工具，会打乱顺序）→ 看 8 倍预览继续修改调整（画错用 undo 撤回）→ save_image 保存。需要查色时用 list_colors（可按 series 过滤色系）。draw_batch 的 ops 用 type 区分 16 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline（grid 为字符点阵操作，与 preview 的 grid 网格预览模式互不相干）。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号；用 - 清为空格，不是 H2 白豆），大面积再用图元；9 个几何图元的 color 同样可用 - 挖空为空格。矩形、圆角矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N 并裁剪；pixels 的粗笔刷同样向右下扩展 N×N 并裁剪到画布，不要求网格对齐）。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y)、宽 width 与高 height，diamond 用左上角 (x,y) 与外接矩形宽 width、高 height（尺寸均为 ≥1 的整数，超过 512 按 512；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，fill=false 取该填充的 1 格轮廓；diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形）。9 个图元 line/rect/rounded_rect/triangle/circle/ellipse/diamond/curve/polygon 的坐标（curve 的全部路径点与 polygon 的全部顶点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点。polygon 用 points 画任意多边形：3 到 1024 个 [x, y] 顶点，末点到首点自动闭合；fill=true 在垂直包围盒内按格心 (x+0.5, y+0.5) 做确定性奇偶（even-odd）扫描线填充，水平边、重复顶点与首尾闭合边不会重复计数；fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边，退化共线多边形也可正确画出；描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush；polygon 的 color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）；rounded_rect 的 color 可用 - 清为空格（不是 H2 白豆）。grid 用多行字符点阵一次画出图案（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到当前色表的规范化色号或 -；- 清为空格（不是 H2 白豆），. 固定跳过不覆盖已有格子；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行列数必须一致，空行、行宽不一致或未知字符会报错并指明 1 基行列位置。x、y 为左上角（有界有符号整数 -128..=256，负坐标与右下越界自动裁剪）；可选 scale 为 1 到 8 的逐格放大倍数（默认 1，每格铺成 scale×scale 实心方块），可选 flip_x、flip_y 先于 scale 做左右/上下翻转；legend 的键必须恰好单个字符，不得重定义 .、- 或空白字符。flood_fill 从种子点四连通替换同色号区域。replace_color 无状态换色有两种互斥写法：from 与 to 成对给定（把 from 在整张图纸或可选含端点区域 (x0,y0)-(x1,y1)（4 个坐标全给或全省略，反序归一化）内全部改成 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、不串色，同源不同目标按冲突拒绝）；恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域到 dx/dy 或 tx/ty 指定的位置（两组寻址只能给一组），源端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空产生非阻塞警告且不改画布。所有操作严格拒绝未知字段；颜色非法、坐标超出 -128..=256 范围时整批拒绝、画布不变；执行前预校验并聚合报错，一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。draw_batch 最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；单个 grid 展开前（行数×列数）不超过 16384 格、单批所有 grid 的非跳过单元（非 . 字符）总数不超过 65536，超出时同样执行前整批拒绝。每次成功的 draw_batch 记一步 undo，create_canvas 清空历史，undo 历史最多保留 16 步且撤回后无法再恢复；undo({ steps? }) 撤回最近步骤（默认 1，0 报错）。颜色只用当前锁定色表的中文名或 MARD 色号；完整色表用 list_colors（每行「中文名 色号 #RRGGBB」，series 取 A、B、C、D、E、F、G、H、M）。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both，不覆盖已有文件；return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（output 为 pattern 或 both 时也不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 取 horizontal/vertical（大小写不敏感、忽略首尾空白），center 为 0.5 的整数倍中轴、省略默认几何中心，skip_empty 默认 true 不拿源空格覆盖目标已有格子。outline 自动外轮廓描边：connectivity 取 4（默认）或 8，background 指定视为外部底色的格（默认 - 空格，白豆底传 H2），对等于 background 且紧邻主体的格子改写为 color，操作前快照只包 1 格宽、绝不连锁蔓延；color 可用 - 清为空格（不是 H2 白豆）。tools/list 的 JSON Schema 带枚举/范围/长度约束，各工具带标准 MCP Tool Annotations。",
             )
     }
 }
@@ -484,10 +484,10 @@ fn prepare_ops(ops: &[DrawOp]) -> Result<Vec<Option<ParsedPixels>>, String> {
 /// A step whose legal parameters clip down to zero canvas cells is not an
 /// error: it writes nothing and the batch result warns about it. The
 /// non-clipping ops keep their own no-change semantics (flood_fill /
-/// replace_color record nothing when nothing matches).
+/// replace_color / outline record nothing when nothing matches).
 fn clip_warned_op_name(op: &DrawOp) -> Option<&'static str> {
     match op {
-        DrawOp::FloodFill(_) | DrawOp::ReplaceColor(_) => None,
+        DrawOp::FloodFill(_) | DrawOp::ReplaceColor(_) | DrawOp::Outline(_) => None,
         _ => Some(op_name(op)),
     }
 }
@@ -508,6 +508,8 @@ fn op_name(op: &DrawOp) -> &'static str {
         DrawOp::FloodFill(_) => "flood_fill",
         DrawOp::ReplaceColor(_) => "replace_color",
         DrawOp::CopyRegion(_) => "copy_region",
+        DrawOp::Mirror(_) => "mirror",
+        DrawOp::Outline(_) => "outline",
         DrawOp::Pixels(_) => "pixels",
     }
 }
@@ -791,6 +793,47 @@ fn apply_draw_op(
                 written: outcome.written,
                 clipped_empty: outcome.dest_clipped_empty,
             }),
+        DrawOp::Mirror(MirrorRequest {
+            x0,
+            y0,
+            x1,
+            y1,
+            axis,
+            center,
+            skip_empty,
+        }) => canvas
+            .mirror_region(
+                axis,
+                *x0,
+                *y0,
+                *x1,
+                *y1,
+                *center,
+                skip_empty.unwrap_or(true),
+            )
+            .map(|outcome| StepOutcome {
+                written: outcome.written,
+                clipped_empty: outcome.dest_clipped_empty,
+            }),
+        DrawOp::Outline(OutlineRequest {
+            color,
+            connectivity,
+            background,
+            x0,
+            y0,
+            x1,
+            y1,
+        }) => canvas
+            .outline_region(
+                color,
+                *connectivity,
+                background.as_deref(),
+                *x0,
+                *y0,
+                *x1,
+                *y1,
+            )
+            .map(|outcome| StepOutcome::quiet(outcome.written)),
         DrawOp::Pixels(DrawPixelsRequest { brush, .. }) => {
             // `draw_batch` parses every payload once before the first op runs
             // and always hands the matching outcome in, so there is no second
@@ -1598,6 +1641,205 @@ mod tests {
         assert_eq!(
             server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
             1
+        );
+    }
+
+    /// #69 (T6): over the handler surface `mirror` follows `copy_region`'s
+    /// accounting — only a mirror whose whole mirrored target clips out of the
+    /// canvas joins the non-blocking warning list, while one that changes
+    /// nothing stays quiet and records no undo — and `outline` follows
+    /// `replace_color`'s quiet semantics: a zero-change ring never warns.
+    /// Illegal mirror/outline parameters land in the aggregated batch error at
+    /// their 1-based step numbers and leave canvas and history untouched, and
+    /// `create_canvas` initial ops accept both operations.
+    #[tokio::test]
+    async fn mirror_and_outline_steps_keep_the_copy_and_replace_accounting() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+
+        // Step 2's mirror target clips fully out of the canvas (center 0.0 maps
+        // column 2 to -2): warning. Step 3's outline finds no empty cell to ring
+        // on the white canvas: quiet zero change. Only the pixels step writes.
+        let warned = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "0 0 纯黑".into(),
+                        brush: None,
+                    }),
+                    DrawOp::Mirror(MirrorRequest {
+                        x0: Some(2),
+                        y0: Some(0),
+                        x1: Some(2),
+                        y1: Some(3),
+                        axis: "horizontal".into(),
+                        center: Some(0.0),
+                        skip_empty: None,
+                    }),
+                    DrawOp::Outline(OutlineRequest {
+                        color: "纯黑".into(),
+                        connectivity: None,
+                        background: None,
+                        x0: None,
+                        y0: None,
+                        x1: None,
+                        y1: None,
+                    }),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(warned.is_error, Some(true), "{warned:?}");
+        let text = tool_text(&warned);
+        assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+        assert!(text.contains("第 2 步（mirror）"), "{text}");
+        assert!(!text.contains("第 3 步"), "{text}");
+        assert!(text.contains("可撤回 1 步"), "{text}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
+
+        // A batch whose mirror maps a single source column onto itself and whose
+        // outline finds nothing to ring both change nothing: success without
+        // warnings and no undo step.
+        let quiet = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    DrawOp::Mirror(MirrorRequest {
+                        x0: Some(3),
+                        y0: Some(0),
+                        x1: Some(3),
+                        y1: Some(3),
+                        axis: "horizontal".into(),
+                        center: Some(3.0),
+                        skip_empty: Some(false),
+                    }),
+                    DrawOp::Outline(OutlineRequest {
+                        color: "纯黑".into(),
+                        connectivity: None,
+                        background: None,
+                        x0: None,
+                        y0: None,
+                        x1: None,
+                        y1: None,
+                    }),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(quiet.is_error, Some(true), "{quiet:?}");
+        let text = tool_text(&quiet);
+        assert!(!text.contains("非阻塞警告"), "{text}");
+        assert!(text.contains("可撤回 1 步"), "{text}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
+
+        // Illegal mirror and outline parameters aggregate at their step numbers.
+        let rejected = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    DrawOp::Mirror(MirrorRequest {
+                        x0: None,
+                        y0: None,
+                        x1: None,
+                        y1: None,
+                        axis: "diagonal".into(),
+                        center: None,
+                        skip_empty: None,
+                    }),
+                    DrawOp::Outline(OutlineRequest {
+                        color: "纯黑".into(),
+                        connectivity: Some(5),
+                        background: None,
+                        x0: None,
+                        y0: None,
+                        x1: None,
+                        y1: None,
+                    }),
+                    DrawOp::Mirror(MirrorRequest {
+                        x0: None,
+                        y0: None,
+                        x1: None,
+                        y1: None,
+                        axis: "vertical".into(),
+                        center: Some(0.25),
+                        skip_empty: None,
+                    }),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true), "{rejected:?}");
+        let text = tool_text(&rejected);
+        assert!(
+            text.contains("批量预校验未通过，整批已拒绝，画布与 undo 历史不变："),
+            "{text}"
+        );
+        assert!(text.contains("- 第 1 步（mirror）："), "{text}");
+        assert!(
+            text.contains("axis 只能是 horizontal 或 vertical"),
+            "{text}"
+        );
+        assert!(text.contains("- 第 2 步（outline）："), "{text}");
+        assert!(text.contains("connectivity 只能是 4 或 8"), "{text}");
+        assert!(text.contains("- 第 3 步（mirror）："), "{text}");
+        assert!(text.contains("0.5 的整数倍"), "{text}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
+
+        // `create_canvas` initial ops accept both operations: the 5-wide empty
+        // canvas stamps (0,0), mirrors it to (4,0) at center 2.0 and rings both
+        // with an 8-connected outline — the initial picture is no undo step.
+        let created = server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                ops: Some(vec![
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "0 0 正红".into(),
+                        brush: None,
+                    }),
+                    DrawOp::Mirror(MirrorRequest {
+                        x0: None,
+                        y0: None,
+                        x1: None,
+                        y1: None,
+                        axis: "horizontal".into(),
+                        center: Some(2.0),
+                        skip_empty: None,
+                    }),
+                    DrawOp::Outline(OutlineRequest {
+                        color: "纯黑".into(),
+                        connectivity: Some(8),
+                        background: None,
+                        x0: None,
+                        y0: None,
+                        x1: None,
+                        y1: None,
+                    }),
+                ]),
+                preview: Some(PreviewMode::None),
+                background: Background::Empty,
+                background_color: None,
+                width: 5,
+                height: 1,
+                palette: Some("24".into()),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(created.is_error, Some(true), "{created:?}");
+        let text = tool_text(&created);
+        assert!(text.contains("可撤回 0 步"), "{text}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
+            [Some("F2"), Some("H7"), None, Some("H7"), Some("F2")]
         );
     }
 
