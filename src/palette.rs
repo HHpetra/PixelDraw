@@ -341,6 +341,75 @@ pub fn resolve_index(mode: PaletteMode, input: &str) -> Option<(usize, &'static 
         .find(|(_, color)| color.name == input || color.code.eq_ignore_ascii_case(input))
 }
 
+/// Upper bound on one [`suggest_colors`] answer.
+pub(crate) const MAX_SUGGESTIONS: usize = 5;
+
+/// Closest locked-palette candidates for an unknown color input, each formatted
+/// `中文名(色号)`.
+///
+/// The lookup never leaves `mode.colors()`: a candidate is always a color of
+/// the palette locked at canvas creation time. Matching runs in priority
+/// order — an ASCII-case-insensitive MARD code prefix first, then the input as
+/// a substring of the Chinese name, then a simple edit distance against the
+/// name and the code — and the matches of the first tier that hit keep palette
+/// order (the distance tier keeps it on ties), so the suggestion list is
+/// stable across calls and carries at most [`MAX_SUGGESTIONS`] entries.
+pub fn suggest_colors(mode: PaletteMode, input: &str) -> Vec<String> {
+    let upper = input.to_ascii_uppercase();
+    let prefix: Vec<&Color> = mode
+        .colors()
+        .iter()
+        .filter(|color| color.code.to_ascii_uppercase().starts_with(&upper))
+        .collect();
+    let substring: Vec<&Color> = mode
+        .colors()
+        .iter()
+        .filter(|color| color.name.contains(input))
+        .collect();
+    let mut distant: Vec<(usize, &Color)> = mode
+        .colors()
+        .iter()
+        .map(|color| {
+            let distance = edit_distance(input, color.name).min(edit_distance(
+                &upper,
+                &color.code.to_ascii_uppercase(),
+            ));
+            (distance, color)
+        })
+        .collect();
+    distant.sort_by_key(|(distance, _)| *distance);
+    let tier: Vec<&Color> = if !prefix.is_empty() {
+        prefix
+    } else if !substring.is_empty() {
+        substring
+    } else {
+        distant.iter().map(|&(_, color)| color).collect()
+    };
+    tier.iter()
+        .take(MAX_SUGGESTIONS)
+        .map(|color| format!("{}({})", color.name, color.code))
+        .collect()
+}
+
+/// Simple Levenshtein edit distance over characters (insert, delete,
+/// substitute), used only to rank color suggestions.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0usize; right.len() + 1];
+    for (i, &l) in left.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, &r) in right.iter().enumerate() {
+            current[j + 1] = (previous[j] + usize::from(l != r))
+                .min(previous[j + 1] + 1)
+                .min(current[j] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
+}
+
 /// MARD series letters accepted by `format_list`'s `series` filter, in listing
 /// order.
 const SERIES: &[char] = &['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'M'];
@@ -716,6 +785,51 @@ mod tests {
             );
         }
         assert!(format_list(PaletteMode::Colors221, None).is_ok());
+    }
+
+    /// #61 (T6): an unknown input that looks like the start of a MARD code is
+    /// answered with the locked palette's code-prefix matches in palette order,
+    /// each formatted `中文名(色号)`, and the prefix match ignores ASCII case.
+    /// The 24 palette's whole F series is the hand-checked expectation from the
+    /// AGENTS.md 221 table (F5 中国红, F2 正红, F11 深棕) in `COLORS_24` order.
+    #[test]
+    fn suggest_colors_prefers_case_insensitive_mard_code_prefixes() {
+        assert_eq!(
+            suggest_colors(PaletteMode::Colors24, "f").join("、"),
+            "中国红(F5)、正红(F2)、深棕(F11)"
+        );
+        assert_eq!(
+            suggest_colors(PaletteMode::Colors24, "F").join("、"),
+            "中国红(F5)、正红(F2)、深棕(F11)"
+        );
+    }
+
+    /// #61 (T6): when no code prefix matches, a Chinese-name substring does:
+    /// the input may be a fragment of the name (or carry one), and the first
+    /// five matches of the 221 palette in table order are the hand-checked
+    /// expectation from the AGENTS.md 221 table (朱红 A14, 品红 D13, 紫红 D21,
+    /// 粉红 E2, 洋红 E5 are the first five names carrying 「红」).
+    #[test]
+    fn suggest_colors_matches_chinese_name_substrings() {
+        assert_eq!(
+            suggest_colors(PaletteMode::Colors221, "红").join("、"),
+            "朱红(A14)、品红(D13)、紫红(D21)、粉红(E2)、洋红(E5)"
+        );
+    }
+
+    /// #61 (T6): with neither a code prefix nor a name substring match the
+    /// candidates fall back to a simple edit distance against the Chinese name
+    /// and the MARD code, padded out to at least three entries. The
+    /// hand-checked top of the list is 正红(F2): 「正缸」 is exactly one
+    /// substitution away from 「正红」 and nothing in the 24 palette is closer.
+    #[test]
+    fn suggest_colors_falls_back_to_a_simple_edit_distance() {
+        let suggestions = suggest_colors(PaletteMode::Colors24, "正缸");
+        assert_eq!(suggestions.first().map(String::as_str), Some("正红(F2)"));
+        assert!(
+            (3..=MAX_SUGGESTIONS).contains(&suggestions.len()),
+            "{suggestions:?}"
+        );
     }
 
     #[test]
