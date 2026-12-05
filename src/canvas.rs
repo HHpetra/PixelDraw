@@ -923,9 +923,17 @@ impl Canvas {
         let width = self.width as usize;
         let x = (index % width) as i32;
         let y = (index / width) as i32;
+        // A nested `both` scope can replay its children into a capture log that
+        // grows without bound. Past twice the canvas area, collapse the log to
+        // the last write of every cell: only those can decide the final
+        // picture, so the replay result cannot change.
+        let write_limit = 2 * self.cells.len();
         for frame in &mut self.symmetry {
             frame.writes.push((x, y, cell));
             frame.touched.insert((x, y));
+            if frame.writes.len() > write_limit {
+                compact_symmetry_writes(&mut frame.writes);
+            }
         }
     }
 
@@ -2312,39 +2320,59 @@ impl Canvas {
     /// `symmetry` scope onto its symmetric position(s).
     ///
     /// The captured writes replay in write order, so a later write wins at
-    /// overlapping targets exactly like the children's own writes; a target
-    /// equal to its source (the axis line cell) is skipped — that cell was
-    /// written exactly once already — and targets outside the canvas clip
-    /// away. The mirror writes are ordinary writes: a nested outer scope
-    /// captures them in turn.
+    /// overlapping targets exactly like the children's own writes. Each write
+    /// replays its **whole** orbit — the source cell included, not only the
+    /// mirror targets — because one child can write both ends of the same orbit
+    /// (two `pixels` landing left and right of the axis, or a `grid` painting
+    /// both sides): the last write then wins on every cell of the orbit and the
+    /// result stays symmetric. A target equal to its source (the axis line
+    /// cell) is de-duplicated, so that cell is still written only once per
+    /// replay, and targets outside the canvas clip away. The mirror writes are
+    /// ordinary writes: a nested outer scope captures them in turn.
     pub fn sync_symmetry(&mut self) {
         let Some(mut frame) = self.symmetry.pop() else {
             return;
         };
+        let width = self.width as i32;
+        let height = self.height as i32;
         let writes = std::mem::take(&mut frame.writes);
         for (x, y, cell) in writes {
-            let mut candidates: Vec<(i32, i32)> = match frame.axis {
-                SymmetryAxis::X => vec![(frame.cx2 - x, y)],
-                SymmetryAxis::Y => vec![(x, frame.cy2 - y)],
-                SymmetryAxis::Both => vec![
-                    (frame.cx2 - x, y),
-                    (x, frame.cy2 - y),
-                    (frame.cx2 - x, frame.cy2 - y),
-                ],
+            // The full symmetric orbit, source cell first. At most four cells,
+            // so both the orbit and its clipped/deduplicated targets live on
+            // the stack — no per-write heap allocation.
+            let mut orbit = [(0i32, 0i32); 4];
+            let orbit_len = match frame.axis {
+                SymmetryAxis::X => {
+                    orbit[0] = (x, y);
+                    orbit[1] = (frame.cx2 - x, y);
+                    2
+                }
+                SymmetryAxis::Y => {
+                    orbit[0] = (x, y);
+                    orbit[1] = (x, frame.cy2 - y);
+                    2
+                }
+                SymmetryAxis::Both => {
+                    orbit[0] = (x, y);
+                    orbit[1] = (frame.cx2 - x, y);
+                    orbit[2] = (x, frame.cy2 - y);
+                    orbit[3] = (frame.cx2 - x, frame.cy2 - y);
+                    4
+                }
             };
-            candidates.retain(|target| {
-                let (tx, ty) = *target;
-                // The axis line cell maps to itself: it is written once, by the
-                // child, and never mirrored onto itself again.
-                (tx, ty) != (x, y)
-                    && tx >= 0
-                    && ty >= 0
-                    && tx < self.width as i32
-                    && ty < self.height as i32
-            });
-            candidates.sort_unstable();
-            candidates.dedup();
-            for (tx, ty) in candidates {
+            let mut targets = [(0i32, 0i32); 4];
+            let mut target_len = 0;
+            for &(tx, ty) in &orbit[..orbit_len] {
+                if tx < 0 || ty < 0 || tx >= width || ty >= height {
+                    continue;
+                }
+                if targets[..target_len].contains(&(tx, ty)) {
+                    continue;
+                }
+                targets[target_len] = (tx, ty);
+                target_len += 1;
+            }
+            for &(tx, ty) in &targets[..target_len] {
                 frame.touched.insert((tx, ty));
                 let index = (ty as u32 * self.width + tx as u32) as usize;
                 self.write_cell(index, cell);
@@ -2378,6 +2406,26 @@ impl Canvas {
     pub fn encode_png_8x(&self) -> Result<Vec<u8>, image::ImageError> {
         encode_png_8x_from(self.width, self.height, |index| self.rgb_at(index))
     }
+}
+
+/// Collapse one `symmetry` frame's capture log to the last write of every cell,
+/// preserving the relative order of those last writes.
+///
+/// The capture keeps every write in order so the mirror replay can honour
+/// last-write-wins. A nested `both` scope can multiply that log without bound,
+/// so past twice the canvas area it is compacted. Dropping every earlier write
+/// of a cell cannot change the replayed picture: only the last value written to
+/// a cell decides it, and the surviving writes keep their mutual order.
+fn compact_symmetry_writes(writes: &mut Vec<(i32, i32, Cell)>) {
+    let mut seen = BTreeSet::new();
+    let mut kept = Vec::with_capacity(writes.len());
+    for &(x, y, cell) in writes.iter().rev() {
+        if seen.insert((x, y)) {
+            kept.push((x, y, cell));
+        }
+    }
+    kept.reverse();
+    *writes = kept;
 }
 
 /// Render one frame at [`SCALE`] with nearest-neighbor scaling.
@@ -7906,6 +7954,141 @@ mod tests {
             canvas.codes(),
             [None, None, None, None, Some("F2"), None, None, None, None]
         );
+    }
+
+    /// #54 review: one child can write both ends of the same symmetric orbit
+    /// with different colors (two `pixels` landings, or one `grid` row). Every
+    /// captured write replays its whole orbit — source cell included — so the
+    /// last write wins on every cell of the orbit and the result stays
+    /// symmetric instead of swapping the two colors across the axis.
+    #[test]
+    fn symmetry_replays_a_whole_orbit_so_one_child_stays_symmetric() {
+        // axis=x, center 3.5 (cx2 = 7): the orbit of (3, 0) is {(3, 0), (4, 0)}.
+        let mut canvas = Canvas::new_empty(8, 1, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", Some(3.5), None).unwrap();
+        canvas
+            .paint(&[stamp(3, 0, "正红"), stamp(4, 0, "湖蓝")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        // Hand-derived row: the left landing F2 then the right landing C4, so
+        // the last write wins on both sides.
+        assert_eq!(
+            canvas.codes(),
+            [None, None, None, Some("C4"), Some("C4"), None, None, None]
+        );
+
+        // The same through one `grid` child on the same orbit.
+        let mut canvas = Canvas::new_empty(8, 1, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", Some(3.5), None).unwrap();
+        canvas
+            .paint_grid(
+                3,
+                0,
+                &BTreeMap::from([
+                    ("a".to_string(), "正红".to_string()),
+                    ("b".to_string(), "湖蓝".to_string()),
+                ]),
+                &[String::from("ab")],
+                1,
+                false,
+                false,
+            )
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        assert_eq!(
+            canvas.codes(),
+            [None, None, None, Some("C4"), Some("C4"), None, None, None]
+        );
+
+        // axis=both on a 6×6 canvas with centers 2.5 / 2.5 (cx2 = cy2 = 5):
+        // (1, 1) and (4, 4) share the orbit {(1,1), (4,1), (1,4), (4,4)}, and
+        // the second landing's color wins on all four cells.
+        let mut canvas = Canvas::new_empty(6, 6, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("both", Some(2.5), Some(2.5)).unwrap();
+        canvas
+            .paint(&[stamp(1, 1, "正红"), stamp(4, 4, "湖蓝")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        let codes = canvas.codes();
+        for (x, y) in [(1, 1), (4, 1), (1, 4), (4, 4)] {
+            assert_eq!(
+                codes[(y * 6 + x) as usize],
+                Some("C4"),
+                "orbit cell ({x}, {y})"
+            );
+        }
+    }
+
+    /// #54 review: an inner scope's orbit replay and the enclosing scope's
+    /// mirror both keep one orbit symmetric when the child writes both of its
+    /// ends — the inner last-write-wins picture is what the outer scope mirrors.
+    #[test]
+    fn symmetry_nested_scopes_keep_each_orbit_symmetric() {
+        // Outer x center 3.5 (cx2 = 7), inner x center 1.5 (cx2 = 3). The child
+        // writes (0, 0) F2 then (3, 0) C4; inner orbit {0, 3} ends C4, and the
+        // outer mirror copies that to {7, 4}.
+        let mut canvas = Canvas::new_empty(8, 1, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", Some(3.5), None).unwrap();
+        canvas.begin_symmetry("x", Some(1.5), None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(3, 0, "湖蓝")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        let codes = canvas.codes();
+        for x in [0, 3, 4, 7] {
+            assert_eq!(codes[x as usize], Some("C4"), "cell {x}");
+        }
+        assert_eq!(codes[1], None);
+        assert_eq!(codes[2], None);
+        assert_eq!(codes[5], None);
+        assert_eq!(codes[6], None);
+    }
+
+    /// #54 review: past twice the canvas area the capture log compacts to the
+    /// last write of every cell. The replayed picture is unchanged — only the
+    /// last value of (0, 0) can matter — so both orbit cells keep it.
+    #[test]
+    fn symmetry_compacts_a_long_capture_log_without_changing_the_picture() {
+        // 4×4 = 16 cells, so the log compacts once it passes 32 entries.
+        let mut canvas = Canvas::new_empty(4, 4, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        let mut updates = Vec::new();
+        for index in 0..40 {
+            let color = if index % 2 == 0 { "正红" } else { "湖蓝" };
+            updates.push(stamp(0, 0, color));
+        }
+        canvas.paint(&updates, BrushSize::One).unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        let codes = canvas.codes();
+        // The last update is C4 and the default center 1.5 maps 0 to 3.
+        assert_eq!(codes[0], Some("C4"));
+        assert_eq!(codes[3], Some("C4"));
+    }
+
+    /// #54 review: compaction drops every write except the last one per cell,
+    /// and the surviving writes keep their relative order so last-write-wins is
+    /// unchanged.
+    #[test]
+    fn symmetry_compaction_keeps_the_last_write_of_each_cell_in_order() {
+        let red = cell_from_index(0);
+        let blue = cell_from_index(1);
+        let mut writes = vec![
+            (0, 0, red),
+            (1, 0, blue),
+            (0, 0, blue),
+            (2, 0, red),
+            (1, 0, red),
+            (2, 0, blue),
+        ];
+        compact_symmetry_writes(&mut writes);
+        assert_eq!(writes, vec![(0, 0, blue), (1, 0, red), (2, 0, blue)]);
     }
 
     /// #70 (T7): `grid` and `sprite` inherit the symmetric semantics without

@@ -125,7 +125,10 @@ pub(crate) struct CreateCanvasRequest {
     pub(crate) ops: Option<Vec<DrawOp>>,
     /// 请求级 sprite 模板字典：模板名（非空、按原样精确匹配）→ {legend, rows}，最多 64 个。模板与 grid 共用字符解析规则（空白剔除、等宽校验、. 跳过、- 清为空格，不是 H2 白豆）；只在本次 create_canvas 调用内有效，不写入画布状态、不跨调用保留（ADR-0001），用 sprite op 摆放；未被引用的模板同样校验格式与颜色
     #[serde(default)]
-    #[schemars(extend("maxProperties" = MAX_SPRITES))]
+    #[schemars(extend(
+        "maxProperties" = MAX_SPRITES,
+        "propertyNames" = {"minLength": 1}
+    ))]
     pub(crate) sprites: Option<BTreeMap<String, SpriteDef>>,
     /// 预览模式：pixel（8 倍 PNG）、grid（1px 网格线与 0 基坐标标注 PNG）或 none（只返回文本、不编码 PNG）。带 ops 时省略默认 pixel；未传 ops 且省略时只返回文本。
     #[serde(default)]
@@ -499,6 +502,7 @@ pub(crate) struct GridRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SpriteRequest {
     /// 模板名：必须与本次请求 sprites 中定义的某个模板名完全一致（按原样精确匹配）。模板只在当次 create_canvas / draw_batch 调用内有效，不写入画布状态、不跨调用保留
+    #[schemars(length(min = 1))]
     pub(crate) name: String,
     /// 左上角 X（经变换、放大后摆放矩形的左上角）。几何坐标为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝
     #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
@@ -547,8 +551,7 @@ pub(crate) struct PolygonRequest {
     pub(crate) brush: Option<u32>,
 }
 
-/// The single `rounded_rect` request and the `draw_batch` `rounded_rect` op
-/// payload (the op wraps this very struct).
+/// The `draw_batch` `rounded_rect` op payload (the op wraps this very struct).
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RoundedRectRequest {
@@ -694,7 +697,7 @@ pub(crate) struct OutlineRequest {
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [4, 8]))]
     pub(crate) connectivity: Option<u32>,
-    /// 视为「外部底色」的格目标：当前色表的中文名、MARD 色号，或 -（空格，`-` 清为空格（不是 H2 白豆），默认 -）；白豆底可传 H2——只有等于它且紧邻主体的格子才会被描边改写
+    /// 视为「外部底色」的格目标：当前色表的中文名、MARD 色号，或 - 表示空格（不是 H2 白豆），默认 -；白豆底可传 H2——只有等于它且紧邻主体的格子才会被描边改写
     #[serde(default)]
     pub(crate) background: Option<String>,
     /// 可选扫描区域起点 X，含端点，可大于 x1，自动归一化。x0/y0/x1/y1 必须 4 个全给或全省略，端点必须在画布内；省略时扫描整张图纸
@@ -755,7 +758,7 @@ pub(crate) enum DrawOp {
     Ellipse(DrawEllipseRequest),
     /// 像素菱形。左上角 (x, y) 与外接矩形宽 width、高 height（≥1，超过 512 按 512，奇数与偶数宽高都支持），格心落在菱形内才计入；fill=false 取该填充的 1 格轮廓。旧参数 cx、cy、rx、ry 已废弃，传入会报错
     Diamond(DrawDiamondRequest),
-    /// 曲线：points 为 [x,y] 列表；2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条
+    /// 曲线：points 为 [x,y] 列表；2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条；fill=true 时首尾闭合按格心奇偶规则填充内部（至少 3 个路径点），fill=false（默认）沿采样曲线描边
     Curve(DrawCurveRequest),
     /// 字符点阵（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到规范化色号或 -；. 跳过不覆盖已有格子、- 清为空格（不是 H2 白豆）；先 flip_x/flip_y 翻转点阵，再以 (x, y) 为左上角按 scale×scale 实心方块展开写入并裁剪
     Grid(GridRequest),
@@ -791,7 +794,10 @@ pub(crate) struct DrawBatchRequest {
     pub(crate) ops: Vec<DrawOp>,
     /// 请求级 sprite 模板字典：模板名（非空、按原样精确匹配）→ {legend, rows}，最多 64 个。模板与 grid 共用字符解析规则（空白剔除、等宽校验、. 跳过、- 清为空格，不是 H2 白豆）；只在本次 draw_batch 调用内有效，不写入画布状态、不跨调用保留（ADR-0001），用 sprite op 摆放；未被引用的模板同样校验格式与颜色
     #[serde(default)]
-    #[schemars(extend("maxProperties" = MAX_SPRITES))]
+    #[schemars(extend(
+        "maxProperties" = MAX_SPRITES,
+        "propertyNames" = {"minLength": 1}
+    ))]
     pub(crate) sprites: Option<BTreeMap<String, SpriteDef>>,
     /// 预览模式：pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。
     #[serde(default)]
@@ -940,11 +946,11 @@ impl BatchGridBudget {
         match self {
             Self::SingleGrid { step, rows, cols } => format!(
                 "grid 预算超限：单个 grid 展开前（行数×列数）不能超过 {MAX_GRID_CELLS} 格，{step}当前 {rows} 行 × {cols} 列 = {} 格。执行前整批拒绝，画布与 undo 历史不变。",
-                rows * cols
+                rows.saturating_mul(*cols)
             ),
             Self::SingleTemplate { name, rows, cols } => format!(
                 "grid 预算超限：单个 sprite 模板展开前（行数×列数）不能超过 {MAX_GRID_CELLS} 格，模板「{name}」当前 {rows} 行 × {cols} 列 = {} 格。执行前整批拒绝，画布与 undo 历史不变。",
-                rows * cols
+                rows.saturating_mul(*cols)
             ),
             Self::Units(total) => format!(
                 "grid 预算超限：单批所有 grid 与 sprite 摆放的非跳过单元（非 `.` 字符）总数不能超过 {MAX_BATCH_GRID_UNITS}，当前 {total} 个（每次 sprite 摆放按模板的非跳过单元数计，展开前、不含 scale 放大）。执行前整批拒绝，画布与 undo 历史不变。"
@@ -2551,6 +2557,9 @@ mod tests {
 
         let schema = serde_json::to_value(schemars::schema_for!(SpriteRequest)).unwrap();
         assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let template_name = &schema["properties"]["name"];
+        assert_eq!(template_name["type"], "string", "{template_name}");
+        assert_eq!(template_name["minLength"], 1, "{template_name}");
         for name in ["x", "y"] {
             let field = &schema["properties"][name];
             assert_eq!(field["type"], "integer", "{name}: {field}");
@@ -2675,6 +2684,10 @@ mod tests {
             assert_eq!(
                 sprites["maxProperties"],
                 serde_json::json!(MAX_SPRITES),
+                "{owner}: {sprites}"
+            );
+            assert_eq!(
+                sprites["propertyNames"]["minLength"], 1,
                 "{owner}: {sprites}"
             );
             let description = sprites["description"].as_str().unwrap_or_default();

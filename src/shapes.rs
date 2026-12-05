@@ -561,8 +561,8 @@ pub fn triangle_fill_points(
 /// no special case: usually empty, but a chain that runs exactly through cell
 /// centers keeps those cells.
 ///
-/// The canvas always clips, so this unclipped form stays for tests.
-#[cfg(test)]
+/// The canvas always clips; the unclipped form is also used to tell a
+/// degenerate zero-area ring apart from a fill the canvas clipped away.
 pub fn polygon_fill_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
     polygon_fill_points_inner(points, None)
 }
@@ -858,8 +858,8 @@ struct RoundedRectRaster {
 impl RoundedRectRaster {
     fn new(x0: i32, y0: i32, x1: i32, y1: i32, radius: u32) -> Self {
         let (left, top, right, bottom) = rect_bounds(x0, y0, x1, y1);
-        let width = i64::from(right - left + 1);
-        let height = i64::from(bottom - top + 1);
+        let width = i64::from(right) - i64::from(left) + 1;
+        let height = i64::from(bottom) - i64::from(top) + 1;
         let radius = i64::from(radius).min(width.min(height) / 2);
         let diameter = i32::try_from(2 * radius).expect("clamped radius fits i32");
         Self {
@@ -1212,8 +1212,28 @@ pub fn curve_fill_points_clipped(points: &[(i32, i32)], clip: Clip) -> Vec<(i32,
 
 fn curve_fill_points_inner(points: &[(i32, i32)], clip: Option<Clip>) -> Vec<(i32, i32)> {
     let path = curve_path_points(points);
+    if path.is_empty() {
+        return Vec::new();
+    }
     let mut out = polygon_fill_points_inner(&path, clip);
-    out.extend(polygon_stroke_points_inner(&path, clip));
+    // `curve_path_points` is already one 8-connected polyline, so every sample
+    // is part of the closed outline. Only the single closing edge still needs
+    // Bresenham — re-stroking every adjacent segment would allocate one Vec per
+    // sample and duplicate the path cells.
+    match clip {
+        Some(clip) => out.extend(path.iter().copied().filter(|&(x, y)| clip.contains(x, y))),
+        None => out.extend(path.iter().copied()),
+    }
+    let (first_x, first_y) = path[0];
+    let (last_x, last_y) = path[path.len() - 1];
+    match clip {
+        Some(clip) => out.extend(
+            line_points(last_x, last_y, first_x, first_y)
+                .into_iter()
+                .filter(|&(x, y)| clip.contains(x, y)),
+        ),
+        None => out.extend(line_points(last_x, last_y, first_x, first_y)),
+    }
     out
 }
 
