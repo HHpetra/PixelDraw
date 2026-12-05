@@ -468,7 +468,8 @@ pub(crate) struct SessionLog {
 
 impl SessionLog {
     /// 开一份新日志（header 一行 + 空操作序列）。
-    pub(crate) fn start(session: StartSession) -> Self {        Self {
+    pub(crate) fn start(session: StartSession) -> Self {
+        Self {
             header: HeaderLine {
                 schema_version: 1,
                 session_id: session.session_id,

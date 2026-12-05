@@ -560,9 +560,9 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "导出当前快照：output 为 pixel（默认，8 倍 PNG）、pattern（四边序号、逐格 MARD 色号、自中心每 10 格计数线与色号数量图例的拼豆图纸）或 both（两者，图纸文件名在扩展名前加 -pattern）。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径分隔符、空名、. 与 ..、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名（含扩展名），补全 .png 后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（both 时插在 -pattern 之前）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（output 为 pattern 或 both 时也不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。保存失败返回工具错误。",
+        description = "导出当前快照：output 为 bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（8 倍 PNG）、pattern（四边序号、逐格 MARD 色号、自中心每 10 格计数线与色号数量图例的拼豆图纸）、both（像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份、共享主干名）。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，任一目标已存在则整次拒绝、不写任何文件；多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径、空名、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名，可省略扩展名或带与 output 匹配的扩展名（如 .bfp / .png，大小写不敏感，不匹配即拒绝），补全后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（-k 插在派生后缀之前，如 <base>-1.bfp / <base>-1-pattern.png）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。含 .bfp 导出时成功文本附 canvas_sha256、bfp_sha256、log_sha256。保存失败返回工具错误。",
         annotations(
-            title = "导出 PNG 图像",
+            title = "导出图纸与数据包",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = false,
@@ -607,8 +607,7 @@ impl PixelDraw {
                 Ok(outcome) => (
                     canvas.frame(),
                     outcome,
-                    with_trio
-                        .then(|| log_guard.as_ref().expect("画布与会话日志同进同出").clone()),
+                    with_trio.then(|| log_guard.as_ref().expect("画布与会话日志同进同出").clone()),
                 ),
                 Err(err) => {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(
@@ -651,7 +650,10 @@ impl PixelDraw {
         // The data trio encodes, hashes and compresses on one blocking thread
         // from the owned snapshots (#81 (T4)).
         let trio = if with_trio {
-            Some(encode_data_trio(frame.clone(), log.expect("三件套必带会话日志快照"), counts).await?)
+            Some(
+                encode_data_trio(frame.clone(), log.expect("三件套必带会话日志快照"), counts)
+                    .await?,
+            )
         } else {
             None
         };
@@ -1553,7 +1555,9 @@ fn assemble_export_set(
                 bytes.push(b'\n');
                 Ok(bytes)
             }
-            ExportRole::Pixel => pixel_png.clone().ok_or_else(|| "像素画 PNG 缺失".to_string()),
+            ExportRole::Pixel => pixel_png
+                .clone()
+                .ok_or_else(|| "像素画 PNG 缺失".to_string()),
             ExportRole::Pattern => pattern_png
                 .clone()
                 .ok_or_else(|| "拼豆图纸 PNG 缺失".to_string()),
@@ -5258,8 +5262,7 @@ mod tests {
         let git_commit = manifest["git_commit"].as_str().unwrap();
         assert!(
             git_commit == "unknown"
-                || (git_commit.len() == 40
-                    && git_commit.chars().all(|ch| ch.is_ascii_hexdigit())),
+                || (git_commit.len() == 40 && git_commit.chars().all(|ch| ch.is_ascii_hexdigit())),
             "{git_commit}"
         );
         // 三个哈希独立复算：canvas 对 T3 字面向量，另两个对落盘字节。
@@ -5277,16 +5280,13 @@ mod tests {
             let stamp = manifest[key].as_str().unwrap();
             assert_eq!(stamp.len(), 20, "{key}: {stamp}");
             assert!(
-                stamp
-                    .bytes()
-                    .enumerate()
-                    .all(|(index, byte)| match index {
-                        4 | 7 => byte == b'-',
-                        10 => byte == b'T',
-                        13 | 16 => byte == b':',
-                        19 => byte == b'Z',
-                        _ => byte.is_ascii_digit(),
-                    }),
+                stamp.bytes().enumerate().all(|(index, byte)| match index {
+                    4 | 7 => byte == b'-',
+                    10 => byte == b'T',
+                    13 | 16 => byte == b':',
+                    19 => byte == b'Z',
+                    _ => byte.is_ascii_digit(),
+                }),
                 "{key}: {stamp}"
             );
         }
@@ -5294,7 +5294,10 @@ mod tests {
 
     /// The bytes of the first JSONL line (its trailing LF included).
     fn first_jsonl_line(jsonl: &[u8]) -> &[u8] {
-        let end = jsonl.iter().position(|byte| *byte == b'\n').unwrap_or(jsonl.len());
+        let end = jsonl
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap_or(jsonl.len());
         &jsonl[..end]
     }
 
@@ -5443,7 +5446,10 @@ mod tests {
                 .unwrap();
         let result = server.save_image(Parameters(request)).await.unwrap();
         assert_eq!(result.is_error, Some(true), "{result:?}");
-        assert_eq!(dir_names(dir.path()), ["kit.manifest.json", "kit2-pattern.png"]);
+        assert_eq!(
+            dir_names(dir.path()),
+            ["kit.manifest.json", "kit2-pattern.png"]
+        );
         assert_eq!(
             fs::read(dir.path().join("kit2-pattern.png")).unwrap(),
             b"keep"
@@ -5655,10 +5661,9 @@ mod tests {
         );
 
         let draft = zstd::decode_all(&draft_zst[..]).unwrap();
-        let final_log = zstd::decode_all(
-            &fs::read(dir.path().join("final.bflog.jsonl.zst")).unwrap()[..],
-        )
-        .unwrap();
+        let final_log =
+            zstd::decode_all(&fs::read(dir.path().join("final.bflog.jsonl.zst")).unwrap()[..])
+                .unwrap();
         let draft_lines: Vec<serde_json::Value> = draft
             .split_inclusive(|byte| *byte == b'\n')
             .map(|line| serde_json::from_slice(line).unwrap())

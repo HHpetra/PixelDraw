@@ -127,9 +127,13 @@ fn set_label(roles: &[ExportRole]) -> &'static str {
         [ExportRole::Pixel] => "pixel",
         [ExportRole::Pattern] => "pattern",
         [ExportRole::Pixel, ExportRole::Pattern] => "both",
-        [ExportRole::Bfp, ExportRole::Log, ExportRole::Manifest, ExportRole::Pixel, ExportRole::Pattern] => {
-            "all"
-        }
+        [
+            ExportRole::Bfp,
+            ExportRole::Log,
+            ExportRole::Manifest,
+            ExportRole::Pixel,
+            ExportRole::Pattern,
+        ] => "all",
         _ => "custom",
     }
 }
@@ -167,7 +171,11 @@ fn export_names(base: &str, roles: &[ExportRole], retry: usize) -> Result<Vec<St
         .iter()
         .enumerate()
         .map(|(index, role)| {
-            let spelled = if primary == Some(index) { ext } else { role.extension() };
+            let spelled = if primary == Some(index) {
+                ext
+            } else {
+                role.extension()
+            };
             let raw = match (retry, *role) {
                 (0, ExportRole::Pattern) if paired => {
                     format!("{stem}-pattern{}", ExportRole::Pattern.extension())
@@ -377,8 +385,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let paths =
-            persist_exports(dir.path(), &plan, &|_| Ok(vec![vec![1], vec![2]])).unwrap();
+        let paths = persist_exports(dir.path(), &plan, &|_| Ok(vec![vec![1], vec![2]])).unwrap();
         assert_eq!(
             paths,
             vec![
@@ -521,8 +528,7 @@ mod tests {
         let plan = plan_exports(dir.path(), "cat.png", &[ExportRole::Pixel], true).unwrap();
         // A concurrent writer lands `cat.png` after planning, before writing.
         fs::write(dir.path().join("cat.png"), b"raced").unwrap();
-        let paths =
-            persist_exports(dir.path(), &plan, &|_| Ok(vec![b"mine".to_vec()])).unwrap();
+        let paths = persist_exports(dir.path(), &plan, &|_| Ok(vec![b"mine".to_vec()])).unwrap();
         assert_eq!(paths, vec![dir.path().join("cat-1.png")]);
         assert_eq!(fs::read(dir.path().join("cat-1.png")).unwrap(), b"mine");
         assert_eq!(fs::read(dir.path().join("cat.png")).unwrap(), b"raced");
@@ -543,8 +549,7 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join("cat.png"), b"raced").unwrap();
         fs::write(dir.path().join("cat-pattern.png"), b"raced").unwrap();
-        let paths =
-            persist_exports(dir.path(), &plan, &|_| Ok(vec![vec![1], vec![2]])).unwrap();
+        let paths = persist_exports(dir.path(), &plan, &|_| Ok(vec![vec![1], vec![2]])).unwrap();
         assert_eq!(
             paths,
             vec![
