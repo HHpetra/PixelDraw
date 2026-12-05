@@ -9,12 +9,14 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use serde::Serialize;
 
+use crate::bfp;
 use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, InspectOutcome};
 use crate::export::{
-    ExportPlan, ExportRole, persist_exports, plan_exports, sanitize_filename, timestamp_filename,
+    ExportBuilder, ExportPlan, ExportRole, persist_exports, plan_exports, timestamp_stem,
 };
-use crate::palette::{self, PalettePack};
+use crate::palette::{self, BeadId, PalettePack};
 use crate::pattern;
 use crate::schema::{
     Background, CreateCanvasRequest, DEFAULT_MATCH_TOP_K, DrawBatchRequest, DrawCircleRequest,
@@ -26,7 +28,7 @@ use crate::schema::{
     RoundedRectRequest, SaveImageRequest, SpriteRequest, SymmetryRequest, UndoRequest,
     check_grid_budget, check_sprites, check_symmetry_depth, expanded_op_count, parse_batch_pixels,
 };
-use crate::session_log::{self, BuildStamp, LogArgs, SessionLog, StartSession};
+use crate::session_log::{self, BuildStamp, FinalizeInput, LogArgs, SessionLog, StartSession};
 use crate::shapes::{self, SpriteDef};
 
 #[derive(Clone)]
@@ -558,9 +560,9 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "导出当前快照：output 为 pixel（默认，8 倍 PNG）、pattern（四边序号、逐格 MARD 色号、自中心每 10 格计数线与色号数量图例的拼豆图纸）或 both（两者，图纸文件名在扩展名前加 -pattern）。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径分隔符、空名、. 与 ..、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名（含扩展名），补全 .png 后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（both 时插在 -pattern 之前）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（output 为 pattern 或 both 时也不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。保存失败返回工具错误。",
+        description = "导出当前快照：output 为 bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（8 倍 PNG）、pattern（四边序号、逐格 MARD 色号、自中心每 10 格计数线与色号数量图例的拼豆图纸）、both（像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份、共享主干名）。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，任一目标已存在则整次拒绝、不写任何文件；多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径、空名、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名，可省略扩展名或带与 output 匹配的扩展名（如 .bfp / .png，大小写不敏感，不匹配即拒绝），补全后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（-k 插在派生后缀之前，如 <base>-1.bfp / <base>-1-pattern.png）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。含 .bfp 导出时成功文本附 canvas_sha256、bfp_sha256、log_sha256。保存失败返回工具错误。",
         annotations(
-            title = "导出 PNG 图像",
+            title = "导出图纸与数据包",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = false,
@@ -575,15 +577,38 @@ impl PixelDraw {
             return_preview,
         }): Parameters<SaveImageRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let (frame, outcome) = {
-            let guard = self.lock_canvas();
-            let Some(canvas) = guard.as_ref() else {
+        let roles: Vec<ExportRole> = match output {
+            ExportOutput::Bfp => vec![ExportRole::Bfp, ExportRole::Log, ExportRole::Manifest],
+            ExportOutput::Pixel => vec![ExportRole::Pixel],
+            ExportOutput::Pattern => vec![ExportRole::Pattern],
+            ExportOutput::Both => vec![ExportRole::Pixel, ExportRole::Pattern],
+            ExportOutput::All => vec![
+                ExportRole::Bfp,
+                ExportRole::Log,
+                ExportRole::Manifest,
+                ExportRole::Pixel,
+                ExportRole::Pattern,
+            ],
+        };
+        let with_trio = roles.contains(&ExportRole::Bfp);
+        // One critical section takes the canvas frame, its whole-canvas
+        // statistics and — for the data trio — the session-log snapshot whose
+        // exported copy grows its own `finalize` line (#80 (T3) / #81 (T4)).
+        // The in-memory log is never cleared: a later export still carries the
+        // whole session.
+        let (frame, outcome, log) = {
+            let (canvas_guard, log_guard) = self.lock_session();
+            let Some(canvas) = canvas_guard.as_ref() else {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(
                     "尚未创建图纸。请先调用 create_canvas。",
                 )]));
             };
             match canvas.inspect(None, None, None, None) {
-                Ok(outcome) => (canvas.frame(), outcome),
+                Ok(outcome) => (
+                    canvas.frame(),
+                    outcome,
+                    with_trio.then(|| log_guard.as_ref().expect("画布与会话日志同进同出").clone()),
+                ),
                 Err(err) => {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(
                         err.to_string(),
@@ -592,58 +617,87 @@ impl PixelDraw {
             }
         };
 
-        let base = match filename.as_deref().map(sanitize_filename).transpose() {
-            Ok(name) => name.unwrap_or_else(timestamp_filename),
-            Err(err) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
-            }
-        };
-        let roles: Vec<ExportRole> = match output {
-            ExportOutput::Pixel => vec![ExportRole::Pixel],
-            ExportOutput::Pattern => vec![ExportRole::Pattern],
-            ExportOutput::Both => vec![ExportRole::Pixel, ExportRole::Pattern],
-        };
-        // Validate the derived `-pattern` name and preflight collisions before
-        // encoding any PNG, so an illegal name or an existing target fails fast.
-        // The preflight walks up to `MAX_SAVE_SUFFIX` + 1 directory probes, so it
-        // runs on a blocking thread as well rather than stalling an async worker.
         let autogenerated = filename.is_none();
+        let base = filename.unwrap_or_else(timestamp_stem);
+        // Validate every derived name (the `all` / trio companions included) and
+        // preflight collisions before any payload is encoded, so an illegal name
+        // or an existing target fails fast with no file written. The preflight
+        // walks up to `MAX_SAVE_SUFFIX` + 1 directory probes, so it runs on a
+        // blocking thread as well rather than stalling an async worker.
         let plan =
-            match plan_exports_on_disk(self.output_dir.clone(), base, roles, autogenerated).await {
+            match plan_exports_on_disk(self.output_dir.clone(), base, roles.clone(), autogenerated)
+                .await
+            {
                 Ok(plan) => plan,
                 Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
             };
         // Each PNG encodes on a blocking thread from the frame snapshot taken
         // above: the canvas lock is long gone and the async workers stay free.
-        let mut exports = Vec::new();
-        for role in plan.roles().to_vec() {
-            let png = match role {
-                ExportRole::Pixel => encode_preview(frame.clone()).await?,
-                ExportRole::Pattern => encode_pattern(frame.clone()).await?,
-            };
-            exports.push(png);
+        let mut pixel_png = None;
+        let mut pattern_png = None;
+        for role in plan.roles() {
+            match role {
+                ExportRole::Pixel => pixel_png = Some(encode_preview(frame.clone()).await?),
+                ExportRole::Pattern => pattern_png = Some(encode_pattern(frame.clone()).await?),
+                ExportRole::Bfp | ExportRole::Log | ExportRole::Manifest => {}
+            }
         }
+        let counts: Vec<(String, u64)> = outcome
+            .counts
+            .iter()
+            .map(|(code, count)| ((*code).to_string(), *count as u64))
+            .collect();
+        // The data trio encodes, hashes and compresses on one blocking thread
+        // from the owned snapshots (#81 (T4)).
+        let trio = if with_trio {
+            Some(
+                encode_data_trio(frame.clone(), log.expect("三件套必带会话日志快照"), counts)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let images: Vec<String> = match return_preview.unwrap_or(ReturnPreview::Pixel) {
             // Text only: the saved paths and statistics, no PNG at all.
             ReturnPreview::None => Vec::new(),
-            // Every PNG this `output` exported, in export order.
-            ReturnPreview::All => exports.iter().map(|png| STANDARD.encode(png)).collect(),
+            // Every PNG this `output` exported, in export order (the data trio
+            // carries no PNG: `output=bfp` attaches none).
+            ReturnPreview::All => [&pixel_png, &pattern_png]
+                .into_iter()
+                .flatten()
+                .map(|png| STANDARD.encode(png))
+                .collect(),
             // Exactly the light 8x pixel-art preview: the pattern sheet never
-            // rides back into the model's context, whatever `output` exported.
+            // rides back into the model's context, whatever `output` exported —
+            // and a trio-only export still previews the picture.
             ReturnPreview::Pixel => {
-                let png = match output {
-                    ExportOutput::Pattern => encode_preview(frame.clone()).await?,
-                    ExportOutput::Pixel | ExportOutput::Both => exports[0].clone(),
+                let png = match &pixel_png {
+                    Some(png) => png.clone(),
+                    None => encode_preview(frame.clone()).await?,
                 };
                 vec![STANDARD.encode(png)]
             }
         };
         // The write phase (directory creation, temp file, atomic no-clobber
-        // persist) is heavy blocking I/O and runs on a blocking thread too.
-        let paths = match persist_exports_on_disk(self.output_dir.clone(), plan, exports).await {
-            Ok(paths) => paths,
-            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        // persist) is heavy blocking I/O and runs on a blocking thread too. The
+        // payload set is assembled per write attempt: the manifest names the
+        // `.bfp` and log files of its own set, so a suffix that advances under a
+        // concurrent writer is the suffix the manifest reports.
+        let hashes = trio.as_ref().map(|trio| {
+            (
+                trio.manifest.canvas_sha256.clone(),
+                trio.manifest.bfp_sha256.clone(),
+                trio.manifest.log_sha256.clone(),
+            )
+        });
+        let build = move |names: &[String]| {
+            assemble_export_set(&roles, &trio, &pixel_png, &pattern_png, names)
         };
+        let paths =
+            match persist_exports_on_disk(self.output_dir.clone(), plan, Box::new(build)).await {
+                Ok(paths) => paths,
+                Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+            };
         let mut text = format!(
             "已保存 {}x{}，output={}：{}\n已用颜色 {} 种、豆子共 {} 颗。",
             frame.width(),
@@ -657,6 +711,13 @@ impl PixelDraw {
             outcome.used_colors,
             outcome.total_beads
         );
+        // #81 (T4): a `.bfp` export additionally reports the three hashes of
+        // what landed — canvas, data file and compressed log.
+        if let Some((canvas_sha256, bfp_sha256, log_sha256)) = &hashes {
+            text.push_str(&format!(
+                "\ncanvas_sha256={canvas_sha256}\nbfp_sha256={bfp_sha256}\nlog_sha256={log_sha256}"
+            ));
+        }
         // The compact low-frequency reference closes the answer when some code
         // is that rare — text only, the saved files are already on disk and
         // untouched by it.
@@ -1330,6 +1391,180 @@ async fn encode_preview(frame: CanvasFrame) -> Result<Vec<u8>, McpError> {
         .map_err(|err| McpError::internal_error(format!("PNG 编码失败: {err}"), None))
 }
 
+/// `<stem>.manifest.json` (#81 (T4)): the companion manifest of the data trio,
+/// field order fixed to the spec table. `counts` stays `[code, count]` pairs in
+/// locked-palette order — a JSON object would sort its keys and lose the
+/// palette order. `bfp_file` / `log_file` name the files of the manifest's own
+/// set and are filled in per write attempt.
+#[derive(Debug, Clone, Serialize)]
+struct ManifestFile {
+    schema_version: u32,
+    bfp_file: String,
+    log_file: String,
+    bfp_sha256: String,
+    log_sha256: String,
+    canvas_sha256: String,
+    width: u32,
+    height: u32,
+    pack_ids: Vec<u16>,
+    used_colors: u64,
+    total_beads: u64,
+    counts: Vec<(String, u64)>,
+    pixeldraw_version: String,
+    git_commit: String,
+    created_at_utc: String,
+    exported_at_utc: String,
+}
+
+/// The data trio of one `save_image` export (#81 (T4)): the canonical `.bfp`
+/// bytes and the zstd-compressed session log — both independent of the file
+/// names — plus the manifest assembled from them.
+#[derive(Debug, Clone)]
+struct DataTrio {
+    bfp: Vec<u8>,
+    zst: Vec<u8>,
+    manifest: ManifestFile,
+}
+
+/// Encode the data trio on a blocking thread.
+///
+/// The `.bfp` encoding, the JSONL serialization, the zstd compression and the
+/// hashing are heavy synchronous work and never run on the async workers. Only
+/// the owned [`CanvasFrame`] and [`SessionLog`] snapshots plus the statistics
+/// cross over — no guard and no borrow of the canvas — so no canvas lock is
+/// held while the encoding runs.
+async fn encode_data_trio(
+    frame: CanvasFrame,
+    log: SessionLog,
+    counts: Vec<(String, u64)>,
+) -> Result<DataTrio, McpError> {
+    tokio::task::spawn_blocking(move || build_data_trio(frame, log, counts))
+        .await
+        .map_err(|err| McpError::internal_error(format!("数据包编码失败: {err}"), None))?
+        .map_err(|err| McpError::internal_error(format!("数据包编码失败: {err}"), None))
+}
+
+/// Build the data trio from one export's snapshots (#81 (T4)).
+///
+/// `.bfp` is always `has_background = 0` — the canvas remembers no background
+/// color (ADR-0002) — and the log copy grows exactly one `finalize` line while
+/// the in-memory log stays untouched. `bfp_sha256` hashes the `.bfp` bytes and
+/// `log_sha256` the written zstd bytes; `log_body_sha256` inside `finalize` is
+/// computed by [`SessionLog::export_jsonl`] over the lines before it.
+fn build_data_trio(
+    frame: CanvasFrame,
+    log: SessionLog,
+    counts: Vec<(String, u64)>,
+) -> Result<DataTrio, String> {
+    let cells: Vec<BeadId> = (0..frame.width() as usize * frame.height() as usize)
+        .map(|index| {
+            frame
+                .bead_at(index)
+                .expect("下标在画布快照的 width×height 范围内")
+        })
+        .collect();
+    let bfp_bytes = bfp::encode_bfp(frame.width() as u16, frame.height() as u16, &cells, None)?;
+    let bfp_sha256 = session_log::hex_sha256(&bfp_bytes);
+    let canvas_sha256 = session_log::frame_sha256(&frame)?;
+    let used_colors = counts.len() as u64;
+    let total_beads = counts.iter().map(|(_, count)| *count).sum();
+    let exported_ts_ms = session_log::now_ms();
+    let export = log.export_jsonl(FinalizeInput {
+        exported_ts_ms,
+        canvas_sha256: canvas_sha256.clone(),
+        bfp_sha256: bfp_sha256.clone(),
+        width: frame.width(),
+        height: frame.height(),
+        used_colors,
+        total_beads,
+        counts: counts.clone(),
+    })?;
+    let zst = zstd::encode_all(&export.jsonl[..], zstd::DEFAULT_COMPRESSION_LEVEL)
+        .map_err(|err| format!("日志压缩失败：{err}"))?;
+    let log_sha256 = session_log::hex_sha256(&zst);
+    let stamp = BuildStamp::current();
+    let manifest = ManifestFile {
+        schema_version: 1,
+        bfp_file: String::new(),
+        log_file: String::new(),
+        bfp_sha256,
+        log_sha256,
+        canvas_sha256,
+        width: frame.width(),
+        height: frame.height(),
+        pack_ids: vec![frame.pack().pack_id],
+        used_colors,
+        total_beads,
+        counts,
+        pixeldraw_version: stamp.pixeldraw_version,
+        git_commit: stamp.git_commit,
+        created_at_utc: log.created_at_utc().to_string(),
+        exported_at_utc: session_log::format_utc(exported_ts_ms),
+    };
+    Ok(DataTrio {
+        bfp: bfp_bytes,
+        zst,
+        manifest,
+    })
+}
+
+/// Assemble the payload bytes of one write attempt (#81 (T4)) from that
+/// attempt's final file names, in role order. The PNGs and the two data files
+/// are fixed bytes; the manifest is rebuilt per attempt so `bfp_file` /
+/// `log_file` always name the files the set actually lands on.
+fn assemble_export_set(
+    roles: &[ExportRole],
+    trio: &Option<DataTrio>,
+    pixel_png: &Option<Vec<u8>>,
+    pattern_png: &Option<Vec<u8>>,
+    names: &[String],
+) -> Result<Vec<Vec<u8>>, String> {
+    let bfp_name = roles
+        .iter()
+        .position(|role| *role == ExportRole::Bfp)
+        .and_then(|index| names.get(index))
+        .cloned()
+        .unwrap_or_default();
+    let log_name = roles
+        .iter()
+        .position(|role| *role == ExportRole::Log)
+        .and_then(|index| names.get(index))
+        .cloned()
+        .unwrap_or_default();
+    roles
+        .iter()
+        .map(|role| match role {
+            ExportRole::Bfp => trio
+                .as_ref()
+                .map(|trio| trio.bfp.clone())
+                .ok_or_else(|| "数据三件套缺失".to_string()),
+            ExportRole::Log => trio
+                .as_ref()
+                .map(|trio| trio.zst.clone())
+                .ok_or_else(|| "数据三件套缺失".to_string()),
+            ExportRole::Manifest => {
+                let mut manifest = trio
+                    .as_ref()
+                    .ok_or_else(|| "数据三件套缺失".to_string())?
+                    .manifest
+                    .clone();
+                manifest.bfp_file = bfp_name.clone();
+                manifest.log_file = log_name.clone();
+                let mut bytes = serde_json::to_vec_pretty(&manifest)
+                    .map_err(|err| format!("manifest 序列化失败：{err}"))?;
+                bytes.push(b'\n');
+                Ok(bytes)
+            }
+            ExportRole::Pixel => pixel_png
+                .clone()
+                .ok_or_else(|| "像素画 PNG 缺失".to_string()),
+            ExportRole::Pattern => pattern_png
+                .clone()
+                .ok_or_else(|| "拼豆图纸 PNG 缺失".to_string()),
+        })
+        .collect()
+}
+
 /// Encode the bead-pattern sheet on a blocking thread.
 ///
 /// The sheet layout, glyph cache lookups and PNG compression are heavy
@@ -1376,13 +1611,15 @@ async fn plan_exports_on_disk(
 ///
 /// Directory creation, the temp-file write and the atomic no-clobber persist
 /// are blocking I/O, so they run off the async workers with owned data only.
-/// Error strings reach the caller unchanged.
+/// The payload builder is owned and name-driven: the manifest of the data trio
+/// names the files of its own set, so each write attempt assembles its bytes
+/// from the names it lands on. Error strings reach the caller unchanged.
 async fn persist_exports_on_disk(
     output_dir: PathBuf,
     plan: ExportPlan,
-    exports: Vec<Vec<u8>>,
+    build: Box<ExportBuilder>,
 ) -> Result<Vec<PathBuf>, String> {
-    tokio::task::spawn_blocking(move || persist_exports(&output_dir, &plan, &exports))
+    tokio::task::spawn_blocking(move || persist_exports(&output_dir, &plan, &build))
         .await
         .map_err(|err| format!("保存失败：{err}"))?
 }
@@ -4705,6 +4942,777 @@ mod tests {
         );
     }
 
+    /// Sorted file names of one export directory — what a `save_image` call
+    /// left behind, nothing more.
+    fn dir_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// An independent SHA-256 (FIPS 180-4) used to recompute the exported
+    /// hashes from the bytes that landed on disk — deliberately not the `sha2`
+    /// crate the production code hashes with, so an expected value is never
+    /// recomputed the way the code computes it.
+    fn independent_sha256(bytes: &[u8]) -> String {
+        const K: [u32; 64] = [
+            0x428a_2f98,
+            0x7137_4491,
+            0xb5c0_fbcf,
+            0xe9b5_dba5,
+            0x3956_c25b,
+            0x59f1_11f1,
+            0x923f_82a4,
+            0xab1c_5ed5,
+            0xd807_aa98,
+            0x1283_5b01,
+            0x2431_85be,
+            0x550c_7dc3,
+            0x72be_5d74,
+            0x80de_b1fe,
+            0x9bdc_06a7,
+            0xc19b_f174,
+            0xe49b_69c1,
+            0xefbe_4786,
+            0x0fc1_9dc6,
+            0x240c_a1cc,
+            0x2de9_2c6f,
+            0x4a74_84aa,
+            0x5cb0_a9dc,
+            0x76f9_88da,
+            0x983e_5152,
+            0xa831_c66d,
+            0xb003_27c8,
+            0xbf59_7fc7,
+            0xc6e0_0bf3,
+            0xd5a7_9147,
+            0x06ca_6351,
+            0x1429_2967,
+            0x27b7_0a85,
+            0x2e1b_2138,
+            0x4d2c_6dfc,
+            0x5338_0d13,
+            0x650a_7354,
+            0x766a_0abb,
+            0x81c2_c92e,
+            0x9272_2c85,
+            0xa2bf_e8a1,
+            0xa81a_664b,
+            0xc24b_8b70,
+            0xc76c_51a3,
+            0xd192_e819,
+            0xd699_0624,
+            0xf40e_3585,
+            0x106a_a070,
+            0x19a4_c116,
+            0x1e37_6c08,
+            0x2748_774c,
+            0x34b0_bcb5,
+            0x391c_0cb3,
+            0x4ed8_aa4a,
+            0x5b9c_ca4f,
+            0x682e_6ff3,
+            0x748f_82ee,
+            0x78a5_636f,
+            0x84c8_7814,
+            0x8cc7_0208,
+            0x90be_fffa,
+            0xa450_6ceb,
+            0xbef9_a3f7,
+            0xc671_78f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09_e667,
+            0xbb67_ae85,
+            0x3c6e_f372,
+            0xa54f_f53a,
+            0x510e_527f,
+            0x9b05_688c,
+            0x1f83_d9ab,
+            0x5be0_cd19,
+        ];
+        let mut message = bytes.to_vec();
+        let bit_len = (bytes.len() as u64).wrapping_mul(8);
+        message.push(0x80);
+        while message.len() % 64 != 56 {
+            message.push(0);
+        }
+        message.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in message.chunks(64) {
+            let mut w = [0u32; 64];
+            for (index, word) in w.iter_mut().take(16).enumerate() {
+                *word = u32::from_be_bytes([
+                    chunk[index * 4],
+                    chunk[index * 4 + 1],
+                    chunk[index * 4 + 2],
+                    chunk[index * 4 + 3],
+                ]);
+            }
+            for index in 16..64 {
+                let s0 = w[index - 15].rotate_right(7)
+                    ^ w[index - 15].rotate_right(18)
+                    ^ (w[index - 15] >> 3);
+                let s1 = w[index - 2].rotate_right(17)
+                    ^ w[index - 2].rotate_right(19)
+                    ^ (w[index - 2] >> 10);
+                w[index] = w[index - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[index - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for index in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ (!e & g);
+                let temp1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[index])
+                    .wrapping_add(w[index]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+            for (slot, value) in [
+                (0, a),
+                (1, b),
+                (2, c),
+                (3, d),
+                (4, e),
+                (5, f),
+                (6, g),
+                (7, hh),
+            ] {
+                h[slot] = h[slot].wrapping_add(value);
+            }
+        }
+        h.iter().map(|word| format!("{word:08x}")).collect()
+    }
+
+    /// The independent hasher is pinned to the published FIPS 180-4 vectors
+    /// before any exported hash is recomputed with it.
+    #[test]
+    fn the_independent_hasher_matches_the_fips_180_4_vectors() {
+        assert_eq!(
+            independent_sha256(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            independent_sha256(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    /// #81 (T4)：2×2 白底画布、(0,0) 铺一颗 F2 —— 三件套测试共用的会话。
+    /// `canvas_sha256` 取 T3 已钉死的独立 (.NET) 字面向量，`.bfp` 字节按 BFP1
+    /// 格式契约手推，均非实现回算。
+    const TRIO_CANVAS_SHA256: &str =
+        "7cf8f1592767e874a53d1335b056d75b9e6e318205391f5358d7eadcc26e6c30";
+    /// 手推的规范化 `.bfp`：`BFP1`、version 1、flags `0x04`（codec=raw、
+    /// compact_single_pack、**has_background=0**）、2×2、`pack_ids=[1]`、
+    /// 局部色表 `[F2=139, H2=185]`、行优先局部索引 `[1,2,2,2]`；PackBits 与
+    /// raw 同为 4 字节，按「严格更小」规则回退 raw。
+    const TRIO_BFP_BYTES: [u8; 20] = [
+        0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x02, 0x00, 0x02, 0x00, 0x01, 0x01, 0x00, 0x02, 0x8B,
+        0xB9, 0x01, 0x02, 0x02, 0x02,
+    ];
+    /// 上述 20 字节的 SHA-256，由独立实现（.NET SHA256）算出。
+    const TRIO_BFP_SHA256: &str =
+        "8829b4d3db7904487d29154c26b203571666e78ca6518c05f7df0f958727cc07";
+
+    /// Build the trio test session: 2×2 white canvas with one F2 at (0, 0).
+    async fn trio_session(dir: &std::path::Path) -> PixelDraw {
+        let server = PixelDraw::new(dir.to_path_buf());
+        let created = server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
+                sprites: None,
+                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "0 0 F2".into(),
+                    brush: None,
+                })]),
+                preview: Some(PreviewMode::None),
+                background: Background::White,
+                background_color: None,
+                width: 2,
+                height: 2,
+                palette: Some("221".into()),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(created.is_error, Some(true), "{created:?}");
+        server
+    }
+
+    /// #81 (T4)：省略 `output` 即按 `output=bfp` 写出 `<stem>.bfp` +
+    /// `<stem>.bflog.jsonl.zst` + `<stem>.manifest.json` 三件套，成功文案带
+    /// 小写 `output=bfp` 与三个 SHA-256，且三个哈希都能对落盘字节独立复算。
+    #[tokio::test]
+    async fn save_image_defaults_to_the_bfp_trio_and_reports_three_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        // The default `output` is the data trio: the request carries only a name.
+        let request: SaveImageRequest = serde_json::from_str(r#"{"filename":"trio"}"#).unwrap();
+        let result = server.save_image(Parameters(request)).await.unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result);
+        assert!(text.contains("output=bfp"), "{text}");
+        assert_eq!(
+            dir_names(dir.path()),
+            ["trio.bflog.jsonl.zst", "trio.bfp", "trio.manifest.json"]
+        );
+        // canvas_sha256 对上 T3 的独立字面向量，另两个哈希由独立实现对落盘
+        // 字节复算后与文案一致。
+        assert!(
+            text.contains(&format!("canvas_sha256={TRIO_CANVAS_SHA256}")),
+            "{text}"
+        );
+        let bfp = fs::read(dir.path().join("trio.bfp")).unwrap();
+        assert!(
+            text.contains(&format!("bfp_sha256={}", independent_sha256(&bfp))),
+            "{text}"
+        );
+        assert_eq!(independent_sha256(&bfp), TRIO_BFP_SHA256);
+        let zst = fs::read(dir.path().join("trio.bflog.jsonl.zst")).unwrap();
+        assert!(
+            text.contains(&format!("log_sha256={}", independent_sha256(&zst))),
+            "{text}"
+        );
+    }
+
+    /// #81 (T4)：导出的 `.bfp` 就是手推的规范化字节，恒 `has_background = 0`
+    /// （flags bit 4 为 0）、无 `background_color` 字节。
+    #[tokio::test]
+    async fn the_exported_bfp_is_the_canonical_has_background_zero_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        let request: SaveImageRequest = serde_json::from_str(r#"{"filename":"kit"}"#).unwrap();
+        server.save_image(Parameters(request)).await.unwrap();
+        let bfp = fs::read(dir.path().join("kit.bfp")).unwrap();
+        assert_eq!(bfp, TRIO_BFP_BYTES);
+        assert_eq!(bfp[5] & 0x10, 0, "has_background 必须为 0");
+    }
+
+    /// #81 (T4)：`<stem>.manifest.json` 字段恰好是规范全表，`counts` 是按色卡
+    /// 包顺序的 `[code, count]` 对，三个哈希与两份落盘字节独立复算一致，
+    /// `created_at_utc` 取自日志 header、`exported_at_utc` 为导出时刻。
+    #[tokio::test]
+    async fn save_image_manifest_fields_match_the_spec_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        let request: SaveImageRequest = serde_json::from_str(r#"{"filename":"kit"}"#).unwrap();
+        server.save_image(Parameters(request)).await.unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("kit.manifest.json")).unwrap())
+                .unwrap();
+        // 字段恰好是 T4 的全表，无缺无多。
+        let mut keys: Vec<&str> = manifest
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "bfp_file",
+                "bfp_sha256",
+                "canvas_sha256",
+                "counts",
+                "created_at_utc",
+                "exported_at_utc",
+                "git_commit",
+                "height",
+                "log_file",
+                "log_sha256",
+                "pack_ids",
+                "pixeldraw_version",
+                "schema_version",
+                "total_beads",
+                "used_colors",
+                "width"
+            ]
+        );
+        assert_eq!(manifest["schema_version"], 1);
+        assert_eq!(manifest["bfp_file"], "kit.bfp");
+        assert_eq!(manifest["log_file"], "kit.bflog.jsonl.zst");
+        assert_eq!(manifest["width"], 2);
+        assert_eq!(manifest["height"], 2);
+        assert_eq!(manifest["pack_ids"], serde_json::json!([1]));
+        assert_eq!(manifest["used_colors"], 2);
+        assert_eq!(manifest["total_beads"], 4);
+        // 画布是 (0,0)=F2 + 三颗 H2 白豆：按色卡包顺序（F2 在 H2 前）计数。
+        assert_eq!(
+            manifest["counts"],
+            serde_json::json!([["F2", 1], ["H2", 3]])
+        );
+        assert_eq!(manifest["pixeldraw_version"], env!("CARGO_PKG_VERSION"));
+        let git_commit = manifest["git_commit"].as_str().unwrap();
+        assert!(
+            git_commit == "unknown"
+                || (git_commit.len() == 40 && git_commit.chars().all(|ch| ch.is_ascii_hexdigit())),
+            "{git_commit}"
+        );
+        // 三个哈希独立复算：canvas 对 T3 字面向量，另两个对落盘字节。
+        assert_eq!(manifest["canvas_sha256"], TRIO_CANVAS_SHA256);
+        let bfp = fs::read(dir.path().join("kit.bfp")).unwrap();
+        assert_eq!(manifest["bfp_sha256"], independent_sha256(&bfp));
+        assert_eq!(manifest["bfp_sha256"], TRIO_BFP_SHA256);
+        let zst = fs::read(dir.path().join("kit.bflog.jsonl.zst")).unwrap();
+        assert_eq!(manifest["log_sha256"], independent_sha256(&zst));
+        // created_at_utc 与日志 header 同源；两个时间戳都是秒精度 UTC。
+        let jsonl = zstd::decode_all(&zst[..]).unwrap();
+        let header: serde_json::Value = serde_json::from_slice(first_jsonl_line(&jsonl)).unwrap();
+        assert_eq!(manifest["created_at_utc"], header["created_at_utc"]);
+        for key in ["created_at_utc", "exported_at_utc"] {
+            let stamp = manifest[key].as_str().unwrap();
+            assert_eq!(stamp.len(), 20, "{key}: {stamp}");
+            assert!(
+                stamp.bytes().enumerate().all(|(index, byte)| match index {
+                    4 | 7 => byte == b'-',
+                    10 => byte == b'T',
+                    13 | 16 => byte == b':',
+                    19 => byte == b'Z',
+                    _ => byte.is_ascii_digit(),
+                }),
+                "{key}: {stamp}"
+            );
+        }
+    }
+
+    /// The bytes of the first JSONL line (its trailing LF included).
+    fn first_jsonl_line(jsonl: &[u8]) -> &[u8] {
+        let end = jsonl
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap_or(jsonl.len());
+        &jsonl[..end]
+    }
+
+    /// #81 (T4)：`<stem>.bflog.jsonl.zst` 是 zstd 压缩的会话日志副本——header +
+    /// 全部 op 行 + 本次导出新追加的 finalize 行；`finalize.log_body_sha256`
+    /// 覆盖它之前的全部行（含每行 `\n`），可用独立实现复算。
+    #[tokio::test]
+    async fn the_exported_log_is_the_zstd_session_snapshot_ending_in_finalize() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        let request: SaveImageRequest = serde_json::from_str(r#"{"filename":"kit"}"#).unwrap();
+        server.save_image(Parameters(request)).await.unwrap();
+        let zst = fs::read(dir.path().join("kit.bflog.jsonl.zst")).unwrap();
+        let jsonl = zstd::decode_all(&zst[..]).unwrap();
+        assert!(jsonl.ends_with(b"\n"), "JSONL 每行都以 LF 结束");
+        let lines: Vec<&[u8]> = jsonl.split_inclusive(|byte| *byte == b'\n').collect();
+        assert_eq!(lines.len(), 3, "header + create_canvas op + finalize");
+        let header: serde_json::Value = serde_json::from_slice(first_jsonl_line(&jsonl)).unwrap();
+        assert_eq!(header["type"], "header");
+        assert_eq!(header["schema_version"], 1);
+        let op: serde_json::Value = serde_json::from_slice(lines[1]).unwrap();
+        assert_eq!(op["type"], "op");
+        assert_eq!(op["seq"], 1);
+        assert_eq!(op["tool"], "create_canvas");
+        assert_eq!(op["after_sha256"], TRIO_CANVAS_SHA256);
+        let finalize: serde_json::Value = serde_json::from_slice(lines[2]).unwrap();
+        assert_eq!(finalize["type"], "finalize");
+        assert_eq!(finalize["canvas_sha256"], TRIO_CANVAS_SHA256);
+        assert_eq!(finalize["bfp_sha256"], TRIO_BFP_SHA256);
+        assert_eq!(finalize["effective_ops"], 1);
+        assert_eq!(finalize["width"], 2);
+        assert_eq!(finalize["height"], 2);
+        assert_eq!(finalize["used_colors"], 2);
+        assert_eq!(finalize["total_beads"], 4);
+        assert_eq!(
+            finalize["counts"],
+            serde_json::json!([["F2", 1], ["H2", 3]])
+        );
+        // log_body_sha256 = finalize 之前全部行（含 \n）的 SHA-256，独立复算。
+        let body = &jsonl[..jsonl.len() - lines[2].len()];
+        assert_eq!(
+            finalize["log_body_sha256"],
+            independent_sha256(body),
+            "finalize 之前的正文哈希必须可独立复算"
+        );
+    }
+
+    /// #81 (T4)：`output=all` 一次写出三件套 + 8 倍像素画 + 拼豆图纸共五份，
+    /// 共享同一主干名；`return_preview=all` 附带本次写出的全部 PNG（按导出
+    /// 顺序、逐字节等于落盘文件）。
+    #[tokio::test]
+    async fn save_image_all_writes_five_files_sharing_one_stem() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        let request: SaveImageRequest =
+            serde_json::from_str(r#"{"filename":"kit","output":"all","return_preview":"all"}"#)
+                .unwrap();
+        let result = server.save_image(Parameters(request)).await.unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result);
+        assert!(text.contains("output=all"), "{text}");
+        assert_eq!(
+            dir_names(dir.path()),
+            [
+                "kit-pattern.png",
+                "kit.bflog.jsonl.zst",
+                "kit.bfp",
+                "kit.manifest.json",
+                "kit.png"
+            ]
+        );
+        // 两张 PNG 都回传，且就是落盘的那两份（按导出顺序：像素画、拼豆图纸）。
+        let images: Vec<Vec<u8>> = result
+            .content
+            .iter()
+            .filter_map(|block| block.as_image())
+            .map(|image| STANDARD.decode(&image.data).unwrap())
+            .collect();
+        assert_eq!(
+            images,
+            vec![
+                fs::read(dir.path().join("kit.png")).unwrap(),
+                fs::read(dir.path().join("kit-pattern.png")).unwrap()
+            ]
+        );
+    }
+
+    /// #81 (T4)：`return_preview` 与 `output` 正交——数据模式下 `pixel` 仍附
+    /// 1 张 8 倍像素画预览、`all` 只附本次实际写出的 PNG（`output=bfp` 为
+    /// 0 张）、`none` 一张不附。
+    #[tokio::test]
+    async fn return_preview_counts_stay_independent_of_the_data_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        let mut id = 0;
+        for (output, mode, expected) in [
+            ("bfp", "pixel", 1),
+            ("bfp", "all", 0),
+            ("bfp", "none", 0),
+            ("all", "pixel", 1),
+            ("all", "all", 2),
+            ("all", "none", 0),
+        ] {
+            id += 1;
+            let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
+                "filename": format!("case-{id}"),
+                "output": output,
+                "return_preview": mode,
+            }))
+            .unwrap();
+            let result = server.save_image(Parameters(request)).await.unwrap();
+            assert_ne!(result.is_error, Some(true), "{output}/{mode}");
+            assert_eq!(
+                result
+                    .content
+                    .iter()
+                    .filter(|block| block.as_image().is_some())
+                    .count(),
+                expected,
+                "{output}/{mode}: {result:?}"
+            );
+        }
+    }
+
+    /// #81 (T4)：任一派生目标已存在就整次拒绝、一个文件都不写，既有文件原样
+    /// 保留——三件套与 `all` 五件套都先全量冲突探测再落盘。
+    #[tokio::test]
+    async fn save_image_rejects_the_whole_set_when_any_derived_target_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        fs::write(dir.path().join("kit.manifest.json"), b"keep").unwrap();
+        let request: SaveImageRequest =
+            serde_json::from_str(r#"{"filename":"kit","output":"bfp"}"#).unwrap();
+        let result = server.save_image(Parameters(request)).await.unwrap();
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(tool_text(&result).contains("已存在"));
+        assert_eq!(dir_names(dir.path()), ["kit.manifest.json"]);
+        assert_eq!(
+            fs::read(dir.path().join("kit.manifest.json")).unwrap(),
+            b"keep"
+        );
+
+        fs::write(dir.path().join("kit2-pattern.png"), b"keep").unwrap();
+        let request: SaveImageRequest =
+            serde_json::from_str(r#"{"filename":"kit2","output":"all","return_preview":"none"}"#)
+                .unwrap();
+        let result = server.save_image(Parameters(request)).await.unwrap();
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            dir_names(dir.path()),
+            ["kit.manifest.json", "kit2-pattern.png"]
+        );
+        assert_eq!(
+            fs::read(dir.path().join("kit2-pattern.png")).unwrap(),
+            b"keep"
+        );
+    }
+
+    /// One `save_image` call with a name, a mode and no attached PNG.
+    async fn save_as(server: &PixelDraw, filename: &str, output: &str) -> CallToolResult {
+        let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
+            "filename": filename,
+            "output": output,
+            "return_preview": "none",
+        }))
+        .unwrap();
+        server.save_image(Parameters(request)).await.unwrap()
+    }
+
+    /// One auto-named `save_image` call (no `filename`) with no attached PNG.
+    async fn save_auto(server: &PixelDraw, output: &str) -> CallToolResult {
+        let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
+            "output": output,
+            "return_preview": "none",
+        }))
+        .unwrap();
+        server.save_image(Parameters(request)).await.unwrap()
+    }
+
+    /// One writing `draw_batch` of `x y 颜色` triplets, preview off.
+    async fn draw_pixels(server: &PixelDraw, pixels: &str) {
+        let result = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: pixels.into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+    }
+
+    /// #81 (T4)：`filename` 可省略扩展名，或带与所选 `output` 匹配的扩展名
+    /// （大小写不敏感；`output=all` 时 `.bfp` 与 `.png` 都算匹配）；不匹配的
+    /// 扩展名清晰拒绝，用户给出的大小写拼写原样保留（`cat.PNG` 仍是
+    /// `cat.PNG`，逐字节兼容旧行为）。
+    #[tokio::test]
+    async fn filename_extensions_match_the_output_and_keep_the_users_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        // 不匹配的扩展名整次拒绝，且报错点名扩展名与所选模式。
+        let result = save_as(&server, "bad1.png", "bfp").await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result).to_string();
+        assert!(text.contains(".png"), "{text}");
+        assert!(text.contains("output=bfp"), "{text}");
+        let result = save_as(&server, "bad2.bfp", "pixel").await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(!dir.path().join("bad1.png").exists());
+        assert!(!dir.path().join("bad2.bfp").exists());
+
+        // 匹配的扩展名（大小写不敏感）接受，用户拼写保留在对应文件上。
+        let result = save_as(&server, "Case.BFP", "bfp").await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            dir_names(dir.path()),
+            ["Case.BFP", "Case.bflog.jsonl.zst", "Case.manifest.json"]
+        );
+        let result = save_as(&server, "Case2.PNG", "pixel").await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(dir.path().join("Case2.PNG").exists());
+        // output=all 时 .bfp 与 .png 都算匹配。
+        for (name, extension) in [("All1", ""), ("All2.bfp", ".bfp"), ("All3.png", ".png")] {
+            let result = save_as(&server, name, "all").await;
+            assert_ne!(result.is_error, Some(true), "{name}: {result:?}");
+            let stem = name.trim_end_matches(extension);
+            for suffix in [
+                ".bfp",
+                ".bflog.jsonl.zst",
+                ".manifest.json",
+                ".png",
+                "-pattern.png",
+            ] {
+                assert!(
+                    dir.path().join(format!("{stem}{suffix}")).exists(),
+                    "{stem}{suffix}"
+                );
+            }
+        }
+    }
+
+    /// #81 (T4)：全部派生名都过既有白名单 / Windows 设备名 / 200 字节规则，
+    /// 含路径注入与尾点；补全后超限的派生名在写盘前就整次拒绝。
+    #[tokio::test]
+    async fn derived_names_enforce_the_200_byte_cap_device_names_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        // 196 字节主干 + `.bflog.jsonl.zst` = 212 字节，超出 200 字节上限。
+        let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
+            "filename": "a".repeat(196),
+            "output": "bfp",
+        }))
+        .unwrap();
+        let result = server.save_image(Parameters(request)).await.unwrap();
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(tool_text(&result).contains("200"));
+        for (filename, output) in [
+            ("NUL", "bfp"),
+            ("con.bfp", "bfp"),
+            ("COM1.bfp", "bfp"),
+            ("../escape", "bfp"),
+            (r"..\escape.bfp", "bfp"),
+            ("cat.", "bfp"),
+            ("cat..bfp", "pixel"),
+            ("-a.bfp", "bfp"),
+            ("", "all"),
+        ] {
+            let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
+                "filename": filename,
+                "output": output,
+            }))
+            .unwrap();
+            let result = server.save_image(Parameters(request)).await.unwrap();
+            assert_eq!(result.is_error, Some(true), "{filename} -> {result:?}");
+        }
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "被拒绝的 save_image 不留任何文件（含临时文件）"
+        );
+    }
+
+    /// Unix seconds `timestamp_stem` names from, widened a little so a second
+    /// boundary crossing between test and server cannot flake the auto-naming
+    /// tests.
+    fn auto_name_window() -> Vec<String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        (now - 1..=now + 2)
+            .map(|secs| format!("pixeldraw-{secs}"))
+            .collect()
+    }
+
+    /// #81 (T4)：省略 `filename` 自动命名，重试后缀 `-k` 统一插在最终派生后缀
+    /// 之前——`pixeldraw-<ts>-1.bfp` / `.bflog.jsonl.zst` / `.manifest.json` /
+    /// `.png` / `-1-pattern.png`，五份共享同一主干名。
+    #[tokio::test]
+    async fn auto_names_insert_the_retry_suffix_before_every_derived_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        // Block the unsuffixed attempt for every plausible timestamp: one file
+        // per attempt is enough, `names_taken` looks at the whole set.
+        let mut blocked = Vec::new();
+        for stem in auto_name_window() {
+            let name = format!("{stem}.bfp");
+            fs::write(dir.path().join(&name), b"blocked").unwrap();
+            blocked.push(name);
+        }
+        let result = save_auto(&server, "all").await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let mut written = dir_names(dir.path());
+        written.retain(|name| !blocked.contains(name));
+        assert_eq!(written.len(), 5, "{written:?}");
+        let mut stems = std::collections::BTreeSet::new();
+        let mut tails = Vec::new();
+        for name in &written {
+            let rest = name.strip_prefix("pixeldraw-").unwrap();
+            let (digits, tail) = rest.split_once("-1").unwrap();
+            assert!(digits.chars().all(|ch| ch.is_ascii_digit()), "{name}");
+            stems.insert(digits.to_string());
+            tails.push(tail);
+        }
+        tails.sort_unstable();
+        assert_eq!(
+            tails,
+            [
+                "-pattern.png",
+                ".bflog.jsonl.zst",
+                ".bfp",
+                ".manifest.json",
+                ".png"
+            ]
+        );
+        assert_eq!(stems.len(), 1, "五份文件共享同一主干名：{written:?}");
+    }
+
+    /// #81 (T4)：导出不清空内存日志——导出初稿 → 继续绘制 → 另存，两份日志
+    /// 各自完整、互相独立：初稿文件字节不被第二次导出改动，两份都从
+    /// `create_canvas` 起完整记录、各自以自己的 `finalize` 收尾。
+    #[tokio::test]
+    async fn two_trio_exports_keep_both_session_logs_complete_and_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        draw_pixels(&server, "1 1 明黄").await;
+        let result = save_as(&server, "draft", "bfp").await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let draft_zst = fs::read(dir.path().join("draft.bflog.jsonl.zst")).unwrap();
+
+        draw_pixels(&server, "0 1 纯黑").await;
+        let result = save_as(&server, "final", "bfp").await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        // 第一次导出的文件原样保留。
+        assert_eq!(
+            fs::read(dir.path().join("draft.bflog.jsonl.zst")).unwrap(),
+            draft_zst
+        );
+
+        let draft = zstd::decode_all(&draft_zst[..]).unwrap();
+        let final_log =
+            zstd::decode_all(&fs::read(dir.path().join("final.bflog.jsonl.zst")).unwrap()[..])
+                .unwrap();
+        let draft_lines: Vec<serde_json::Value> = draft
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        let final_lines: Vec<serde_json::Value> = final_log
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        // 初稿：header + create_canvas + 第一笔 draw_batch + finalize。
+        assert_eq!(draft_lines.len(), 4, "{draft_lines:?}");
+        assert_eq!(draft_lines[3]["type"], "finalize");
+        assert_eq!(draft_lines[3]["effective_ops"], 2);
+        // 另存：内存日志未被清空，从建画布起的全部历史 + 第二笔 + 新 finalize。
+        assert_eq!(final_lines.len(), 5, "{final_lines:?}");
+        assert_eq!(final_lines[4]["type"], "finalize");
+        assert_eq!(final_lines[4]["effective_ops"], 3);
+        // 共同的历史逐行一致，且两份 finalize 各自锚定自己的导出时刻。
+        assert_eq!(draft_lines[..3], final_lines[..3]);
+        assert_ne!(
+            draft_lines[3]["canvas_sha256"], final_lines[4]["canvas_sha256"],
+            "两次导出的画布不同，finalize 各自锚定自己的导出快照"
+        );
+    }
+
+    /// #81 (T4)：自动命名重试最多 100 个数字后缀；全部被占时整次拒绝、不写
+    /// 任何文件。
+    #[tokio::test]
+    async fn auto_names_give_up_after_the_hundredth_retry_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        let mut blocked = 0;
+        for stem in auto_name_window() {
+            fs::write(dir.path().join(format!("{stem}.bfp")), b"blocked").unwrap();
+            blocked += 1;
+            for retry in 1..=100 {
+                fs::write(dir.path().join(format!("{stem}-{retry}.bfp")), b"blocked").unwrap();
+                blocked += 1;
+            }
+        }
+        let result = save_auto(&server, "bfp").await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(tool_text(&result).contains("已存在"));
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            blocked,
+            "放弃重试时不写任何文件"
+        );
+    }
+
     /// #43: the canvas lock is a plain `std::sync::Mutex`. Every critical
     /// section is synchronous in-memory canvas work plus a frame snapshot, so
     /// the lock needs no async mutex semantics and cannot be held across an
@@ -4740,6 +5748,11 @@ mod tests {
             "pattern::encode_grid_preview(",
             "plan_exports(",
             "persist_exports(",
+            // #81 (T4): the data trio is heavy work of its own.
+            "encode_bfp(",
+            "export_jsonl(",
+            "zstd::encode_all(",
+            "serde_json::to_vec_pretty(",
         ] {
             assert_eq!(
                 production.matches(heavy).count(),
@@ -4752,7 +5765,9 @@ mod tests {
             "spawn_blocking(move || pattern::encode_png(&frame))",
             "spawn_blocking(move || pattern::encode_grid_preview(&frame, bounds))",
             "spawn_blocking(move || plan_exports(&output_dir, &base, &roles, autogenerated))",
-            "spawn_blocking(move || persist_exports(&output_dir, &plan, &exports))",
+            // #81 (T4): the payload builder is name-driven, so the seam spells it.
+            "spawn_blocking(move || persist_exports(&output_dir, &plan, &build))",
+            "spawn_blocking(move || build_data_trio(frame, log, counts))",
         ] {
             assert!(
                 production.contains(seam),

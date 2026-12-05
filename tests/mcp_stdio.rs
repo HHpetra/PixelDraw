@@ -219,8 +219,10 @@ fn stdio_draws_and_saves_outside_the_working_directory() {
     let saved = process.request(
         5,
         "tools/call",
+        // #81 (T4): the default `output` moved to `bfp`; this test pins the
+        // pixel-art PNG landing in `--output-dir`, so it names the mode.
         json!({
-            "name": "save_image", "arguments": {"filename": "first-icon.png"}
+            "name": "save_image", "arguments": {"filename": "first-icon.png", "output": "pixel"}
         }),
     );
     let saved_png = response_png(&saved);
@@ -274,13 +276,17 @@ fn stdio_exports_both_with_empty_background_and_clear() {
         .iter()
         .find(|t| t["name"] == "save_image")
         .unwrap();
-    let reference = save["inputSchema"]["properties"]["output"]["$ref"]
-        .as_str()
-        .unwrap();
+    let output_property = &save["inputSchema"]["properties"]["output"];
+    // #81 (T4): the enum grew `bfp` / `all` and the default moved to `bfp`.
+    assert_eq!(output_property["default"], "bfp", "{output_property}");
+    let reference = output_property["$ref"].as_str().unwrap();
     let output_schema = save["inputSchema"]
         .pointer(reference.trim_start_matches('#'))
         .unwrap();
-    assert_eq!(output_schema["enum"], json!(["pixel", "pattern", "both"]));
+    assert_eq!(
+        output_schema["enum"],
+        json!(["bfp", "pixel", "pattern", "both", "all"])
+    );
     let created = process.request(
         3,
         "tools/call",
@@ -4549,7 +4555,9 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         ("match_colors", "感知色差匹配", true, false, true, false),
         ("draw_batch", "批量有序绘制", false, false, false, false),
         ("undo", "撤回绘制步骤", false, true, false, false),
-        ("save_image", "导出 PNG 图像", false, false, false, true),
+        // #81 (T4): the default export is the data trio, so the title no longer
+        // says "PNG" only.
+        ("save_image", "导出图纸与数据包", false, false, false, true),
     ];
     let tools = listed["tools"].as_array().expect("tools array");
     assert_eq!(tools.len(), expected.len(), "{listed}");
@@ -7100,6 +7108,12 @@ fn stdio_tool_descriptions_stay_slim_and_keep_the_key_contracts() {
         "pixel",
         "pattern",
         "both",
+        // #81 (T4): the data trio and its `output=all` combination are part of
+        // the published contract now.
+        "bfp",
+        "all",
+        ".manifest.json",
+        "canvas_sha256",
         "不覆盖",
         "-pattern",
         "200 字节",
