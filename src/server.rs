@@ -41,7 +41,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "创建指定尺寸的像素图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明，不计豆数）。可选 background_color 为当前色表的中文名或 MARD 色号：整张铺该色豆；省略时与只传 background 相同。background 为 empty 时不能同时传 background_color。宽和高必须在 1 到 128 之间。(0,0) 为左上角。palette 为色表模式：\"24\"、\"144\" 或 \"221\"，默认 \"221\"。色表在创建时锁定，绘制中途不可更改；要换色表请重新 create_canvas（会覆盖当前图纸）。颜色非法时不创建、不覆盖已有图纸。可选 ops 携带初始绘制（与 draw_batch 的 ops 同构，1 到 256 步、按顺序原子执行；任一步非法则整次失败，不覆盖已有图纸与历史），成功后初始 ops 就是初始画面、undo 从 0 步开始。可选 preview 取 pixel（8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）；带 ops 时省略默认 pixel，未传 ops 且省略时只返回文本。创建后用 draw_batch 作画，画错可用 undo 撤回；带 ops 的成功文本内含画布摘要。",
+        description = "创建指定尺寸的像素图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明，不计豆数）。可选 background_color 为当前色表的中文名或 MARD 色号：整张铺该色豆；省略时与只传 background 相同。background 为 empty 时不能同时传 background_color。宽和高必须在 1 到 128 之间。(0,0) 为左上角。palette 为色表模式：\"24\"、\"144\" 或 \"221\"，默认 \"221\"。色表在创建时锁定，绘制中途不可更改；要换色表请重新 create_canvas（会覆盖当前图纸）。颜色非法时不创建、不覆盖已有图纸。可选 ops 携带初始绘制（与 draw_batch 的 ops 同构，1 到 1024 步、按顺序原子执行；任一步非法则整次失败，不覆盖已有图纸与历史），成功后初始 ops 就是初始画面、undo 从 0 步开始。可选 preview 取 pixel（8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）；带 ops 时省略默认 pixel，未传 ops 且省略时只返回文本。创建后用 draw_batch 作画，画错可用 undo 撤回；带 ops 的成功文本内含画布摘要。",
         annotations(
             title = "新建像素图纸",
             read_only_hint = false,
@@ -257,7 +257,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "批量绘制：多笔有序操作一次提交、原子执行，只返回最终一张预览。适合多笔绘制：需要多笔时一次画完，避免拆成多次调用打乱顺序。ops 数组按顺序执行，每项用 type 区分 11 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / replace_color / copy_region（字段见各操作的 Schema 说明）。任一步非法则整批拒绝且画布不变；成功时整批只记一次 undo。可选 preview 取 pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。成功文本内含画布摘要：宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数（空格不计）与按色表顺序的 code: count 列表。最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号，用 - 清为空格，不是 H2 白豆）；大面积再用图元。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边用 brush=1|2|4|8 控制线宽（向右下扩展 N×N，坐标不必对齐网格），填充与 flood_fill 忽略 brush；pixels 的粗笔刷同样从落点向右下涂满 N×N 并裁剪到画布，不要求网格对齐。7 个图元 line/rect/triangle/circle/ellipse/diamond/curve 的 color 可用 - 挖空为空格（不是 H2 白豆）。它们的坐标（curve 的全部路径点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。circle 用左上角 (x, y) 与直径 diameter；ellipse 用左上角 (x, y)、宽 width、高 height；diamond 用左上角 (x, y) 与外接矩形宽 width、高 height（三者的尺寸均为 ≥1 的整数，超过 512 按 512；ellipse 宽高相等时与同直径的圆逐格相同；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形。flood_fill 从种子点四连通替换同色号区域。replace_color 换色有两种互斥写法：from 与 to 成对给定（把 from 的格子全部改写为 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、A→B 与 B→C 不串色，多个键解析为同一源却映射不同新值按冲突拒绝）；可选含端点区域 x0/y0/x1/y1（4 个坐标全给或全省略，反序归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 二选一），源区域端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空时产生非阻塞警告且不改画布。颜色用当前色表的中文名或 MARD 色号；完整色表调用 list_colors。严格拒绝未知字段。",
+        description = "批量绘制：多笔有序操作一次提交、原子执行，只返回最终一张预览。适合多笔绘制：需要多笔时一次画完，避免拆成多次调用打乱顺序。ops 数组按顺序执行，每项用 type 区分 11 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / replace_color / copy_region（字段见各操作的 Schema 说明）。任一步非法则整批拒绝且画布不变；成功时整批只记一次 undo。可选 preview 取 pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。成功文本内含画布摘要：宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数（空格不计）与按色表顺序的 code: count 列表。最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号，用 - 清为空格，不是 H2 白豆）；大面积再用图元。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边用 brush=1|2|4|8 控制线宽（向右下扩展 N×N，坐标不必对齐网格），填充与 flood_fill 忽略 brush；pixels 的粗笔刷同样从落点向右下涂满 N×N 并裁剪到画布，不要求网格对齐。7 个图元 line/rect/triangle/circle/ellipse/diamond/curve 的 color 可用 - 挖空为空格（不是 H2 白豆）。它们的坐标（curve 的全部路径点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。circle 用左上角 (x, y) 与直径 diameter；ellipse 用左上角 (x, y)、宽 width、高 height；diamond 用左上角 (x, y) 与外接矩形宽 width、高 height（三者的尺寸均为 ≥1 的整数，超过 512 按 512；ellipse 宽高相等时与同直径的圆逐格相同；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形。flood_fill 从种子点四连通替换同色号区域。replace_color 换色有两种互斥写法：from 与 to 成对给定（把 from 的格子全部改写为 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、A→B 与 B→C 不串色，多个键解析为同一源却映射不同新值按冲突拒绝）；可选含端点区域 x0/y0/x1/y1（4 个坐标全给或全省略，反序归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 二选一），源区域端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空时产生非阻塞警告且不改画布。颜色用当前色表的中文名或 MARD 色号；完整色表调用 list_colors。严格拒绝未知字段。",
         annotations(
             title = "批量有序绘制",
             read_only_hint = false,
@@ -423,7 +423,7 @@ impl ServerHandler for PixelDraw {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "PixelDraw：用强约束像素指令绘图，不要直接文生图。共 5 个工具。流程：create_canvas(width, height, palette?, background?, background_color?, ops?, preview?) 建图并锁定色表（ops 可带初始绘制，与 draw_batch 的 ops 同构、按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸；初始 ops 就是初始画面，undo 从 0 步开始；preview 取 pixel/grid/none，带 ops 时默认 pixel，未传 ops 且省略时只回文本）→ draw_batch 多笔一次提交作画（ops 有序数组，原子执行；preview 可选 pixel（默认）/grid/none，成功文本内含画布摘要；多笔请合并进一次调用，禁止并行调用多个工具，会打乱顺序）→ 看 8 倍预览继续修改调整（画错用 undo 撤回）→ save_image 保存。需要查色时用 list_colors（可按 series 过滤色系）。draw_batch 的 ops 用 type 区分 11 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / replace_color / copy_region。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号；用 - 清为空格，不是 H2 白豆），大面积再用图元；7 个几何图元的 color 同样可用 - 挖空为空格。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N 并裁剪；pixels 的粗笔刷同样向右下扩展 N×N 并裁剪到画布，不要求网格对齐）。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y)、宽 width 与高 height，diamond 用左上角 (x,y) 与外接矩形宽 width、高 height（尺寸均为 ≥1 的整数，超过 512 按 512；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，fill=false 取该填充的 1 格轮廓；diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形）。7 个图元 line/rect/triangle/circle/ellipse/diamond/curve 的坐标（curve 的全部路径点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点。flood_fill 从种子点四连通替换同色号区域。replace_color 无状态换色有两种互斥写法：from 与 to 成对给定（把 from 在整张图纸或可选含端点区域 (x0,y0)-(x1,y1)（4 个坐标全给或全省略，反序归一化）内全部改成 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、不串色，同源不同目标按冲突拒绝）；恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域到 dx/dy 或 tx/ty 指定的位置（两组寻址只能给一组），源端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空产生非阻塞警告且不改画布。所有操作严格拒绝未知字段；颜色非法、坐标超出 -128..=256 范围时整批拒绝、画布不变。draw_batch 最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝。每次成功的 draw_batch 记一步 undo，create_canvas 清空历史；undo({ steps? }) 撤回最近步骤（默认 1，0 报错）。颜色只用当前锁定色表的中文名或 MARD 色号；完整色表用 list_colors（每行「中文名 色号 #RRGGBB」，series 取 A、B、C、D、E、F、G、H、M）。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both；不覆盖已有文件。tools/list 的 JSON Schema 带枚举/范围/长度约束，各工具带标准 MCP Tool Annotations。",
+                "PixelDraw：用强约束像素指令绘图，不要直接文生图。共 5 个工具。流程：create_canvas(width, height, palette?, background?, background_color?, ops?, preview?) 建图并锁定色表（ops 可带初始绘制，与 draw_batch 的 ops 同构、按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸；初始 ops 就是初始画面，undo 从 0 步开始；preview 取 pixel/grid/none，带 ops 时默认 pixel，未传 ops 且省略时只回文本）→ draw_batch 多笔一次提交作画（ops 有序数组，原子执行；preview 可选 pixel（默认）/grid/none，成功文本内含画布摘要；多笔请合并进一次调用，禁止并行调用多个工具，会打乱顺序）→ 看 8 倍预览继续修改调整（画错用 undo 撤回）→ save_image 保存。需要查色时用 list_colors（可按 series 过滤色系）。draw_batch 的 ops 用 type 区分 11 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / replace_color / copy_region。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号；用 - 清为空格，不是 H2 白豆），大面积再用图元；7 个几何图元的 color 同样可用 - 挖空为空格。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N 并裁剪；pixels 的粗笔刷同样向右下扩展 N×N 并裁剪到画布，不要求网格对齐）。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y)、宽 width 与高 height，diamond 用左上角 (x,y) 与外接矩形宽 width、高 height（尺寸均为 ≥1 的整数，超过 512 按 512；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，fill=false 取该填充的 1 格轮廓；diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形）。7 个图元 line/rect/triangle/circle/ellipse/diamond/curve 的坐标（curve 的全部路径点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点。flood_fill 从种子点四连通替换同色号区域。replace_color 无状态换色有两种互斥写法：from 与 to 成对给定（把 from 在整张图纸或可选含端点区域 (x0,y0)-(x1,y1)（4 个坐标全给或全省略，反序归一化）内全部改成 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、不串色，同源不同目标按冲突拒绝）；恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域到 dx/dy 或 tx/ty 指定的位置（两组寻址只能给一组），源端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空产生非阻塞警告且不改画布。所有操作严格拒绝未知字段；颜色非法、坐标超出 -128..=256 范围时整批拒绝、画布不变。draw_batch 最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝。每次成功的 draw_batch 记一步 undo，create_canvas 清空历史；undo({ steps? }) 撤回最近步骤（默认 1，0 报错）。颜色只用当前锁定色表的中文名或 MARD 色号；完整色表用 list_colors（每行「中文名 色号 #RRGGBB」，series 取 A、B、C、D、E、F、G、H、M）。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both；不覆盖已有文件。tools/list 的 JSON Schema 带枚举/范围/长度约束，各工具带标准 MCP Tool Annotations。",
             )
     }
 }
@@ -2549,6 +2549,81 @@ mod tests {
         let canvas = guard.as_ref().unwrap();
         assert_eq!(canvas.codes(), blank);
         assert_eq!(canvas.undo_len(), 0);
+    }
+
+    /// #61 (T6): `create_canvas.ops` and `draw_batch.ops` share one step cap —
+    /// 1024 steps execute and 1025 are rejected before anything runs, naming
+    /// the cap — and neither entry point accepts more than the other.
+    #[tokio::test]
+    async fn batch_caps_accept_1024_steps_and_reject_1025_on_both_entry_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let step = || DrawOp::Pixels(DrawPixelsRequest {
+            pixels: "0 0 纯黑".into(),
+            brush: None,
+        });
+        let accepted: Vec<DrawOp> = (0..1024).map(|_| step()).collect();
+        let mut rejected = accepted.clone();
+        rejected.push(step());
+
+        let created = server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                ops: Some(accepted.clone()),
+                preview: Some(PreviewMode::None),
+                width: 8,
+                height: 8,
+                palette: Some("24".into()),
+                background: Background::White,
+                background_color: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(created.is_error, Some(true), "{created:?}");
+        let drawn = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: accepted,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(drawn.is_error, Some(true), "{drawn:?}");
+        assert!(
+            tool_text(&drawn).contains("批量已执行 1024 步"),
+            "{}",
+            tool_text(&drawn)
+        );
+
+        let over_create = server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                ops: Some(rejected.clone()),
+                preview: Some(PreviewMode::None),
+                width: 8,
+                height: 8,
+                palette: Some("24".into()),
+                background: Background::White,
+                background_color: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(over_create.is_error, Some(true));
+        assert!(
+            tool_text(&over_create).contains("批量操作不能超过 1024 步"),
+            "{}",
+            tool_text(&over_create)
+        );
+        let over_batch = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: rejected,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(over_batch.is_error, Some(true));
+        assert!(
+            tool_text(&over_batch).contains("批量操作不能超过 1024 步"),
+            "{}",
+            tool_text(&over_batch)
+        );
     }
 
     #[tokio::test]

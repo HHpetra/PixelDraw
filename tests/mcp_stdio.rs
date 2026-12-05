@@ -683,10 +683,10 @@ fn stdio_create_canvas_with_illegal_ops_keeps_the_old_canvas_and_history() {
     assert!(text.contains("整批已拒绝"), "{text}");
 
     // The same whole-call rejection for the other illegal `ops` shapes: an
-    // empty array (the schema's `minItems: 1`), 257 steps (the shared 256-step
-    // cap) and a `pixels` batch over the shared 2 MiB budget.
+    // empty array (the schema's `minItems: 1`), 1025 steps (the shared
+    // 1024-step cap) and a `pixels` batch over the shared 2 MiB budget.
     let mib = " ".repeat(1024 * 1024);
-    let over_limit: Vec<Value> = (0..257)
+    let over_limit: Vec<Value> = (0..1025)
         .map(|_| json!({"type":"pixels","pixels":"0 0 纯黑"}))
         .collect();
     let rejections: [(&str, Value, &str); 4] = [
@@ -699,7 +699,7 @@ fn stdio_create_canvas_with_illegal_ops_keeps_the_old_canvas_and_history() {
             "整批已拒绝",
         ),
         ("empty ops", json!([]), "ops 不能为空"),
-        ("over limit", json!(over_limit), "256"),
+        ("over limit", json!(over_limit), "1024"),
         (
             "pixels budget",
             json!([
@@ -2650,15 +2650,15 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
 
     let ops = &batch["properties"]["ops"];
     assert_eq!(ops["minItems"], 1, "{ops}");
-    assert_eq!(ops["maxItems"], 256, "{ops}");
+    assert_eq!(ops["maxItems"], 1024, "{ops}");
 
     // #58 (T3): `create_canvas`'s optional initial `ops` shares the batch
-    // bounds (1..=256 steps), both `create_canvas` and `draw_batch` publish the
+    // bounds (1..=1024 steps), both `create_canvas` and `draw_batch` publish the
     // `preview` enum `pixel` / `grid` / `none` with a Chinese field
     // description, and the strict field sets stay `additionalProperties: false`.
     let create_ops = &create["properties"]["ops"];
     assert_eq!(create_ops["minItems"], 1, "{create_ops}");
-    assert_eq!(create_ops["maxItems"], 256, "{create_ops}");
+    assert_eq!(create_ops["maxItems"], 1024, "{create_ops}");
     for name in ["create_canvas", "draw_batch"] {
         let input = &tool(&listed, name)["inputSchema"];
         let preview = &input["properties"]["preview"];
