@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::num::NonZeroU8;
 
@@ -185,7 +186,11 @@ pub struct Canvas {
     /// for `background: empty` until [`Canvas::fill_background`] sets a color.
     /// Drawing tools do not change it.
     background: Cell,
-    undo: Vec<Snapshot>,
+    /// One snapshot per undo step, oldest at the front.
+    ///
+    /// Capped at [`MAX_UNDO`]: pushing past the cap evicts the oldest step from
+    /// the front, and [`Canvas::undo`] pops the newest one from the back.
+    undo: VecDeque<Snapshot>,
     /// Pre-batch state, held while [`Canvas::begin_batch`] is active so the
     /// whole batch collapses into one undo step on [`Canvas::end_batch`].
     pending_batch: Option<Snapshot>,
@@ -220,7 +225,7 @@ impl Canvas {
             mode,
             cells: vec![background; len],
             background,
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             pending_batch: None,
             batch_wrote: false,
         })
@@ -258,7 +263,7 @@ impl Canvas {
             mode,
             cells: vec![background; len],
             background,
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             pending_batch: None,
             batch_wrote: false,
         })
@@ -351,31 +356,36 @@ impl Canvas {
         }
     }
 
-    /// Record the pre-write state as one undo step.
+    /// Pre-write state to commit later as one undo step.
     ///
-    /// Inside a batch, ops defer to the batch snapshot taken by
-    /// [`Canvas::begin_batch`]; the step is pushed once in [`Canvas::end_batch`].
-    fn push_undo(&mut self) {
+    /// Returns `None` inside a batch: the snapshot taken by
+    /// [`Canvas::begin_batch`] already covers every op in the batch, and
+    /// [`Canvas::end_batch`] decides whether that one step is kept.
+    fn undo_snapshot(&self) -> Option<Snapshot> {
         if self.pending_batch.is_some() {
-            return;
+            return None;
         }
-        self.push_snapshot(self.snapshot());
+        Some(self.snapshot())
+    }
+
+    /// Commit a snapshot taken before a write.
+    ///
+    /// Callers take the snapshot up front, then commit only once the write has
+    /// actually written a cell (or changed the remembered background color).
+    /// This is why a draw that is fully clipped never pushes a step: it cannot
+    /// evict the oldest snapshot when the history is already full, and there is
+    /// no "push, then pop" pair to keep in sync.
+    fn commit_undo(&mut self, snapshot: Option<Snapshot>) {
+        if let Some(snapshot) = snapshot {
+            self.push_snapshot(snapshot);
+        }
     }
 
     fn push_snapshot(&mut self, snapshot: Snapshot) {
-        self.undo.push(snapshot);
+        self.undo.push_back(snapshot);
         if self.undo.len() > MAX_UNDO {
-            self.undo.remove(0);
+            self.undo.pop_front();
         }
-    }
-
-    /// Drop the undo step pushed for a write that ended up painting nothing.
-    /// Inside a batch the snapshot is committed only at [`Canvas::end_batch`].
-    fn discard_undo(&mut self) {
-        if self.pending_batch.is_some() {
-            return;
-        }
-        self.undo.pop();
     }
 
     /// Number of undo steps currently available.
@@ -419,7 +429,7 @@ impl Canvas {
         }
         let steps = steps.min(self.undo.len());
         for _ in 0..steps {
-            let Some(snap) = self.undo.pop() else {
+            let Some(snap) = self.undo.pop_back() else {
                 break;
             };
             self.cells = snap.cells;
@@ -430,6 +440,13 @@ impl Canvas {
 
     /// Validate the whole batch, then paint. Any invalid stamp rejects everything.
     /// Returns how many distinct canvas cells were written.
+    ///
+    /// A cell that already holds the same bead code still counts as written, so
+    /// any call that stamps at least one cell records one undo step even when
+    /// the picture does not change. This matches the other shape painters and
+    /// [`Self::paint_shape_points`]; [`Self::flood_fill`],
+    /// [`Self::fill_background`], [`Self::move_region`] and [`Self::copy_region`]
+    /// instead record a step only when a bead actually changes.
     pub fn paint(
         &mut self,
         updates: &[PixelUpdate],
@@ -463,7 +480,7 @@ impl Canvas {
         if resolved.is_empty() {
             return Ok(0);
         }
-        self.push_undo();
+        let snapshot = self.undo_snapshot();
         let mut touched = vec![false; self.cells.len()];
         let mut written = 0usize;
         for (x, y, cell) in resolved {
@@ -477,6 +494,9 @@ impl Canvas {
                     }
                 }
             }
+        }
+        if written > 0 {
+            self.commit_undo(snapshot);
         }
         Ok(written)
     }
@@ -516,8 +536,13 @@ impl Canvas {
 
     /// Paint pre-rasterized shape points with a brush stamp on each point.
     /// Coordinates may fall outside the canvas; those stamps are clipped.
-    /// Records one undo step only when at least one cell is written.
     /// `-` is not a shape color; motif placement accepts it in [`Self::paint_motif`].
+    ///
+    /// Records one undo step when at least one cell is stamped, even if every
+    /// stamped cell already holds the same bead code (the contract shared with
+    /// [`Self::paint`]). A shape whose stamps miss the canvas entirely records
+    /// no step. That differs from the no-change rule of [`Self::flood_fill`],
+    /// [`Self::fill_background`] and the transplant tools.
     pub fn paint_shape_points(
         &mut self,
         points: &[(i32, i32)],
@@ -548,11 +573,13 @@ impl Canvas {
     /// Stamp `stamp`×`stamp` blocks on pre-rasterized points.
     ///
     /// `None` clears those cells to empty (not an H2 bead). Blocks that fall
-    /// outside the canvas are clipped. One undo step is recorded only when at
-    /// least one cell is written. The hit test happens before [`Self::push_undo`]:
-    /// pushing a snapshot and then discarding it would evict the oldest step
-    /// when the history is already full. The remembered background color is
-    /// unchanged. The returned count is distinct cells, not `points × stamp²`.
+    /// outside the canvas are clipped. The hit test runs first: a point set that
+    /// cannot reach the canvas returns without taking a snapshot, so it records
+    /// no step and cannot evict the oldest one when the history is full. The
+    /// snapshot is taken before the writes and committed only after at least one
+    /// cell was stamped, so no step is ever pushed and then dropped. The
+    /// remembered background color is unchanged. The returned count is distinct
+    /// cells, not `points × stamp²`.
     fn stamp_points(&mut self, points: &[(i32, i32)], cell: Cell, stamp: u32) -> usize {
         if !points
             .iter()
@@ -560,13 +587,16 @@ impl Canvas {
         {
             return 0;
         }
-        self.push_undo();
+        let snapshot = self.undo_snapshot();
         let mut touched = vec![false; self.cells.len()];
         let mut written = 0;
         for &(x, y) in points {
             written += self.stamp_block(x, y, cell, stamp, &mut touched);
         }
         debug_assert!(written > 0, "hit test and stamp_block disagreed");
+        if written > 0 {
+            self.commit_undo(snapshot);
+        }
         written
     }
 
@@ -824,6 +854,9 @@ impl Canvas {
     /// 4-connected flood fill replacing the seed bead code (or empty cells).
     /// Returns pixels changed; empty cells are distinct from white beads.
     /// `color` may be `-` to clear the region back to empty cells.
+    ///
+    /// A seed that already holds the target bead changes nothing and records no
+    /// undo step, unlike a same-color repaint through [`Self::paint`].
     pub fn flood_fill(&mut self, x: u32, y: u32, color: &str) -> Result<usize, CanvasError> {
         self.require_point(x, y)?;
         let fill = if color.trim() == "-" {
@@ -837,7 +870,7 @@ impl Canvas {
         if target == fill {
             return Ok(0);
         }
-        self.push_undo();
+        let snapshot = self.undo_snapshot();
         let mut stack = vec![(x, y)];
         let mut written = 0;
         while let Some((px, py)) = stack.pop() {
@@ -860,8 +893,9 @@ impl Canvas {
                 stack.push((px, py + 1));
             }
         }
-        if written == 0 {
-            self.discard_undo();
+        debug_assert!(written > 0, "the seed cell always matches the target");
+        if written > 0 {
+            self.commit_undo(snapshot);
         }
         Ok(written)
     }
@@ -882,17 +916,18 @@ impl Canvas {
         if changed == 0 && !background_changed {
             return Ok(0);
         }
-        self.push_undo();
+        // A metadata-only update writes no cell, but still records a step: undo
+        // has to restore the previous remembered color.
+        let snapshot = self.undo_snapshot();
         if changed > 0 {
             self.cells.fill(fill);
             self.batch_wrote = true;
         }
         self.background = fill;
-        // A metadata-only update writes no cell, but the batch still has to keep
-        // the pre-change snapshot so undo can restore the old color.
         if background_changed {
             self.batch_wrote = true;
         }
+        self.commit_undo(snapshot);
         Ok(changed)
     }
 
@@ -1021,8 +1056,11 @@ impl Canvas {
         // Read first, then erase, then write, so a one-cell shift does not
         // sample cells that this same call has already overwritten.
         let mut next = self.cells.clone();
-        blit_region(
+        // One scan over the affected cells yields `written`; `changed` is just
+        // its `> 0` form, so no second whole-grid comparison is needed.
+        let written = blit_region(
             &mut next,
+            &self.cells,
             self.width,
             &buffer,
             &place,
@@ -1030,12 +1068,8 @@ impl Canvas {
             self.background,
         );
         let outcome = RegionOutcome {
-            changed: next != self.cells,
-            written: next
-                .iter()
-                .zip(self.cells.iter())
-                .filter(|(after, before)| after != before)
-                .count(),
+            changed: written > 0,
+            written,
             x0: sx0,
             y0: sy0,
             x1: sx1,
@@ -1048,10 +1082,11 @@ impl Canvas {
         if !outcome.changed {
             return Ok(outcome);
         }
-        self.push_undo();
+        let snapshot = self.undo_snapshot();
         // The whole grid changes at once: copy the planned cells over instead of
         // resolving bead codes back into colors cell by cell.
         self.cells = next;
+        self.commit_undo(snapshot);
         self.batch_wrote = true;
         Ok(outcome)
     }
@@ -1105,28 +1140,53 @@ struct PlacedRegion {
     h: u32,
 }
 
+impl PlacedRegion {
+    /// True when the destination stamp also writes `(x, y)`.
+    fn covers(&self, x: u32, y: u32) -> bool {
+        x >= self.tx && x < self.tx + self.w && y >= self.ty && y < self.ty + self.h
+    }
+}
+
 /// Erase `place`'s source (move only), then stamp the buffer onto the destination.
+///
+/// Returns how many distinct cells end up with a different bead code. Every cell
+/// is compared exactly once against `before`, the untouched grid: source cells
+/// that the destination also covers are counted when the destination writes
+/// them, not when the source is erased.
 fn blit_region(
     cells: &mut [Cell],
+    before: &[Cell],
     width: u32,
     buffer: &[Cell],
     place: &PlacedRegion,
     erase_source: bool,
     background: Cell,
-) {
+) -> usize {
+    let mut written = 0;
     if erase_source {
         for y in place.sy0..=place.sy1 {
             for x in place.sx0..=place.sx1 {
-                cells[(y * width + x) as usize] = background;
+                if place.covers(x, y) {
+                    continue;
+                }
+                let index = (y * width + x) as usize;
+                cells[index] = background;
+                if before[index] != background {
+                    written += 1;
+                }
             }
         }
     }
     for row in 0..place.h {
         for col in 0..place.w {
-            cells[((place.ty + row) * width + (place.tx + col)) as usize] =
-                buffer[(row * place.w + col) as usize];
+            let index = ((place.ty + row) * width + (place.tx + col)) as usize;
+            cells[index] = buffer[(row * place.w + col) as usize];
+            if before[index] != cells[index] {
+                written += 1;
+            }
         }
     }
+    written
 }
 
 #[cfg(test)]
@@ -1650,6 +1710,206 @@ mod tests {
         canvas.flood_fill(0, 0, "H7").unwrap();
         canvas.end_batch();
         assert_eq!(canvas.undo_len(), 1);
+    }
+
+    /// Paint one bead per cell until the undo history is full.
+    ///
+    /// Needs a canvas with at least [`MAX_UNDO`] cells; every step writes one
+    /// fresh cell, so the history reaches the cap without any no-op step.
+    fn paint_full_undo_history(canvas: &mut Canvas) {
+        let width = canvas.width();
+        for i in 0..MAX_UNDO {
+            let x = (i as u32) % width;
+            let y = (i as u32) / width;
+            let color = if i % 2 == 0 { "正红" } else { "纯黑" };
+            canvas.paint(&[stamp(x, y, color)], BrushSize::One).unwrap();
+        }
+        assert_eq!(canvas.undo_len(), MAX_UNDO);
+    }
+
+    #[test]
+    fn fully_clipped_shapes_keep_the_oldest_step_of_a_full_history() {
+        // 8×8 canvas: legal anchors whose every rasterized cell is outside.
+        // This used to push a snapshot, evict the oldest step at the cap, and
+        // then drop the new one, leaving 63 steps where 64 were promised.
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
+        let blank = canvas.codes().to_vec();
+        paint_full_undo_history(&mut canvas);
+        let full = canvas.codes().to_vec();
+
+        let written = [
+            canvas
+                .paint_circle(7, 7, 512, "碧绿", true, BrushSize::One)
+                .unwrap(),
+            canvas
+                .paint_circle(7, 7, 512, "碧绿", false, BrushSize::One)
+                .unwrap(),
+            canvas
+                .paint_ellipse(7, 7, 512, 511, "湖蓝", true, BrushSize::One)
+                .unwrap(),
+            canvas
+                .paint_ellipse(7, 7, 511, 512, "湖蓝", false, BrushSize::One)
+                .unwrap(),
+        ];
+        assert_eq!(written, [0, 0, 0, 0]);
+        assert_eq!(canvas.undo_len(), MAX_UNDO);
+        assert_eq!(canvas.codes(), full.as_slice());
+
+        // Every one of the 64 earlier steps is still reachable, so undoing all
+        // of them lands back on the blank canvas the history started from.
+        canvas.undo(MAX_UNDO).unwrap();
+        assert_eq!(canvas.codes(), blank.as_slice());
+        assert_eq!(canvas.undo_len(), 0);
+    }
+
+    #[test]
+    fn repeated_zero_hit_shapes_leave_a_full_history_untouched() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        let blank = canvas.codes().to_vec();
+        paint_full_undo_history(&mut canvas);
+        let full = canvas.codes().to_vec();
+
+        for _ in 0..5 {
+            // Brush footprints that miss the 8×8 canvas on every point.
+            assert_eq!(
+                canvas
+                    .paint_shape_points(&[(9, 9), (9, 0), (0, 9)], "纯黑", BrushSize::Four)
+                    .unwrap(),
+                0
+            );
+            // 十字 at scale 8 from (7, 7): every occupied block is off-canvas.
+            assert_eq!(
+                canvas
+                    .paint_motif("十字", 7, 7, "纯黑", Some(8), None)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                canvas
+                    .paint_circle(7, 7, 512, "正红", false, BrushSize::One)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(canvas.undo_len(), MAX_UNDO);
+            assert_eq!(canvas.codes(), full.as_slice());
+        }
+
+        canvas.undo(MAX_UNDO).unwrap();
+        assert_eq!(canvas.codes(), blank.as_slice());
+    }
+
+    #[test]
+    fn clipped_shape_in_a_full_batch_keeps_the_pre_batch_state() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
+        paint_full_undo_history(&mut canvas);
+        let before = canvas.codes().to_vec();
+
+        // A batch made only of fully clipped ops writes nothing, so it records
+        // no empty step and does not evict an older one.
+        canvas.begin_batch();
+        assert_eq!(
+            canvas
+                .paint_motif("十字", 7, 7, "纯黑", Some(8), None)
+                .unwrap(),
+            0
+        );
+        canvas.end_batch();
+        assert_eq!(canvas.undo_len(), MAX_UNDO);
+        assert_eq!(canvas.codes(), before.as_slice());
+
+        // Mixing a clipped op with a real one keeps one step for the batch, and
+        // that step restores the state from before the batch.
+        canvas.begin_batch();
+        assert_eq!(
+            canvas
+                .paint_motif("十字", 7, 7, "纯黑", Some(8), None)
+                .unwrap(),
+            0
+        );
+        canvas
+            .paint(&[stamp(0, 0, "明黄")], BrushSize::One)
+            .unwrap();
+        canvas.end_batch();
+        assert_eq!(canvas.undo_len(), MAX_UNDO);
+        assert_ne!(canvas.codes(), before.as_slice());
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.codes(), before.as_slice());
+        assert_eq!(canvas.undo_len(), MAX_UNDO - 1);
+    }
+
+    #[test]
+    fn transplant_changed_agrees_with_written() {
+        let mut canvas = Canvas::new(6, 6, PaletteMode::Colors221).unwrap();
+        // A uniform background block copied onto the same background changes no
+        // cell: nothing is written and no undo step is recorded.
+        let copied = canvas
+            .copy_region(0, 0, 2, 2, Some(2), Some(2), None, None)
+            .unwrap();
+        assert!(!copied.changed);
+        assert_eq!(copied.written, 0);
+        let moved = canvas
+            .move_region(0, 0, 2, 2, Some(0), Some(0), None, None)
+            .unwrap();
+        assert!(!moved.changed);
+        assert_eq!(moved.written, 0);
+        assert_eq!(canvas.undo_len(), 0);
+
+        canvas
+            .paint(&[stamp(1, 1, "正红"), stamp(2, 1, "正红")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes().to_vec();
+        let undo = canvas.undo_len();
+        let moved = canvas
+            .move_region(1, 1, 2, 1, Some(0), Some(2), None, None)
+            .unwrap();
+        // Independent oracle: count the cells that differ between the public
+        // before/after grid views.
+        let changed_cells = canvas
+            .codes()
+            .iter()
+            .zip(before.iter())
+            .filter(|(after, before)| after != before)
+            .count();
+        assert!(moved.written > 0);
+        assert_eq!(moved.written, changed_cells);
+        assert_eq!(moved.changed, moved.written > 0);
+        assert_eq!(canvas.undo_len(), undo + 1);
+    }
+
+    #[test]
+    fn same_color_repaint_records_a_step_unlike_flood_fill() {
+        // Documented contract: `paint` and shape stamps always record a step
+        // when they write a cell, even if the cell already holds that bead.
+        // The bulk fillers and the transplant tools only record a step when
+        // something actually changes.
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        let blank = canvas.codes().to_vec();
+        canvas
+            .paint(&[stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        canvas
+            .paint(&[stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        canvas
+            .paint_line(1, 1, 1, 1, "正红", BrushSize::One)
+            .unwrap();
+        canvas
+            .paint_rect(1, 1, 1, 1, "正红", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(canvas.undo_len(), 4);
+        assert_eq!(cell(&canvas, 1, 1), Some("F2"));
+
+        let undo = canvas.undo_len();
+        assert_eq!(canvas.flood_fill(1, 1, "正红").unwrap(), 0);
+        assert_eq!(canvas.undo_len(), undo);
+
+        let mut uniform = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        assert_eq!(uniform.fill_background("H2").unwrap(), 0);
+        assert_eq!(uniform.undo_len(), 0);
+
+        canvas.undo(4).unwrap();
+        assert_eq!(canvas.codes(), blank.as_slice());
+        assert_eq!(canvas.undo_len(), 0);
     }
 
     #[test]
