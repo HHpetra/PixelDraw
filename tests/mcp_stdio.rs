@@ -6412,7 +6412,9 @@ fn stdio_save_image_preflights_an_explicit_collision_before_writing() {
 /// the default output directory, so `current_dir()` cannot affect them (the
 /// "current_dir() runs only on the default branch" fact is pinned by the unit
 /// tests in `src/main.rs`, which also drive these paths with a failing
-/// `current_dir`).
+/// `current_dir`). #83 (T6): the printed version is pinned to the literal
+/// `0.3.0` (an explicit frozen-contract update from the `CARGO_PKG_VERSION`
+/// round-trip), so a version bump must update this assertion on purpose.
 #[test]
 fn cli_version_prints_the_version_without_a_handshake() {
     let cwd = tempfile::tempdir().expect("working directory");
@@ -6423,7 +6425,7 @@ fn cli_version_prints_the_version_without_a_handshake() {
             .recv_timeout(TIMEOUT)
             .expect("version stdout timed out or closed")
             .expect("read version");
-        assert_eq!(line, format!("pixeldraw {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(line, "pixeldraw 0.3.0");
         assert!(version.wait().success(), "{flag} must exit 0");
         // That line is everything the command says: no JSON-RPC follows.
         assert!(
