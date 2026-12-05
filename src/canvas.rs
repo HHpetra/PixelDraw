@@ -443,10 +443,11 @@ impl CanvasFrame {
     }
 
     /// The stable bead identity in one cell: [`BeadId::EMPTY`] for 空格,
-    /// otherwise the locked pack plus the cell's frozen `color_idx`. This
-    /// seam stays for tests; production reads codes and RGB through
-    /// [`Self::code_at`] / [`Self::rgb_at`].
-    #[cfg(test)]
+    /// otherwise the locked pack plus the cell's frozen `color_idx`.
+    ///
+    /// The snapshot-to-grid seam the session log hashes through (#80 (T3)):
+    /// a frame's `width × height` identities are exactly the `canvas_sha256`
+    /// preimage cells.
     pub fn bead_at(&self, index: usize) -> Option<BeadId> {
         self.cells.get(index).copied().map(|cell| {
             self.pack

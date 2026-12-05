@@ -10,6 +10,7 @@ mod pattern;
 mod pixel_font;
 mod schema;
 mod server;
+mod session_log;
 mod shapes;
 
 use std::ffi::OsStr;
