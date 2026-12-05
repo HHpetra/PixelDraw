@@ -1942,7 +1942,10 @@ mod tests {
             r#"{"return_preview":"all","returnpreview":"all"}"#,
             r#"{"return_preview":"all","preview":"pixel"}"#,
         ] {
-            assert!(serde_json::from_str::<SaveImageRequest>(json).is_err(), "{json}");
+            assert!(
+                serde_json::from_str::<SaveImageRequest>(json).is_err(),
+                "{json}"
+            );
         }
     }
 }
