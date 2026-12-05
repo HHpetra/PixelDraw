@@ -5200,6 +5200,357 @@ mod tests {
         assert_eq!(bfp[5] & 0x10, 0, "has_background 必须为 0");
     }
 
+    /// #81 (T4)：`<stem>.manifest.json` 字段恰好是规范全表，`counts` 是按色卡
+    /// 包顺序的 `[code, count]` 对，三个哈希与两份落盘字节独立复算一致，
+    /// `created_at_utc` 取自日志 header、`exported_at_utc` 为导出时刻。
+    #[tokio::test]
+    async fn save_image_manifest_fields_match_the_spec_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        let request: SaveImageRequest = serde_json::from_str(r#"{"filename":"kit"}"#).unwrap();
+        server.save_image(Parameters(request)).await.unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("kit.manifest.json")).unwrap())
+                .unwrap();
+        // 字段恰好是 T4 的全表，无缺无多。
+        let mut keys: Vec<&str> = manifest
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "bfp_file",
+                "bfp_sha256",
+                "canvas_sha256",
+                "counts",
+                "created_at_utc",
+                "exported_at_utc",
+                "git_commit",
+                "height",
+                "log_file",
+                "log_sha256",
+                "pack_ids",
+                "pixeldraw_version",
+                "schema_version",
+                "total_beads",
+                "used_colors",
+                "width"
+            ]
+        );
+        assert_eq!(manifest["schema_version"], 1);
+        assert_eq!(manifest["bfp_file"], "kit.bfp");
+        assert_eq!(manifest["log_file"], "kit.bflog.jsonl.zst");
+        assert_eq!(manifest["width"], 2);
+        assert_eq!(manifest["height"], 2);
+        assert_eq!(manifest["pack_ids"], serde_json::json!([1]));
+        assert_eq!(manifest["used_colors"], 2);
+        assert_eq!(manifest["total_beads"], 4);
+        // 画布是 (0,0)=F2 + 三颗 H2 白豆：按色卡包顺序（F2 在 H2 前）计数。
+        assert_eq!(
+            manifest["counts"],
+            serde_json::json!([["F2", 1], ["H2", 3]])
+        );
+        assert_eq!(manifest["pixeldraw_version"], env!("CARGO_PKG_VERSION"));
+        let git_commit = manifest["git_commit"].as_str().unwrap();
+        assert!(
+            git_commit == "unknown"
+                || (git_commit.len() == 40
+                    && git_commit.chars().all(|ch| ch.is_ascii_hexdigit())),
+            "{git_commit}"
+        );
+        // 三个哈希独立复算：canvas 对 T3 字面向量，另两个对落盘字节。
+        assert_eq!(manifest["canvas_sha256"], TRIO_CANVAS_SHA256);
+        let bfp = fs::read(dir.path().join("kit.bfp")).unwrap();
+        assert_eq!(manifest["bfp_sha256"], independent_sha256(&bfp));
+        assert_eq!(manifest["bfp_sha256"], TRIO_BFP_SHA256);
+        let zst = fs::read(dir.path().join("kit.bflog.jsonl.zst")).unwrap();
+        assert_eq!(manifest["log_sha256"], independent_sha256(&zst));
+        // created_at_utc 与日志 header 同源；两个时间戳都是秒精度 UTC。
+        let jsonl = zstd::decode_all(&zst[..]).unwrap();
+        let header: serde_json::Value = serde_json::from_slice(first_jsonl_line(&jsonl)).unwrap();
+        assert_eq!(manifest["created_at_utc"], header["created_at_utc"]);
+        for key in ["created_at_utc", "exported_at_utc"] {
+            let stamp = manifest[key].as_str().unwrap();
+            assert_eq!(stamp.len(), 20, "{key}: {stamp}");
+            assert!(
+                stamp
+                    .bytes()
+                    .enumerate()
+                    .all(|(index, byte)| match index {
+                        4 | 7 => byte == b'-',
+                        10 => byte == b'T',
+                        13 | 16 => byte == b':',
+                        19 => byte == b'Z',
+                        _ => byte.is_ascii_digit(),
+                    }),
+                "{key}: {stamp}"
+            );
+        }
+    }
+
+    /// The bytes of the first JSONL line (its trailing LF included).
+    fn first_jsonl_line(jsonl: &[u8]) -> &[u8] {
+        let end = jsonl.iter().position(|byte| *byte == b'\n').unwrap_or(jsonl.len());
+        &jsonl[..end]
+    }
+
+    /// #81 (T4)：`<stem>.bflog.jsonl.zst` 是 zstd 压缩的会话日志副本——header +
+    /// 全部 op 行 + 本次导出新追加的 finalize 行；`finalize.log_body_sha256`
+    /// 覆盖它之前的全部行（含每行 `\n`），可用独立实现复算。
+    #[tokio::test]
+    async fn the_exported_log_is_the_zstd_session_snapshot_ending_in_finalize() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        let request: SaveImageRequest = serde_json::from_str(r#"{"filename":"kit"}"#).unwrap();
+        server.save_image(Parameters(request)).await.unwrap();
+        let zst = fs::read(dir.path().join("kit.bflog.jsonl.zst")).unwrap();
+        let jsonl = zstd::decode_all(&zst[..]).unwrap();
+        assert!(jsonl.ends_with(b"\n"), "JSONL 每行都以 LF 结束");
+        let lines: Vec<&[u8]> = jsonl.split_inclusive(|byte| *byte == b'\n').collect();
+        assert_eq!(lines.len(), 3, "header + create_canvas op + finalize");
+        let header: serde_json::Value = serde_json::from_slice(first_jsonl_line(&jsonl)).unwrap();
+        assert_eq!(header["type"], "header");
+        assert_eq!(header["schema_version"], 1);
+        let op: serde_json::Value = serde_json::from_slice(lines[1]).unwrap();
+        assert_eq!(op["type"], "op");
+        assert_eq!(op["seq"], 1);
+        assert_eq!(op["tool"], "create_canvas");
+        assert_eq!(op["after_sha256"], TRIO_CANVAS_SHA256);
+        let finalize: serde_json::Value = serde_json::from_slice(lines[2]).unwrap();
+        assert_eq!(finalize["type"], "finalize");
+        assert_eq!(finalize["canvas_sha256"], TRIO_CANVAS_SHA256);
+        assert_eq!(finalize["bfp_sha256"], TRIO_BFP_SHA256);
+        assert_eq!(finalize["effective_ops"], 1);
+        assert_eq!(finalize["width"], 2);
+        assert_eq!(finalize["height"], 2);
+        assert_eq!(finalize["used_colors"], 2);
+        assert_eq!(finalize["total_beads"], 4);
+        assert_eq!(
+            finalize["counts"],
+            serde_json::json!([["F2", 1], ["H2", 3]])
+        );
+        // log_body_sha256 = finalize 之前全部行（含 \n）的 SHA-256，独立复算。
+        let body = &jsonl[..jsonl.len() - lines[2].len()];
+        assert_eq!(
+            finalize["log_body_sha256"],
+            independent_sha256(body),
+            "finalize 之前的正文哈希必须可独立复算"
+        );
+    }
+
+    /// #81 (T4)：`output=all` 一次写出三件套 + 8 倍像素画 + 拼豆图纸共五份，
+    /// 共享同一主干名；`return_preview=all` 附带本次写出的全部 PNG（按导出
+    /// 顺序、逐字节等于落盘文件）。
+    #[tokio::test]
+    async fn save_image_all_writes_five_files_sharing_one_stem() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        let request: SaveImageRequest =
+            serde_json::from_str(r#"{"filename":"kit","output":"all","return_preview":"all"}"#)
+                .unwrap();
+        let result = server.save_image(Parameters(request)).await.unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result);
+        assert!(text.contains("output=all"), "{text}");
+        assert_eq!(
+            dir_names(dir.path()),
+            [
+                "kit-pattern.png",
+                "kit.bflog.jsonl.zst",
+                "kit.bfp",
+                "kit.manifest.json",
+                "kit.png"
+            ]
+        );
+        // 两张 PNG 都回传，且就是落盘的那两份（按导出顺序：像素画、拼豆图纸）。
+        let images: Vec<Vec<u8>> = result
+            .content
+            .iter()
+            .filter_map(|block| block.as_image())
+            .map(|image| STANDARD.decode(&image.data).unwrap())
+            .collect();
+        assert_eq!(
+            images,
+            vec![
+                fs::read(dir.path().join("kit.png")).unwrap(),
+                fs::read(dir.path().join("kit-pattern.png")).unwrap()
+            ]
+        );
+    }
+
+    /// #81 (T4)：`return_preview` 与 `output` 正交——数据模式下 `pixel` 仍附
+    /// 1 张 8 倍像素画预览、`all` 只附本次实际写出的 PNG（`output=bfp` 为
+    /// 0 张）、`none` 一张不附。
+    #[tokio::test]
+    async fn return_preview_counts_stay_independent_of_the_data_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        let mut id = 0;
+        for (output, mode, expected) in [
+            ("bfp", "pixel", 1),
+            ("bfp", "all", 0),
+            ("bfp", "none", 0),
+            ("all", "pixel", 1),
+            ("all", "all", 2),
+            ("all", "none", 0),
+        ] {
+            id += 1;
+            let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
+                "filename": format!("case-{id}"),
+                "output": output,
+                "return_preview": mode,
+            }))
+            .unwrap();
+            let result = server.save_image(Parameters(request)).await.unwrap();
+            assert_ne!(result.is_error, Some(true), "{output}/{mode}");
+            assert_eq!(
+                result
+                    .content
+                    .iter()
+                    .filter(|block| block.as_image().is_some())
+                    .count(),
+                expected,
+                "{output}/{mode}: {result:?}"
+            );
+        }
+    }
+
+    /// #81 (T4)：任一派生目标已存在就整次拒绝、一个文件都不写，既有文件原样
+    /// 保留——三件套与 `all` 五件套都先全量冲突探测再落盘。
+    #[tokio::test]
+    async fn save_image_rejects_the_whole_set_when_any_derived_target_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        fs::write(dir.path().join("kit.manifest.json"), b"keep").unwrap();
+        let request: SaveImageRequest =
+            serde_json::from_str(r#"{"filename":"kit","output":"bfp"}"#).unwrap();
+        let result = server.save_image(Parameters(request)).await.unwrap();
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(tool_text(&result).contains("已存在"));
+        assert_eq!(dir_names(dir.path()), ["kit.manifest.json"]);
+        assert_eq!(
+            fs::read(dir.path().join("kit.manifest.json")).unwrap(),
+            b"keep"
+        );
+
+        fs::write(dir.path().join("kit2-pattern.png"), b"keep").unwrap();
+        let request: SaveImageRequest =
+            serde_json::from_str(r#"{"filename":"kit2","output":"all","return_preview":"none"}"#)
+                .unwrap();
+        let result = server.save_image(Parameters(request)).await.unwrap();
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(dir_names(dir.path()), ["kit.manifest.json", "kit2-pattern.png"]);
+        assert_eq!(
+            fs::read(dir.path().join("kit2-pattern.png")).unwrap(),
+            b"keep"
+        );
+    }
+
+    /// One `save_image` call with a name, a mode and no attached PNG.
+    async fn save_as(server: &PixelDraw, filename: &str, output: &str) -> CallToolResult {
+        let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
+            "filename": filename,
+            "output": output,
+            "return_preview": "none",
+        }))
+        .unwrap();
+        server.save_image(Parameters(request)).await.unwrap()
+    }
+
+    /// #81 (T4)：`filename` 可省略扩展名，或带与所选 `output` 匹配的扩展名
+    /// （大小写不敏感；`output=all` 时 `.bfp` 与 `.png` 都算匹配）；不匹配的
+    /// 扩展名清晰拒绝，用户给出的大小写拼写原样保留（`cat.PNG` 仍是
+    /// `cat.PNG`，逐字节兼容旧行为）。
+    #[tokio::test]
+    async fn filename_extensions_match_the_output_and_keep_the_users_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        // 不匹配的扩展名整次拒绝，且报错点名扩展名与所选模式。
+        let result = save_as(&server, "bad1.png", "bfp").await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result).to_string();
+        assert!(text.contains(".png"), "{text}");
+        assert!(text.contains("output=bfp"), "{text}");
+        let result = save_as(&server, "bad2.bfp", "pixel").await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(!dir.path().join("bad1.png").exists());
+        assert!(!dir.path().join("bad2.bfp").exists());
+
+        // 匹配的扩展名（大小写不敏感）接受，用户拼写保留在对应文件上。
+        let result = save_as(&server, "Case.BFP", "bfp").await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            dir_names(dir.path()),
+            ["Case.BFP", "Case.bflog.jsonl.zst", "Case.manifest.json"]
+        );
+        let result = save_as(&server, "Case2.PNG", "pixel").await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(dir.path().join("Case2.PNG").exists());
+        // output=all 时 .bfp 与 .png 都算匹配。
+        for (name, extension) in [("All1", ""), ("All2.bfp", ".bfp"), ("All3.png", ".png")] {
+            let result = save_as(&server, name, "all").await;
+            assert_ne!(result.is_error, Some(true), "{name}: {result:?}");
+            let stem = name.trim_end_matches(extension);
+            for suffix in [
+                ".bfp",
+                ".bflog.jsonl.zst",
+                ".manifest.json",
+                ".png",
+                "-pattern.png",
+            ] {
+                assert!(
+                    dir.path().join(format!("{stem}{suffix}")).exists(),
+                    "{stem}{suffix}"
+                );
+            }
+        }
+    }
+
+    /// #81 (T4)：全部派生名都过既有白名单 / Windows 设备名 / 200 字节规则，
+    /// 含路径注入与尾点；补全后超限的派生名在写盘前就整次拒绝。
+    #[tokio::test]
+    async fn derived_names_enforce_the_200_byte_cap_device_names_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = trio_session(dir.path()).await;
+        // 196 字节主干 + `.bflog.jsonl.zst` = 212 字节，超出 200 字节上限。
+        let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
+            "filename": "a".repeat(196),
+            "output": "bfp",
+        }))
+        .unwrap();
+        let result = server.save_image(Parameters(request)).await.unwrap();
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(tool_text(&result).contains("200"));
+        for (filename, output) in [
+            ("NUL", "bfp"),
+            ("con.bfp", "bfp"),
+            ("COM1.bfp", "bfp"),
+            ("../escape", "bfp"),
+            (r"..\escape.bfp", "bfp"),
+            ("cat.", "bfp"),
+            ("cat..bfp", "pixel"),
+            ("-a.bfp", "bfp"),
+            ("", "all"),
+        ] {
+            let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
+                "filename": filename,
+                "output": output,
+            }))
+            .unwrap();
+            let result = server.save_image(Parameters(request)).await.unwrap();
+            assert_eq!(result.is_error, Some(true), "{filename} -> {result:?}");
+        }
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "被拒绝的 save_image 不留任何文件（含临时文件）"
+        );
+    }
+
     /// #43: the canvas lock is a plain `std::sync::Mutex`. Every critical
     /// section is synchronous in-memory canvas work plus a frame snapshot, so
     /// the lock needs no async mutex semantics and cannot be held across an
