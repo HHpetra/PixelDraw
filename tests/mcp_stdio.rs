@@ -404,8 +404,14 @@ fn stdio_batch_shape_ops_export_the_same_state_as_pixels() {
     }
 }
 
+/// #57: `create_canvas`'s `background` / `background_color` only choose the
+/// initial cell fill — `white` lays H2 beads, `empty` leaves empty cells and
+/// `background_color` lays that bead over the whole sheet. The creation fill is
+/// ordinary cell state: a drawing op rewrites it like any other cell, `undo`
+/// restores the creation grid exactly, and no response ever reports a
+/// remembered background.
 #[test]
-fn stdio_create_canvas_background_color_is_optional_and_fills_the_sheet() {
+fn stdio_create_canvas_initial_fills_are_cells_and_responses_report_no_background() {
     let output = tempfile::tempdir().unwrap();
     let mut process = Process::spawn(
         output.path(),
@@ -420,7 +426,7 @@ fn stdio_create_canvas_background_color_is_optional_and_fills_the_sheet() {
         json!({
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "background-color-test", "version": "1"}
+            "clientInfo": {"name": "initial-fill-test", "version": "1"}
         }),
     );
     process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
@@ -442,6 +448,7 @@ fn stdio_create_canvas_background_color_is_optional_and_fills_the_sheet() {
         "background_color must stay optional: {required:?}"
     );
 
+    // background_color lays that bead over the whole sheet.
     let created = process.request(
         3,
         "tools/call",
@@ -451,48 +458,58 @@ fn stdio_create_canvas_background_color_is_optional_and_fills_the_sheet() {
         }),
     );
     assert_ne!(created["isError"], true, "{created}");
-    assert!(
-        created["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("背景为 正红（F2）")
-    );
-    let red = image::load_from_memory(&response_png(&created))
-        .unwrap()
-        .to_rgb8();
+    let created_text = created["content"][0]["text"].as_str().unwrap();
+    assert!(created_text.contains("已锁定 24 色模式"), "{created_text}");
+    assert!(!created_text.contains("背景"), "{created_text}");
+    let filled = response_png(&created);
+    let red = image::load_from_memory(&filled).unwrap().to_rgb8();
     assert!(red.pixels().all(|pixel| pixel.0 == [0xFC, 0x3D, 0x46]));
 
-    let omitted = process.request(
+    // The fill is plain cells: a drawing op rewrites it and one undo restores
+    // the creation grid exactly.
+    let replaced = process.request(
         4,
+        "tools/call",
+        one_op("replace_color", json!({"from": "正红", "to": "纯黑"})),
+    );
+    let replaced_text = replaced["content"][0]["text"].as_str().unwrap();
+    assert!(replaced_text.contains("共绘制 64 个格"), "{replaced_text}");
+    assert!(!replaced_text.contains("背景"), "{replaced_text}");
+    let black = image::load_from_memory(&response_png(&replaced))
+        .unwrap()
+        .to_rgb8();
+    assert!(black.pixels().all(|pixel| pixel.0 == [0, 0, 0]));
+    let undone = process.request(5, "tools/call", json!({"name": "undo", "arguments": {}}));
+    let undone_text = undone["content"][0]["text"].as_str().unwrap();
+    assert!(undone_text.contains("已撤回 1 步"), "{undone_text}");
+    assert!(!undone_text.contains("背景"), "{undone_text}");
+    assert_eq!(response_png(&undone), filled);
+
+    // background: white (the default) lays H2 beads over the whole sheet.
+    let white = process.request(
+        6,
         "tools/call",
         json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
     );
-    assert!(
-        omitted["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("背景为 雪白（H2）")
-    );
-    let white = image::load_from_memory(&response_png(&omitted))
+    let white_text = white["content"][0]["text"].as_str().unwrap();
+    assert!(!white_text.contains("背景"), "{white_text}");
+    let white_img = image::load_from_memory(&response_png(&white))
         .unwrap()
         .to_rgb8();
-    assert!(white.pixels().all(|pixel| pixel.0 == [254, 255, 255]));
+    assert!(white_img.pixels().all(|pixel| pixel.0 == [254, 255, 255]));
 
-    let rejected = process.request(
-        5,
+    // background: empty leaves empty cells: the 8x preview is fully transparent.
+    let empty = process.request(
+        7,
         "tools/call",
-        json!({
-            "name": "create_canvas",
-            "arguments": {
-                "width": 8,
-                "height": 8,
-                "palette": "24",
-                "background": "empty",
-                "background_color": "纯黑"
-            }
-        }),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty"}}),
     );
-    assert_eq!(rejected["isError"], true, "{rejected}");
+    let empty_text = empty["content"][0]["text"].as_str().unwrap();
+    assert!(!empty_text.contains("背景"), "{empty_text}");
+    let empty_img = image::load_from_memory(&response_png(&empty))
+        .unwrap()
+        .to_rgba8();
+    assert!(empty_img.pixels().all(|pixel| pixel.0[3] == 0));
 }
 
 fn tool_failed(response: &Value) -> bool {
