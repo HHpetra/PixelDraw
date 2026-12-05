@@ -1662,7 +1662,8 @@ fn stdio_fully_clipped_steps_warn_and_skip_undo() {
         "tools/call",
         json!({"name":"draw_batch","arguments":{"preview":"none","ops":[
             {"type":"pixels","pixels":"0 0 纯黑"},
-            {"type":"circle","x":200,"y":200,"diameter":4,"color":"H7","fill":true}
+            {"type":"circle","x":200,"y":200,"diameter":4,"color":"H7","fill":true},
+            {"type":"pixels","pixels":"8 8 纯黑","brush":4}
         ]}}),
     );
     assert!(!tool_failed(&warned), "{warned}");
@@ -1670,6 +1671,9 @@ fn stdio_fully_clipped_steps_warn_and_skip_undo() {
     assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
     assert!(text.contains("第 2 步"), "{text}");
     assert!(text.contains("circle"), "{text}");
+    // #60 (T5): a fully clipped `pixels` step warns through the same channel.
+    assert!(text.contains("第 3 步"), "{text}");
+    assert!(text.contains("pixels"), "{text}");
     assert!(!text.contains("第 1 步"), "{text}");
     assert!(text.contains("可撤回 1 步"), "{text}");
 

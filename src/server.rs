@@ -446,13 +446,13 @@ fn prepare_ops(ops: &[DrawOp]) -> Result<Vec<Option<ParsedPixels>>, String> {
     parse_batch_pixels(ops).map_err(|budget| budget.message())
 }
 
-/// The seven geometry ops, by wire name, for the fully-clipped warning list.
+/// The clipping-prone ops, by wire name, for the fully-clipped warning list.
 ///
-/// A geometry step whose legal parameters clip down to zero canvas cells is
-/// not an error: it writes nothing and the batch result warns about it. The
-/// non-geometry ops keep their own no-change semantics (flood_fill /
-/// replace_color / copy_region record nothing when nothing matches).
-fn geometry_op_name(op: &DrawOp) -> Option<&'static str> {
+/// A step whose legal parameters clip down to zero canvas cells is not an
+/// error: it writes nothing and the batch result warns about it. The
+/// non-clipping ops keep their own no-change semantics (flood_fill /
+/// replace_color record nothing when nothing matches).
+fn clip_warned_op_name(op: &DrawOp) -> Option<&'static str> {
     match op {
         DrawOp::Line(_) => Some("line"),
         DrawOp::Rect(_) => Some("rect"),
@@ -461,10 +461,35 @@ fn geometry_op_name(op: &DrawOp) -> Option<&'static str> {
         DrawOp::Ellipse(_) => Some("ellipse"),
         DrawOp::Diamond(_) => Some("diamond"),
         DrawOp::Curve(_) => Some("curve"),
-        DrawOp::FloodFill(_)
-        | DrawOp::ReplaceColor(_)
-        | DrawOp::CopyRegion(_)
-        | DrawOp::Pixels(_) => None,
+        DrawOp::Pixels(_) => Some("pixels"),
+        DrawOp::FloodFill(_) | DrawOp::ReplaceColor(_) | DrawOp::CopyRegion(_) => None,
+    }
+}
+
+/// What one applied op step did: how many cells it wrote, and whether the step
+/// clipped down to zero canvas cells and deserves the non-blocking warning.
+struct StepOutcome {
+    written: usize,
+    clipped_empty: bool,
+}
+
+impl StepOutcome {
+    /// A stamping step (geometry and `pixels`): it always means to write, so
+    /// zero written cells are exactly its clipped-away footprint.
+    fn stamped(written: usize) -> Self {
+        Self {
+            written,
+            clipped_empty: written == 0,
+        }
+    }
+
+    /// A step with its own no-change semantics (flood_fill / replace_color):
+    /// zero matches are not a clipping warning.
+    fn quiet(written: usize) -> Self {
+        Self {
+            written,
+            clipped_empty: false,
+        }
     }
 }
 
@@ -474,7 +499,7 @@ fn geometry_op_name(op: &DrawOp) -> Option<&'static str> {
 /// [`Canvas::end_batch`] step, so a successful batch records exactly one undo
 /// step when it wrote at least one cell. Any failure aborts the batch and
 /// reports the failing 1-based step, leaving the canvas at its pre-batch cells
-/// and history. A geometry step that clips down to zero cells contributes a
+/// and history. A step that clips down to zero cells contributes a
 /// non-blocking warning naming its 1-based step instead of failing.
 fn apply_ops(
     canvas: &mut Canvas,
@@ -486,16 +511,16 @@ fn apply_ops(
     let mut warnings = Vec::new();
     for (index, op) in ops.iter().enumerate() {
         match apply_draw_op(canvas, op, parsed[index].as_ref()) {
-            Ok(count) => {
-                if count == 0
-                    && let Some(name) = geometry_op_name(op)
+            Ok(step) => {
+                if step.clipped_empty
+                    && let Some(name) = clip_warned_op_name(op)
                 {
                     warnings.push(format!(
                         "第 {} 步（{name}）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。",
                         index + 1
                     ));
                 }
-                total += count;
+                total += step.written;
             }
             Err(err) => {
                 canvas.abort_batch();
@@ -511,7 +536,7 @@ fn apply_draw_op(
     canvas: &mut Canvas,
     op: &DrawOp,
     pixels: Option<&ParsedPixels>,
-) -> Result<usize, CanvasError> {
+) -> Result<StepOutcome, CanvasError> {
     match op {
         DrawOp::Line(DrawLineRequest {
             x0,
@@ -522,7 +547,9 @@ fn apply_draw_op(
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_line(*x0, *y0, *x1, *y1, color, brush)
+            canvas
+                .paint_line(*x0, *y0, *x1, *y1, color, brush)
+                .map(StepOutcome::stamped)
         }
         DrawOp::Rect(DrawRectRequest {
             x0,
@@ -534,7 +561,9 @@ fn apply_draw_op(
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_rect(*x0, *y0, *x1, *y1, color, *fill, brush)
+            canvas
+                .paint_rect(*x0, *y0, *x1, *y1, color, *fill, brush)
+                .map(StepOutcome::stamped)
         }
         DrawOp::Triangle(DrawTriangleRequest {
             x0,
@@ -548,7 +577,9 @@ fn apply_draw_op(
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_triangle(*x0, *y0, *x1, *y1, *x2, *y2, color, *fill, brush)
+            canvas
+                .paint_triangle(*x0, *y0, *x1, *y1, *x2, *y2, color, *fill, brush)
+                .map(StepOutcome::stamped)
         }
         DrawOp::Circle(DrawCircleRequest {
             x,
@@ -559,7 +590,9 @@ fn apply_draw_op(
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_circle(*x, *y, *diameter, color, *fill, brush)
+            canvas
+                .paint_circle(*x, *y, *diameter, color, *fill, brush)
+                .map(StepOutcome::stamped)
         }
         DrawOp::Ellipse(DrawEllipseRequest {
             x,
@@ -571,7 +604,9 @@ fn apply_draw_op(
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_ellipse(*x, *y, *width, *height, color, *fill, brush)
+            canvas
+                .paint_ellipse(*x, *y, *width, *height, color, *fill, brush)
+                .map(StepOutcome::stamped)
         }
         DrawOp::Diamond(DrawDiamondRequest {
             x,
@@ -583,7 +618,9 @@ fn apply_draw_op(
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_diamond(*x, *y, *width, *height, color, *fill, brush)
+            canvas
+                .paint_diamond(*x, *y, *width, *height, color, *fill, brush)
+                .map(StepOutcome::stamped)
         }
         DrawOp::Curve(DrawCurveRequest {
             points,
@@ -592,9 +629,13 @@ fn apply_draw_op(
         }) => {
             let brush = BrushSize::parse(*brush)?;
             let path = curve_path(points).map_err(|message| CanvasError::InvalidOp { message })?;
-            canvas.paint_curve(&path, color, brush)
+            canvas
+                .paint_curve(&path, color, brush)
+                .map(StepOutcome::stamped)
         }
-        DrawOp::FloodFill(FloodFillRequest { x, y, color }) => canvas.flood_fill(*x, *y, color),
+        DrawOp::FloodFill(FloodFillRequest { x, y, color }) => {
+            canvas.flood_fill(*x, *y, color).map(StepOutcome::quiet)
+        }
         DrawOp::ReplaceColor(ReplaceColorRequest {
             from,
             to,
@@ -604,7 +645,7 @@ fn apply_draw_op(
             y1,
         }) => canvas
             .replace_color(from, to, *x0, *y0, *x1, *y1)
-            .map(|outcome| outcome.written),
+            .map(|outcome| StepOutcome::quiet(outcome.written)),
         DrawOp::CopyRegion(RegionRequest {
             x0,
             y0,
@@ -616,7 +657,7 @@ fn apply_draw_op(
             ty,
         }) => canvas
             .copy_region(*x0, *y0, *x1, *y1, *dx, *dy, *tx, *ty)
-            .map(|outcome| outcome.written),
+            .map(|outcome| StepOutcome::quiet(outcome.written)),
         DrawOp::Pixels(DrawPixelsRequest { brush, .. }) => {
             // `draw_batch` parses every payload once before the first op runs
             // and always hands the matching outcome in, so there is no second
@@ -626,7 +667,13 @@ fn apply_draw_op(
                 message: message.clone(),
             })?;
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint(updates, brush)
+            let written = canvas.paint(updates, brush)?;
+            // An empty payload means nothing was asked for; a payload whose
+            // every stamp clipped away is the warning case.
+            Ok(StepOutcome {
+                written,
+                clipped_empty: written == 0 && !updates.is_empty(),
+            })
         }
     }
 }
@@ -1488,6 +1535,73 @@ mod tests {
                         color: "纯黑".into(),
                         fill: false,
                         brush: None,
+                    }),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(empty.is_error, Some(true), "{empty:?}");
+        let text = tool_text(&empty);
+        assert!(text.contains("第 1 步"), "{text}");
+        assert!(text.contains("第 2 步"), "{text}");
+        assert!(text.contains("可撤回 1 步"), "{text}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
+    }
+
+    /// #60 (T5): a `pixels` step whose every stamp clips down to zero canvas
+    /// cells joins the same non-blocking warning channel as the geometry steps
+    /// — a 1-based step number, no failure and no undo step for the write-less
+    /// batch.
+    #[tokio::test]
+    async fn fully_clipped_pixels_steps_warn_with_1_based_step_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        let result = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "0 0 纯黑".into(),
+                        brush: None,
+                    }),
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "8 0 纯黑".into(),
+                        brush: Some(4),
+                    }),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let text = tool_text(&result);
+        assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+        assert!(text.contains("第 2 步"), "{text}");
+        assert!(text.contains("pixels"), "{text}");
+        assert!(!text.contains("第 1 步"), "{text}");
+        // The one written bead is one undo step despite the warning.
+        assert!(text.contains("可撤回 1 步"), "{text}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
+
+        // A batch whose pixels steps all clip down to zero cells writes nothing
+        // and records no undo step.
+        let empty = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "9 9 纯黑".into(),
+                        brush: None,
+                    }),
+                    DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: "-4 0 纯黑".into(),
+                        brush: Some(2),
                     }),
                 ],
             }))
