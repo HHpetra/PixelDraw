@@ -21,11 +21,13 @@ when satisfied.
 
 - **Precise pixel placement:** draw on a 1..128 pixel-wide and -high canvas
   with explicit coordinates, rather than asking an image model to imitate pixels.
-- **Constrained colors:** choose a locked 24-, 144-, or 221-color MARD palette
-  and address colors by code or the palette's Chinese names. `list_colors` prints
-  each bead's `#RRGGBB` value and can filter to a single MARD series, while
-  `match_colors` maps any `#RRGGBB` target to the nearest MARD beads by
-  perceptual (Oklab) color distance.
+- **Constrained colors:** one frozen external color-card pack, `mard-221`
+  (`pack_id = 1`, codes `A1..M15` permanently frozen), addressed by code or by
+  the pack's Chinese names. `list_colors` prints each bead's `#RRGGBB` value and
+  can filter to a single MARD series, while `match_colors` maps any `#RRGGBB`
+  target to the nearest MARD beads by perceptual (Oklab) color distance. The
+  removed 24/144 table modes answer a clear tool error instead of silently
+  falling back.
 - **Batch-oriented tools:** six tools cover the whole workflow; every drawing
   step lives in `draw_batch` (or `create_canvas`'s initial `ops`) and a batch is
   atomic — an invalid step rejects it without partially painting it.
@@ -39,9 +41,16 @@ when satisfied.
   current canvas; a bare `create_canvas` (no `ops`) answers with text only and
   never ships an empty-canvas PNG.
 - **One-way undo:** `undo` reverses recent batches (up to 16 steps); an undone
-  step is gone and cannot be restored — there is no redo.
-- **Local export:** save PNGs to a configurable directory without overwriting
-  existing work. The model and its API billing remain the client's responsibility.
+  step is gone and cannot be restored — there is no redo. The session log keeps
+  the undone draws anyway.
+- **Compact data export:** `save_image` defaults to a `.bfp` data trio — the
+  canonical `BFP1` bead matrix, the compressed session drawing log and a
+  manifest with content hashes — with the 8x pixel art and the labelled bead
+  pattern sheet still available as PNG exports. Files land in a configurable
+  directory without overwriting existing work.
+- **Offline verification:** `pixeldraw verify-log` replays a session log from
+  zero and checks every hash (optionally against the `.bfp`) — a local,
+  read-only CLI for provenance and regression checks.
 
 Use it for small icons, pixel-art illustrations, and experiments with tool-driven
 AI drawing. It is not a standalone AI model, a photo converter, or a full image editor.
@@ -86,8 +95,8 @@ Windows PowerShell (example after extraction):
 Linux/macOS (substitute the actual extracted directory):
 
 ```sh
-tar -xzf pixeldraw-v0.2.2-aarch64-apple-darwin.tar.gz
-./pixeldraw-v0.2.2-aarch64-apple-darwin/pixeldraw --version
+tar -xzf pixeldraw-v0.3.0-aarch64-apple-darwin.tar.gz
+./pixeldraw-v0.3.0-aarch64-apple-darwin/pixeldraw --version
 ```
 
 Use the executable's **absolute path** in your client's MCP configuration:
@@ -171,27 +180,52 @@ workflow (arguments shown as JSON):
 
 ```text
 match_colors  {"colors":["#F7B733","#FEFFFF"],"top_k":1}
-create_canvas {"width":16,"height":16,"palette":"24"}
+create_canvas {"width":16,"height":16,"palette":"221"}
 draw_batch    {"ops":[
   {"type":"circle","x":2,"y":2,"diameter":12,"color":"C4","fill":true},
   {"type":"rect","x0":2,"y0":2,"x1":13,"y1":13,"color":"A4","fill":false,"brush":2}
 ]}
-save_image    {"filename":"first-icon.png"}
+save_image    {"filename":"first-icon.png","output":"pixel"}
 ```
 
-This produces a filled circle and a stroked rectangle in a 128x128 PNG. Tool
-calls return PNG image content and text; use an MCP client that can display
+This produces a filled circle and a stroked rectangle in a 128x128 PNG. The
+explicit `"output":"pixel"` is shown because the default changed in 0.3.0:
+omitting `output` now writes the `.bfp` data trio instead of a PNG (see below).
+Tool calls return PNG image content and text; use an MCP client that can display
 image tool results.
 
 ## Choosing an export
 
-`save_image.output` accepts three values; omitting it preserves the existing pixel-only behavior:
+`save_image.output` accepts five values. Since 0.3.0 omitting it writes the
+`.bfp` data trio, not a PNG:
 
-| output | Result with `filename: "cat.png"` |
+| output | Result with `filename: "cat"` |
 | --- | --- |
-| `pixel` (default) | `cat.png`: 8x pixel art, with transparent empty cells |
+| `bfp` (default since 0.3.0) | `cat.bfp`, `cat.bflog.jsonl.zst`, `cat.manifest.json` — the data trio |
+| `pixel` | `cat.png`: 8x pixel art, with transparent empty cells |
 | `pattern` | `cat.png`: a labelled bead pattern sheet |
-| `both` | `cat.png` and `cat-pattern.png`; `return_preview` still defaults to `pixel`, which returns only the 8x pixel preview — pass `return_preview: "all"` to receive both images |
+| `both` | `cat.png` and `cat-pattern.png` |
+| `all` | the trio plus both PNGs — five files sharing one stem |
+
+`return_preview` works independently of `output`: `pixel` (default) always
+returns exactly one 8x pixel-art preview PNG, `all` returns every PNG this
+`output` wrote (none for `bfp`), and `none` returns paths and statistics only
+without encoding any response-side PNG.
+
+The data trio:
+
+- `cat.bfp` — the `BFP1` canonical bead matrix: deterministic, compact and
+  free of RGB values, Chinese names and the full color table; it references
+  only the color-card pack id and per-pack index, so downstream tools can
+  re-render or de-duplicate without guessing codes from pixels.
+- `cat.bflog.jsonl.zst` — the session drawing log, append-only from
+  `create_canvas` onward and never truncated by `undo` (undone draws stay in
+  the log; each `undo` line records its effective step count), compressed with
+  zstd. The header locks `pixeldraw_version`, `git_commit` and the palette pack
+  (`palette_sha256` included).
+- `cat.manifest.json` — the companion manifest with `canvas_sha256`,
+  `bfp_sha256`, `log_sha256`, size, pack ids, bead counts and version info;
+  `bfp_file` / `log_file` name the files actually written.
 
 Pattern sheets place a MARD code in each occupied cell and a light-blue index band with one-based numbers on all four sides. Black counting lines run outward from the center every ten beads, including the outer frame. The header shows size, palette, color count, and bead count alongside the Xiaohongshu mark and 豆图工坊, staying on one row for wide sheets and wrapping cleanly into two or three rows on smaller sheets so text and logo never collide. Square swatches below show the code and count on two lines, such as `H2` and `(12)`, without color names. Exported sheets stay within 2048px per side (Xiaohongshu recompresses larger images and small codes lose sharpness); all text is rendered with integer-scaled, hard-edge 1-bit pixel bitmap fonts (no anti-aliasing fringe), and on tighter cells (`cell < 32px`, such as 64×64 to 128×128 sheets) 3-character codes like `M15` stack onto two lines (`M` over `15`) to keep strokes crisp and legible. Rendering uses built-in bitmap fonts (with the header CJK subset derived from Fusion Pixel 12px under SIL OFL 1.1; see `THIRD_PARTY.md`) and needs no Python, system fonts, or network. Pattern sheets are PNG only, without SVG/PDF, pagination, or physical 1:1 printing. Drawing coordinates remain zero-based.
 
@@ -201,14 +235,39 @@ draw_batch    {"ops":[
   {"type":"pixels","pixels":"0 0 H2 1 0 H7 2 0 F5"},
   {"type":"pixels","pixels":"2 0 -"}
 ]}
-save_image    {"filename":"cat.png","output":"both"}
+save_image    {"filename":"cat","output":"all"}
 ```
 
 The default `background: "white"` fills the canvas with H2 beads. `empty` starts without beads. Optional `background_color` (a MARD code or Chinese name) fills every cell with that bead as the initial fill — the canvas keeps no remembered background color, so later steps rewrite those cells like any others. `background: "empty"` cannot be combined with `background_color`. Use `-` to clear cells, with the same brushes and batch validation as painting. H2 always means a real white bead; empty cells have no code label and are excluded from totals. The example uses two beads. No white region is automatically removed as background.
 
-Both exports use the same snapshot with canonical bead codes and occupancy, never RGB-to-code inference. Overlapping strokes count only the final cells.
+All exports share one snapshot with canonical bead codes and occupancy, never RGB-to-code inference. Overlapping strokes count only the final cells. Because the canvas remembers no background color, the exported `.bfp` always encodes `has_background = 0`, and `canvas_sha256` hashes only the final cell matrix — two pictures that are cell-for-cell identical de-duplicate to the same hash.
 
-Each file is saved atomically. `both` checks both names before writing, so existing files cause a refusal without writing. The pair is not a transaction: on a late disk error or concurrent collision, the error lists already saved files. Automatically named pairs retry numeric suffixes for collisions (up to 100), and the retry suffix is inserted before `-pattern` (`pixeldraw-<ts>-<k>.png` + `pixeldraw-<ts>-<k>-pattern.png`). The success message prints the lowercase `output` value (`output=pixel|pattern|both`). The derived filename must also fit the 200-byte limit; an overlong name fails before writing.
+Each file is saved atomically and existing files are never overwritten: if any derived target exists, the whole set is refused before anything is written. Multi-file exports are not a transaction: on a late disk error or concurrent collision, the error lists already saved files. Automatically named sets retry numeric suffixes for collisions (up to 100), and the retry suffix is inserted before every derived suffix (`pixeldraw-<ts>-<k>.bfp`, `pixeldraw-<ts>-<k>.png` + `pixeldraw-<ts>-<k>-pattern.png`). The success message prints the lowercase `output` value (`output=bfp|pixel|pattern|both|all`) and, whenever a `.bfp` is written, the `canvas_sha256`, `bfp_sha256` and `log_sha256` lines. Derived filenames must also fit the 200-byte limit; an overlong name fails before writing.
+
+## Session logs and offline verification
+
+Every successful `create_canvas` starts a fresh session log (a new `session_id`,
+`seq` restarting at 1); a failed `create_canvas` keeps the previous canvas and
+log untouched. The log records every effective call — including `undo` steps and
+the draws they reverted — so the full creative process survives for provenance.
+Exporting does not clear the in-memory log: saving, continuing to draw and
+saving again under a new name yields two complete, independent logs.
+
+Replay a log offline with the CLI subcommand (not an MCP tool):
+
+```sh
+pixeldraw verify-log cat.bflog.jsonl.zst --bfp cat.bfp
+```
+
+`verify-log` reads either the compressed `.bflog.jsonl.zst` or an uncompressed
+`.bflog.jsonl` (recognized by the zstd magic bytes), checks `log_body_sha256`,
+replays every step through the exact drawing engine, compares each
+`after_sha256` and the final `canvas_sha256`, and with `--bfp` also the `.bfp`
+byte hash and decoded matrix. Everything checks out → exit code 0; any failure →
+exit code 1 with the reason (a tampered log names the first diverging `seq`).
+The command is read-only and never touches the working directory. PixelDraw
+itself stays purely local: a stdio MCP server with no network listener and no
+database credentials.
 
 ## Tools and constraints
 
@@ -216,12 +275,12 @@ The server exposes 6 tools:
 
 | Tool | Behavior |
 | --- | --- |
-| `match_colors` | Perceptual palette matching (read-only). `colors` takes 1..=64 hex values such as `#FF8800` or `ff8800` (optional `#`, surrounding whitespace ignored, 6 ASCII hex digits, mixed case); 3-digit shorthand, 8-digit values with alpha, illegal characters and empty strings are rejected, and every illegal item is reported in one aggregate with its 1-based position and raw value (at most the first 10 listed). Each input color answers one line of the nearest MARD beads — Chinese name, code, real `#RRGGBB` and the Oklab distance `Δ` — nearest first (`Δ=0.000` is an exact hit; equal distances keep the palette order). `top_k` (1..=10, default 3) sets the candidates per color and truncates to the palette length; `0` or out-of-range rejects the call. `palette` (`24`/`144`/`221`, default `221`) applies before a canvas exists; with a canvas the locked palette wins and the first line says so. Never touches the canvas or the undo history. |
-| `list_colors` | Lists the palette as `name code #RRGGBB` lines: the locked palette once a canvas exists (noted as locked), or a requested `palette` before creation. The optional `series` filter lists exactly one MARD series (`A`/`B`/`C`/`D`/`E`/`F`/`G`/`H`/`M`, surrounding whitespace ignored, case-insensitive); an illegal value fails as a tool error naming the legal series. Optional lookup only. |
-| `create_canvas` | Creates a `width` x `height` canvas (1..128 each) and locks the palette (`24`, `144` or `221`, default `221`; locked at creation, re-create to switch). `background` is `white` (default, H2 beads) or `empty` (no beads, transparent in the pixel export, excluded from bead totals); `background_color` (Chinese name or MARD code) fills every cell as the initial fill and cannot be combined with `empty` — there is no remembered background color. An unknown color does not create or replace a canvas. Optional `ops` and `sprites` build the first picture in one call through the same pre-checked atomic batch path as `draw_batch` (1..=1024 steps; any illegal step fails the call and leaves the previous canvas, its history and the preview untouched). The initial `ops` are the initial picture: `undo` starts at zero steps, and `create_canvas` clears the history. `preview` picks `pixel` (8x PNG), `grid` (1px grid lines with 0-based coordinate labels) or `none` (text only): with `ops` the default is `pixel`, without `ops` and without an explicit `preview` the answer is text only. With `ops` the success text embeds the canvas summary. |
+| `match_colors` | Perceptual palette matching (read-only). `colors` takes 1..=64 hex values such as `#FF8800` or `ff8800` (optional `#`, surrounding whitespace ignored, 6 ASCII hex digits, mixed case); 3-digit shorthand, 8-digit values with alpha, illegal characters and empty strings are rejected, and every illegal item is reported in one aggregate with its 1-based position and raw value (at most the first 10 listed). Each input color answers one line of the nearest MARD beads — Chinese name, code, real `#RRGGBB` and the Oklab distance `Δ` — nearest first (`Δ=0.000` is an exact hit; equal distances keep the pack order). `top_k` (1..=10, default 3) sets the candidates per color and truncates to the pack length; `0` or out-of-range rejects the call. `palette` accepts only `"221"` (the one `mard-221` pack, `pack_id=1`) and may be omitted; the removed `"24"` / `"144"` values fail with a clear tool error. It applies before a canvas exists; with a canvas the locked pack wins and the first line says so. Never touches the canvas or the undo history. |
+| `list_colors` | Lists the pack as `name code #RRGGBB` lines: the locked pack once a canvas exists (noted as locked), or the requested `palette` (`"221"` only) before creation. The optional `series` filter lists exactly one MARD series (`A`/`B`/`C`/`D`/`E`/`F`/`G`/`H`/`M`, surrounding whitespace ignored, case-insensitive); an illegal value fails as a tool error naming the legal series. Optional lookup only. |
+| `create_canvas` | Creates a `width` x `height` canvas (1..128 each) and locks the color-card pack (`palette` accepts only `"221"` or can be omitted; locked at creation, re-create to switch). `background` is `white` (default, H2 beads) or `empty` (no beads, transparent in the pixel export, excluded from bead totals); `background_color` (Chinese name or MARD code) fills every cell as the initial fill and cannot be combined with `empty` — there is no remembered background color. An unknown color does not create or replace a canvas. Optional `ops` and `sprites` build the first picture in one call through the same pre-checked atomic batch path as `draw_batch` (1..=1024 steps; any illegal step fails the call and leaves the previous canvas, its history and the preview untouched). The initial `ops` are the initial picture: `undo` starts at zero steps, and `create_canvas` clears the history. `preview` picks `pixel` (8x PNG), `grid` (1px grid lines with 0-based coordinate labels) or `none` (text only): with `ops` the default is `pixel`, without `ops` and without an explicit `preview` the answer is text only. Optional `context` carries private creation metadata (`model` / `prompt` / `note`) into the session log header only. With `ops` the success text embeds the canvas summary. |
 | `draw_batch` | Ordered atomic batch of the 18 op types below: any illegal step (colors included) rejects the whole batch with the canvas unchanged, and a successful batch with writes records exactly one undo step. Pre-execution validation aggregates errors (at most the first 10 with step numbers, the total noted when there are more) and lists closest candidates for unknown colors. `ops` takes 1..=1024 steps (`symmetry` children count expanded); `sprites` defines up to 64 request-scoped templates, valid for this call only and never stored on the canvas (ADR-0001); `preview` is `pixel` (default), `grid` or `none`. The success text embeds the canvas summary and non-blocking warnings. |
-| `undo` | Reverses recent drawing steps (`steps` optional, an integer ≥ 1 — passing 0 is an error; default 1; over-asking reverts every available step, and none left is a tool error). One successful `draw_batch` is one step; `create_canvas` clears the history and its initial `ops` are not a step. The history keeps at most 16 steps and evicts the oldest; it is one-directional — an undone step is gone and there is no redo. Answers with the 8x preview. |
-| `save_image` | Exports `pixel` (default, 8x pixel art), `pattern` (bead pattern sheet) or `both` (the second file gains `-pattern`) as PNG into `--output-dir`, never overwriting an existing file; each file lands atomically and `both` is not a transaction. `return_preview` is `pixel` (default — exactly one 8x pixel-art PNG, and the pattern sheet never rides back), `all` (every PNG this `output` exported) or `none` (paths and statistics only). Filenames take ASCII letters, digits, dots, underscores and hyphens only — no paths, empty stems, trailing dots, leading `.`/`-` (`.png`, `..png`, `.a.png`, `-a.png` are rejected) or Windows device names — at most 200 bytes once `.png` is appended; `cat`, `cat.png`, `cat.PNG`, `COM0.png` and `LPT10.png` stay legal. Omitting `filename` auto-names with up to 100 numeric collision retries (`both` inserts the suffix before `-pattern`). The success text reports used colors, total beads and the low-frequency bead reference when present. |
+| `undo` | Reverses recent drawing steps (`steps` optional, an integer ≥ 1 — passing 0 is an error; default 1; over-asking reverts every available step, and none left is a tool error). One successful `draw_batch` is one step; `create_canvas` clears the history and its initial `ops` are not a step. The history keeps at most 16 steps and evicts the oldest; it is one-directional — an undone step is gone and there is no redo (the session log still keeps the reverted draws). Answers with the 8x preview. |
+| `save_image` | Exports into `--output-dir`, never overwriting an existing file. `output` is `bfp` (default since 0.3.0 — the data trio `<stem>.bfp` + `<stem>.bflog.jsonl.zst` + `<stem>.manifest.json`), `pixel` (8x pixel art PNG), `pattern` (bead pattern sheet PNG), `both` (the two PNGs, the second file gains `-pattern`) or `all` (the trio plus both PNGs — five files sharing one stem). Each file lands atomically; a multi-file export is not a transaction and any pre-existing derived target refuses the whole set before writing. `return_preview` is independent of `output`: `pixel` (default — exactly one 8x pixel-art PNG), `all` (every PNG this `output` wrote; none for `bfp`) or `none` (paths and statistics only). Filenames take ASCII letters, digits, dots, underscores and hyphens only — no paths, empty stems, trailing dots, leading `.`/`-` (`.png`, `..png`, `.a.png`, `-a.png` are rejected) or Windows device names — at most 200 bytes per completed name; bring no extension or one matching the chosen `output` (`.bfp` / `.png` and friends, case-insensitive). Omitting `filename` auto-names with up to 100 numeric collision retries, the `-k` suffix inserted before every derived suffix. The success text reports used colors, total beads (plus `canvas_sha256` / `bfp_sha256` / `log_sha256` when a `.bfp` is written) and the low-frequency bead reference when present. |
 
 `draw_batch` ops — shared verbatim by `create_canvas`'s initial `ops` — are
 exactly 18 types:
@@ -254,8 +313,8 @@ Shared rules and limits:
 - A step whose legal parameters clip down to zero cells writes nothing and only raises a non-blocking warning; a batch that writes nothing records no undo step.
 - The success texts of `create_canvas` (with `ops`) and `draw_batch` carry the canvas summary (size, locked palette, remaining undo steps, used colors, total beads — empty cells excluded — and a `code: count` list) and `save_image` reports the size, used colors and total beads — all three adding the gentle low-frequency bead reference when present: codes with 1..=3 beads are listed as advisory only, never merged automatically (highlights and accents are legitimate colors to keep), and nothing blocks drawing or export.
 - `tools/list` publishes machine-readable schema bounds (the `palette` enum, width/height 1..128, `ops` 1..1024, `steps` ≥ 1) and standard MCP Tool Annotations on every tool.
-- Only one canvas is held in memory per server instance. Restarting loses unsaved work. The undo history is in-memory only (at most 16 steps) and is cleared by `create_canvas`. There is no import, session persistence, or native-size export.
-- Pixel previews are enlarged 8x with nearest-neighbor sampling; bead pattern sheets have a separate grid layout. A MARD code has the same Chinese name and RGB in the 24-, 144-, and 221-color palettes, and the 24- and 144-color palettes are subsets of the 221-color one (24 ⊂ 144 ⊂ 221).
+- Only one canvas is held in memory per server instance. Restarting loses unsaved work. The undo history is in-memory only (at most 16 steps) and is cleared by `create_canvas`; the session drawing log is separate, keeps every effective step and leaves the server only through `save_image`'s data trio. There is no import or native-size export.
+- Pixel previews are enlarged 8x with nearest-neighbor sampling; bead pattern sheets have a separate grid layout. Colors come from the one frozen `mard-221` pack (`pack_id = 1`); a MARD code always means that pack's Chinese name and RGB, and per-bead identity is the stable `(pack_id, color_idx)` pair.
 
 ## Output and troubleshooting
 
@@ -264,10 +323,14 @@ to the server's working directory, not the source or executable directory.
 Use a directory you control; this local tool is not a filesystem sandbox.
 
 Filenames accept ASCII letters, digits, dots, underscores and hyphens, with
-a maximum of 200 bytes including the appended `.png` extension. Paths,
-trailing dots and Windows device names are rejected, as are empty stems and
+a maximum of 200 bytes per completed file name (the derived extension counts).
+Paths, trailing dots and Windows device names are rejected, as are empty stems and
 names starting with `.` or `-` (`.png`, `..png`, `.a.png`, `-a.png`), while
-`cat`, `cat.png`, `cat.PNG`, `COM0.png` and `LPT10.png` stay legal. Omit
+`cat`, `cat.png`, `cat.PNG`, `COM0.png` and `LPT10.png` stay legal. A filename
+may omit the extension or carry one that matches the chosen `output`
+(`.bfp`, `.bflog.jsonl.zst`, `.manifest.json`, `.png`, case-insensitive); an
+extension from that vocabulary that does not match the mode is rejected, while
+unrecognized tails such as `cat.jpg` stay part of the stem. Omit
 `filename` for an automatic name with collision retries; explicit existing
 names return an error.
 

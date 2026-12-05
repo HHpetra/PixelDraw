@@ -184,7 +184,7 @@ fn stdio_draws_and_saves_outside_the_working_directory() {
         3,
         "tools/call",
         json!({
-            "name": "create_canvas", "arguments": {"width": 8, "height": 8, "palette": "24", "preview": "pixel"}
+            "name": "create_canvas", "arguments": {"width": 8, "height": 8, "palette": "221", "preview": "pixel"}
         }),
     );
     let blank = image::load_from_memory(&response_png(&created))
@@ -219,8 +219,10 @@ fn stdio_draws_and_saves_outside_the_working_directory() {
     let saved = process.request(
         5,
         "tools/call",
+        // #81 (T4): the default `output` moved to `bfp`; this test pins the
+        // pixel-art PNG landing in `--output-dir`, so it names the mode.
         json!({
-            "name": "save_image", "arguments": {"filename": "first-icon.png"}
+            "name": "save_image", "arguments": {"filename": "first-icon.png", "output": "pixel"}
         }),
     );
     let saved_png = response_png(&saved);
@@ -255,6 +257,176 @@ fn cli_help_and_unknown_argument_exit_without_a_handshake() {
     assert!(!unknown.wait().success());
 }
 
+/// #82 (T5)：`pixeldraw verify-log` 的 CLI 边界 —— 真实导出的 bfp 三件套重放
+/// 通过（退出码 0），正文被改一个字节后非 0 退出并报正文哈希与期望 / 实际值；
+/// 缺日志路径、未知选项、`--bfp` 缺值与日志缺失都非 0 退出，参数错误带可读
+/// 用法提示。
+#[test]
+fn verify_log_cli_replays_an_exported_trio_and_exits_nonzero_on_tampering() {
+    let output = tempfile::tempdir().expect("output directory");
+    let cwd = tempfile::tempdir().expect("separate working directory");
+    let mut process = Process::spawn(
+        cwd.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "verify-log-test", "version": "1.0.0"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{
+            "width":2,"height":2,"ops":[{"type":"pixels","pixels":"0 0 正红"}],"preview":"none"}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{
+            "ops":[{"type":"pixels","pixels":"1 1 纯黑"}],"preview":"none"}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let undone = process.request(
+        4,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":1}}),
+    );
+    assert_ne!(undone["isError"], true, "{undone}");
+    // `output` 省略走默认 bfp 三件套（线上的真实默认值路径）。
+    let saved = process.request(
+        5,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"session","return_preview":"none"}}),
+    );
+    assert_ne!(saved["isError"], true, "{saved}");
+
+    let binary = env!("CARGO_BIN_EXE_pixeldraw");
+    let zst = output.path().join("session.bflog.jsonl.zst");
+    let bfp = output.path().join("session.bfp");
+
+    // 三件套 + `--bfp` 全对：退出码 0，stdout 报校验通过。
+    let pass = std::process::Command::new(binary)
+        .args([
+            "verify-log",
+            zst.to_str().unwrap(),
+            "--bfp",
+            bfp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run verify-log");
+    assert!(
+        pass.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&pass.stdout).contains("校验通过"),
+        "{}",
+        String::from_utf8_lossy(&pass.stdout)
+    );
+
+    // 正文改一个字节（header 的时间年份首位）：非 0 退出 + 期望 / 实际哈希。
+    let mut body = zstd::decode_all(std::fs::read(&zst).unwrap().as_slice()).unwrap();
+    let marker = b"\"created_at_utc\":\"";
+    let at = body
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .expect("header 时间字段")
+        + marker.len();
+    assert_eq!(body[at], b'2', "年份首位应为 2");
+    body[at] = b'1';
+    let tampered = output.path().join("tampered.bflog.jsonl");
+    std::fs::write(&tampered, &body).unwrap();
+    let fail = std::process::Command::new(binary)
+        .args(["verify-log", tampered.to_str().unwrap()])
+        .output()
+        .expect("run verify-log");
+    assert!(!fail.status.success());
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("正文哈希不符"), "{stderr}");
+    assert!(
+        stderr.contains("期望") && stderr.contains("实际"),
+        "{stderr}"
+    );
+
+    // 版本不一致 + 正文被改：版本警告仍要打印（stdout），错误照旧进 stderr、
+    // 退出码 1 —— 校验失败不能把版本提示一起丢掉。
+    let mut versioned = zstd::decode_all(std::fs::read(&zst).unwrap().as_slice()).unwrap();
+    let marker = b"\"pixeldraw_version\":\"";
+    let at = versioned
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .expect("header 版本字段")
+        + marker.len();
+    let current = env!("CARGO_PKG_VERSION").as_bytes();
+    assert_eq!(&versioned[at..at + current.len()], current);
+    versioned[at..at + current.len()].copy_from_slice(b"9.9.9");
+    let versioned_path = output.path().join("version-mismatch.bflog.jsonl");
+    std::fs::write(&versioned_path, &versioned).unwrap();
+    let failed = std::process::Command::new(binary)
+        .args(["verify-log", versioned_path.to_str().unwrap()])
+        .output()
+        .expect("run verify-log");
+    assert!(!failed.status.success(), "版本不一致 + 篡改必须退出非 0");
+    let stdout = String::from_utf8_lossy(&failed.stdout);
+    assert!(
+        stdout.contains("版本警告") && stdout.contains("9.9.9"),
+        "失败时也必须打印版本警告：{stdout}"
+    );
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("正文哈希不符"),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+
+    // 参数错误：非 0 退出 + 同一行用法提示。
+    for args in [
+        vec!["verify-log"],
+        vec!["verify-log", "a.jsonl", "--bfp"],
+        vec!["verify-log", "a.jsonl", "--wtf"],
+    ] {
+        let bad = std::process::Command::new(binary)
+            .args(&args)
+            .output()
+            .expect("run verify-log");
+        assert!(!bad.status.success(), "{args:?}");
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&bad.stdout),
+            String::from_utf8_lossy(&bad.stderr)
+        );
+        assert!(
+            out.contains("用法：pixeldraw verify-log <log-path> [--bfp <bfp-path>]"),
+            "{args:?} → {out}"
+        );
+    }
+
+    // 日志缺失：非 0 退出 + 点名路径。
+    let missing = std::process::Command::new(binary)
+        .args([
+            "verify-log",
+            output.path().join("nope.jsonl").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run verify-log");
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("无法读取日志文件"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+}
+
 #[test]
 fn stdio_exports_both_with_empty_background_and_clear() {
     let output = tempfile::tempdir().unwrap();
@@ -274,13 +446,17 @@ fn stdio_exports_both_with_empty_background_and_clear() {
         .iter()
         .find(|t| t["name"] == "save_image")
         .unwrap();
-    let reference = save["inputSchema"]["properties"]["output"]["$ref"]
-        .as_str()
-        .unwrap();
+    let output_property = &save["inputSchema"]["properties"]["output"];
+    // #81 (T4): the enum grew `bfp` / `all` and the default moved to `bfp`.
+    assert_eq!(output_property["default"], "bfp", "{output_property}");
+    let reference = output_property["$ref"].as_str().unwrap();
     let output_schema = save["inputSchema"]
         .pointer(reference.trim_start_matches('#'))
         .unwrap();
-    assert_eq!(output_schema["enum"], json!(["pixel", "pattern", "both"]));
+    assert_eq!(
+        output_schema["enum"],
+        json!(["bfp", "pixel", "pattern", "both", "all"])
+    );
     let created = process.request(
         3,
         "tools/call",
@@ -455,12 +631,15 @@ fn stdio_create_canvas_initial_fills_are_cells_and_responses_report_no_backgroun
         "tools/call",
         json!({
             "name": "create_canvas",
-            "arguments": {"width": 8, "height": 8, "palette": "24", "background_color": "正红", "preview": "pixel"}
+            "arguments": {"width": 8, "height": 8, "palette": "221", "background_color": "正红", "preview": "pixel"}
         }),
     );
     assert_ne!(created["isError"], true, "{created}");
     let created_text = created["content"][0]["text"].as_str().unwrap();
-    assert!(created_text.contains("已锁定 24 色模式"), "{created_text}");
+    assert!(
+        created_text.contains("已锁定色卡包 mard-221（pack_id=1）"),
+        "{created_text}"
+    );
     assert!(!created_text.contains("背景"), "{created_text}");
     let filled = response_png(&created);
     let red = image::load_from_memory(&filled).unwrap().to_rgb8();
@@ -490,7 +669,7 @@ fn stdio_create_canvas_initial_fills_are_cells_and_responses_report_no_backgroun
     let white = process.request(
         6,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let white_text = white["content"][0]["text"].as_str().unwrap();
     assert!(!white_text.contains("背景"), "{white_text}");
@@ -503,7 +682,7 @@ fn stdio_create_canvas_initial_fills_are_cells_and_responses_report_no_backgroun
     let empty = process.request(
         7,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","background":"empty","preview":"pixel"}}),
     );
     let empty_text = empty["content"][0]["text"].as_str().unwrap();
     assert!(!empty_text.contains("背景"), "{empty_text}");
@@ -527,7 +706,7 @@ fn stdio_create_canvas_without_ops_returns_text_only_and_honors_explicit_preview
     let plain = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221"}}),
     );
     assert_ne!(plain["isError"], true, "{plain}");
     let blocks = plain["content"].as_array().expect("content");
@@ -541,7 +720,7 @@ fn stdio_create_canvas_without_ops_returns_text_only_and_honors_explicit_preview
     let pixel = process.request(
         3,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     response_png(&pixel);
 
@@ -551,7 +730,7 @@ fn stdio_create_canvas_without_ops_returns_text_only_and_honors_explicit_preview
     let grid = process.request(
         4,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":2,"height":2,"palette":"24","preview":"grid"}}),
+        json!({"name":"create_canvas","arguments":{"width":2,"height":2,"palette":"221","preview":"grid"}}),
     );
     let grid_png = tool_png(&grid);
     let image =
@@ -560,7 +739,7 @@ fn stdio_create_canvas_without_ops_returns_text_only_and_honors_explicit_preview
     let pixel_same_canvas = process.request(
         5,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":2,"height":2,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":2,"height":2,"palette":"221","preview":"pixel"}}),
     );
     assert_ne!(
         grid_png,
@@ -572,7 +751,7 @@ fn stdio_create_canvas_without_ops_returns_text_only_and_honors_explicit_preview
     let none = process.request(
         6,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":2,"height":2,"palette":"24","preview":"none"}}),
+        json!({"name":"create_canvas","arguments":{"width":2,"height":2,"palette":"221","preview":"none"}}),
     );
     assert_ne!(none["isError"], true, "{none}");
     let blocks = none["content"].as_array().expect("content");
@@ -590,7 +769,7 @@ fn stdio_create_canvas_with_ops_draws_the_picture_in_one_call() {
     let output = tempfile::tempdir().expect("output directory");
     let mut process = handshake(output.path());
     let arguments = json!({
-        "width": 8, "height": 8, "palette": "24", "background": "empty",
+        "width": 8, "height": 8, "palette": "221", "background": "empty",
         "ops": [
             {"type":"pixels","pixels":"0 0 纯黑 1 0 纯黑"},
             {"type":"rect","x0":0,"y0":2,"x1":3,"y1":3,"color":"中国红","fill":true}
@@ -656,7 +835,7 @@ fn stdio_create_canvas_with_illegal_ops_keeps_the_old_canvas_and_history() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let blank = response_png(&created);
     let drawn = process.request(
@@ -672,7 +851,7 @@ fn stdio_create_canvas_with_illegal_ops_keeps_the_old_canvas_and_history() {
         4,
         "tools/call",
         json!({"name":"create_canvas","arguments":{
-            "width":8,"height":8,"palette":"24","ops":[
+            "width":8,"height":8,"palette":"221","ops":[
                 {"type":"pixels","pixels":"0 0 正红"},
                 {"type":"line","x0":0,"y0":0,"x1":3,"y1":3,"color":"彩虹"}
             ]
@@ -716,7 +895,7 @@ fn stdio_create_canvas_with_illegal_ops_keeps_the_old_canvas_and_history() {
         let response = process.exchange(
             id,
             "tools/call",
-            json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","ops":ops}}),
+            json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","ops":ops}}),
         );
         id += 1;
         assert!(tool_failed(&response), "{label} -> {response}");
@@ -753,7 +932,7 @@ fn stdio_create_canvas_with_ops_starts_with_zero_undo_steps() {
     process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let old_drawn = process.request(
         3,
@@ -767,7 +946,7 @@ fn stdio_create_canvas_with_ops_starts_with_zero_undo_steps() {
         4,
         "tools/call",
         json!({"name":"create_canvas","arguments":{
-            "width":8,"height":8,"palette":"24","preview":"pixel","ops":[
+            "width":8,"height":8,"palette":"221","preview":"pixel","ops":[
                 {"type":"pixels","pixels":"3 3 正红"}
             ]
         }}),
@@ -811,7 +990,7 @@ fn stdio_draw_batch_preview_modes_pixel_grid_and_none() {
     process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":2,"height":2,"palette":"24","preview":"none"}}),
+        json!({"name":"create_canvas","arguments":{"width":2,"height":2,"palette":"221","preview":"none"}}),
     );
     let op = json!({"type":"pixels","pixels":"0 0 纯黑"});
 
@@ -879,7 +1058,7 @@ fn stdio_create_ops_and_draw_batch_embed_the_canvas_summary() {
         2,
         "tools/call",
         json!({"name":"create_canvas","arguments":{
-            "width":4,"height":3,"palette":"24","background":"empty","preview":"none",
+            "width":4,"height":3,"palette":"221","background":"empty","preview":"none",
             "ops":[
                 {"type":"pixels","pixels":"0 0 中国红 1 0 纯黑 2 0 纯黑"},
                 {"type":"pixels","pixels":"3 2 碧绿"}
@@ -889,11 +1068,13 @@ fn stdio_create_ops_and_draw_batch_embed_the_canvas_summary() {
     assert_ne!(created["isError"], true, "{created}");
     let text = created["content"][0]["text"].as_str().unwrap();
     assert!(
-        text.contains("画布 4x3，色表 24（已锁定），可撤回 0 步，已用颜色 3 种、豆子共 4 颗。"),
+        text.contains(
+            "画布 4x3，锁定色卡包 mard-221（pack_id=1），可撤回 0 步，已用颜色 3 种、豆子共 4 颗。"
+        ),
         "{text}"
     );
     assert!(
-        text.contains("颜色计数（按色表顺序）：H7: 2、F5: 1、B5: 1"),
+        text.contains("颜色计数（按色表顺序）：B5: 1、F5: 1、H7: 2"),
         "{text}"
     );
     assert!(!text.contains("非阻塞警告"), "{text}");
@@ -904,7 +1085,7 @@ fn stdio_create_ops_and_draw_batch_embed_the_canvas_summary() {
     process.request(
         3,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"none"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"none"}}),
     );
     let drawn = process.request(
         4,
@@ -914,7 +1095,9 @@ fn stdio_create_ops_and_draw_batch_embed_the_canvas_summary() {
     assert_ne!(drawn["isError"], true, "{drawn}");
     let text = drawn["content"][0]["text"].as_str().unwrap();
     assert!(
-        text.contains("画布 8x8，色表 24（已锁定），可撤回 1 步，已用颜色 2 种、豆子共 64 颗。"),
+        text.contains(
+            "画布 8x8，锁定色卡包 mard-221（pack_id=1），可撤回 1 步，已用颜色 2 种、豆子共 64 颗。"
+        ),
         "{text}"
     );
     assert!(
@@ -942,14 +1125,14 @@ fn stdio_create_ops_and_draw_batch_append_the_low_frequency_reference() {
         2,
         "tools/call",
         json!({"name":"create_canvas","arguments":{
-            "width":10,"height":1,"palette":"24","background":"empty","preview":"none",
+            "width":10,"height":1,"palette":"221","background":"empty","preview":"none",
             "ops":[{"type":"pixels","pixels":"0 0 中国红 1 0 碧绿 2 0 碧绿 3 0 纯黑 4 0 纯黑 5 0 纯黑 6 0 纯黑"}]
         }}),
     );
     assert_ne!(created["isError"], true, "{created}");
     let text = created["content"][0]["text"].as_str().unwrap();
     assert!(
-        text.contains("低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：F5(1)、B5(2)"),
+        text.contains("低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：B5(2)、F5(1)"),
         "{text}"
     );
     assert!(!text.contains("H7("), "four beads never list: {text}");
@@ -962,7 +1145,7 @@ fn stdio_create_ops_and_draw_batch_append_the_low_frequency_reference() {
     process.request(
         3,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"none"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"none"}}),
     );
     let drawn = process.request(
         4,
@@ -1000,12 +1183,12 @@ fn stdio_save_image_reports_the_summary_stats_and_low_frequency_reference() {
     let mut process = handshake(output.path());
 
     // A 10x1 empty sheet holding 中国红 x1, 碧绿 x2 and 纯黑 x4 over three 空格:
-    // 3 used colors, 7 beads (the 空格 excluded) and F5(1)、B5(2) low-frequency.
+    // 3 used colors, 7 beads (the 空格 excluded) and B5(2)、F5(1) low-frequency.
     let drawn = process.request(
         2,
         "tools/call",
         json!({"name":"create_canvas","arguments":{
-            "width":10,"height":1,"palette":"24","background":"empty","preview":"pixel",
+            "width":10,"height":1,"palette":"221","background":"empty","preview":"pixel",
             "ops":[{"type":"pixels","pixels":"0 0 中国红 1 0 碧绿 2 0 碧绿 3 0 纯黑 4 0 纯黑 5 0 纯黑 6 0 纯黑"}]
         }}),
     );
@@ -1023,7 +1206,7 @@ fn stdio_save_image_reports_the_summary_stats_and_low_frequency_reference() {
         .and_then(|(_, tail)| tail.split_once('：'))
         .map(|(_, entries)| entries)
         .expect("summary low-frequency reference");
-    assert_eq!(entries, "F5(1)、B5(2)", "{summary}");
+    assert_eq!(entries, "B5(2)、F5(1)", "{summary}");
 
     let saved = process.request(
         3,
@@ -1132,7 +1315,7 @@ fn stdio_create_canvas_rejects_empty_with_background_color_as_mutually_exclusive
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background_color":"正红","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","background_color":"正红","preview":"pixel"}}),
     );
     let filled = response_png(&created);
 
@@ -1144,7 +1327,7 @@ fn stdio_create_canvas_rejects_empty_with_background_color_as_mutually_exclusive
             "arguments": {
                 "width": 8,
                 "height": 8,
-                "palette": "24",
+                "palette": "221",
                 "background": "empty",
                 "background_color": "纯黑"
             }
@@ -1237,7 +1420,7 @@ fn stdio_circle_and_ellipse_use_diameter() {
     process.request(
         3,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221"}}),
     );
     let white = [254, 255, 255];
     let black = [0, 0, 0];
@@ -1528,7 +1711,7 @@ fn stdio_diamond_uses_the_bounding_box_with_odd_and_even_sizes() {
     process.request(
         3,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let created = process.request(
         4,
@@ -1739,7 +1922,7 @@ fn stdio_geometry_clips_signed_coordinates_and_rejects_out_of_range() {
     process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let white = [254, 255, 255];
     let red = [0xE7, 0x00, 0x2F];
@@ -1810,7 +1993,7 @@ fn stdio_fully_clipped_steps_warn_and_skip_undo() {
     process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"none"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"none"}}),
     );
     let warned = process.request(
         3,
@@ -1922,7 +2105,7 @@ fn stdio_batch_failure_keeps_a_full_undo_history_and_restores_cells() {
     let created = process.request(
         id,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let blank = response_png(&created);
 
@@ -1997,7 +2180,7 @@ fn stdio_batch_prevalidation_aggregates_step_errors_with_candidates_and_rolls_ba
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let blank = response_png(&created);
     let drawn = process.request(
@@ -2030,7 +2213,10 @@ fn stdio_batch_prevalidation_aggregates_step_errors_with_candidates_and_rolls_ba
         assert!(text.contains(line), "{line} missing from {text}");
     }
     assert!(text.contains("未知颜色「f」"), "{text}");
-    assert!(text.contains("中国红(F5)、正红(F2)、深棕(F11)"), "{text}");
+    assert!(
+        text.contains("珊瑚红(F1)、正红(F2)、火红(F3)、大红(F4)、中国红(F5)"),
+        "{text}"
+    );
     assert!(text.contains("坐标越界"), "{text}");
     assert!(text.contains("无效的 Y 坐标「257」"), "{text}");
     // The two legal steps carry no error line and were never executed.
@@ -2065,7 +2251,7 @@ fn stdio_batch_error_list_stops_after_ten_and_reports_the_total() {
     process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"none"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"none"}}),
     );
 
     // Twelve illegal steps: every one of them carries an illegal brush.
@@ -2213,7 +2399,7 @@ fn stdio_save_image_return_preview_matrix_decides_the_attached_pngs() {
     process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let drawn = process.request(
         3,
@@ -2343,7 +2529,7 @@ fn stdio_pixels_brush_footprints_clip_without_grid_alignment() {
     process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":10,"height":10,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":10,"height":10,"palette":"221"}}),
     );
 
     // Brush 4 at (8, 0) keeps (8..10)×(0..4) of its square, brush 2 at the
@@ -2615,6 +2801,7 @@ fn stdio_tool_surface_is_exactly_the_six_tools() {
             &[
                 "background",
                 "background_color",
+                "context",
                 "height",
                 "ops",
                 "palette",
@@ -2789,7 +2976,7 @@ fn stdio_draw_batch_accepts_eighteen_ops_and_rejects_removed_op_types() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let blank = response_png(&created);
 
@@ -2882,7 +3069,7 @@ fn stdio_mirror_and_outline_ops_run_end_to_end() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":5,"height":1,"palette":"24","background":"empty","preview":"pixel","ops":[
+        json!({"name":"create_canvas","arguments":{"width":5,"height":1,"palette":"221","background":"empty","preview":"pixel","ops":[
             {"type":"pixels","pixels":"0 0 正红"},
             {"type":"mirror","axis":"horizontal","center":2.0},
             {"type":"outline","color":"纯黑"}
@@ -3068,7 +3255,7 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel","ops":[
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel","ops":[
             {"type":"grid","x":0,"y":0,"legend":{"a":"纯黑","b":"正红"},"rows":["ab","ba"]}
         ]}}),
     );
@@ -3226,7 +3413,7 @@ fn stdio_sprite_templates_place_recolor_and_undo_end_to_end() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel","sprites":{"心":{"legend":{"a":"正红","b":"纯黑"},"rows":["ab","ba"]}},"ops":[
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","background":"empty","preview":"pixel","sprites":{"心":{"legend":{"a":"正红","b":"纯黑"},"rows":["ab","ba"]}},"ops":[
             {"type":"sprite","name":"心","x":0,"y":0},
             {"type":"sprite","name":"心","x":4,"y":0,"rotate":90,"legend":{"a":"H2"}}
         ]}}),
@@ -3307,7 +3494,7 @@ fn stdio_sprite_templates_validate_at_request_level_and_never_cross_calls() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24","background":"empty","preview":"pixel","sprites":{"心":{"legend":{"a":"正红"},"rows":["a"]}},"ops":[
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"221","background":"empty","preview":"pixel","sprites":{"心":{"legend":{"a":"正红"},"rows":["a"]}},"ops":[
             {"type":"sprite","name":"心","x":0,"y":0}
         ]}}),
     );
@@ -3360,7 +3547,7 @@ fn stdio_sprite_templates_validate_at_request_level_and_never_cross_calls() {
     let empty_name = process.exchange(
         5,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24","sprites":{"":{"legend":{"a":"正红"},"rows":["a"]}},"ops":[{"type":"pixels","pixels":"0 0 正红"}]}}),
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"221","sprites":{"":{"legend":{"a":"正红"},"rows":["a"]}},"ops":[{"type":"pixels","pixels":"0 0 正红"}]}}),
     );
     assert!(tool_failed(&empty_name), "{empty_name}");
     let text = failure_text(&empty_name);
@@ -3497,7 +3684,7 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel","ops":[
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","background":"empty","preview":"pixel","ops":[
             {"type":"polygon","points":[[0,0],[4,0],[0,4]],"color":"纯黑","fill":true}
         ]}}),
     );
@@ -3701,7 +3888,7 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel","ops":[
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","background":"empty","preview":"pixel","ops":[
             {"type":"rounded_rect","x0":0,"y0":0,"x1":7,"y1":7,"radius":3,"color":"纯黑","fill":true}
         ]}}),
     );
@@ -3908,7 +4095,7 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
     let created = process.request(
         3,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"221"}}),
     );
     copy.push('\n');
     copy.push_str(created["content"][0]["text"].as_str().unwrap_or_default());
@@ -4058,14 +4245,16 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     assert_eq!(seen, expected);
 }
 
-/// #41 / #56 / #55 / #73 (T1): the JSON Schemas on the wire carry
-/// machine-readable bounds — the `palette` enum, the 1..=128 canvas sides, the
-/// diameter and ellipse sides of at least 1 (without the wrong 128 bound), the
-/// `brush` enum, `points` / `ops` length bounds, `steps >= 1` and `match_colors`'
-/// `colors` 1..=64 / `top_k` 1..=10 — on the six tools and inside the
-/// `draw_batch` op payloads alike, `additionalProperties: false` survives, and
-/// the constraints stay declarations only: the runtime still accepts exactly
-/// the inputs `PaletteMode::parse` has always accepted.
+/// #41 / #56 / #55 / #73 / #78 (T1): the JSON Schemas on the wire carry
+/// machine-readable bounds — the single-pack `palette` enum `["221"]`, the
+/// 1..=128 canvas sides, the diameter and ellipse sides of at least 1 (without
+/// the wrong 128 bound), the `brush` enum, `points` / `ops` length bounds,
+/// `steps >= 1` and `match_colors`' `colors` 1..=64 / `top_k` 1..=10 — on the
+/// six tools and inside the `draw_batch` op payloads alike,
+/// `additionalProperties: false` survives, and the constraints stay
+/// declarations only: the runtime still accepts exactly the free-string
+/// `palette` values, so a deprecated `"24"` reaches the tool layer and answers
+/// with the clear 色卡包 error instead of a generic deserialization failure.
 #[test]
 fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     let output = tempfile::tempdir().expect("output directory");
@@ -4075,11 +4264,12 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     for name in ["create_canvas", "list_colors", "match_colors"] {
         let input = &tool(&listed, name)["inputSchema"];
         let palette = resolve(input, &input["properties"]["palette"]);
-        assert_eq!(
-            palette["enum"],
-            json!(["24", "144", "221"]),
-            "{name}: {palette}"
-        );
+        assert_eq!(palette["enum"], json!(["221"]), "{name}: {palette}");
+        // #78 (T1): the schema text is single-pack wording too — the removed
+        // 24 / 144 tables never show up in the published description.
+        let description = palette["description"].as_str().unwrap_or_default();
+        assert!(!description.contains("24"), "{name}: {description}");
+        assert!(!description.contains("144"), "{name}: {description}");
     }
 
     // #46: `list_colors` publishes the `series` filter with its nine legal MARD
@@ -4477,19 +4667,21 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     );
 
     // The bounds express the contract, they are not a new runtime gate: the
-    // trimmed and blank `palette` values `PaletteMode::parse` has always taken
-    // still work, and an unknown mode still fails with the same message.
+    // trimmed and blank `palette` values the parse has always taken still
+    // work, while the removed `"24"` / `"144"` tables and any other value are
+    // clear tool errors naming the one supported pack — never a silent
+    // fallback to 221 and never a generic deserialization failure.
     let padded = process.request(
         3,
         "tools/call",
-        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "  24  "}}),
+        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "  221  "}}),
     );
     assert_ne!(padded["isError"], true, "{padded}");
     assert!(
         padded["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("已锁定 24 色模式")
+            .contains("已锁定色卡包 mard-221（pack_id=1）")
     );
     let blank = process.request(
         4,
@@ -4501,16 +4693,19 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
         blank["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("已锁定 221 色模式")
+            .contains("已锁定色卡包 mard-221（pack_id=1）")
     );
-    let unknown = process.exchange(
-        5,
-        "tools/call",
-        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "25"}}),
-    );
-    assert!(tool_failed(&unknown), "{unknown}");
-    let text = failure_text(&unknown);
-    assert!(text.contains("色表参数无效"), "{text}");
+    for bad in ["  24  ", "144", "25"] {
+        let unknown = process.exchange(
+            5,
+            "tools/call",
+            json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": bad}}),
+        );
+        assert!(tool_failed(&unknown), "{bad} -> {unknown}");
+        let text = failure_text(&unknown);
+        assert!(text.contains("色卡包参数无效"), "{bad} -> {text}");
+        assert!(text.contains("mard-221"), "{bad} -> {text}");
+    }
 }
 
 /// #41 / #56 / #55 / #73 (T1): the six tools carry standard MCP Tool
@@ -4530,7 +4725,9 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         ("match_colors", "感知色差匹配", true, false, true, false),
         ("draw_batch", "批量有序绘制", false, false, false, false),
         ("undo", "撤回绘制步骤", false, true, false, false),
-        ("save_image", "导出 PNG 图像", false, false, false, true),
+        // #81 (T4): the default export is the data trio, so the title no longer
+        // says "PNG" only.
+        ("save_image", "导出图纸与数据包", false, false, false, true),
     ];
     let tools = listed["tools"].as_array().expect("tools array");
     assert_eq!(tools.len(), expected.len(), "{listed}");
@@ -4599,7 +4796,7 @@ fn stdio_tool_requests_reject_unknown_fields_without_touching_the_canvas() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let blank = response_png(&created);
     let drawn = process.request(
@@ -4683,7 +4880,7 @@ fn stdio_batch_ops_reject_unknown_fields_without_touching_the_canvas() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let blank = response_png(&created);
     let drawn = process.request(
@@ -4916,7 +5113,7 @@ fn stdio_list_colors_reports_hex_and_filters_by_series() {
     process.request(
         id,
         "tools/call",
-        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "24"}}),
+        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "221"}}),
     );
     id += 1;
     let locked = process.request(
@@ -4927,9 +5124,19 @@ fn stdio_list_colors_reports_hex_and_filters_by_series() {
     id += 1;
     assert_ne!(locked["isError"], true, "{locked}");
     let text = locked["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("当前图纸已锁定以下色表。"), "{text}");
+    assert!(
+        text.contains("当前图纸已锁定色卡包 mard-221（pack_id=1），以下为该色卡包的颜色。"),
+        "{text}"
+    );
     assert!(text.contains("中国红 F5 #E7002F"), "{text}");
-    assert_eq!(color_codes(text), ["F5", "F2", "F11"], "{text}");
+    assert_eq!(
+        color_codes(text),
+        [
+            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13",
+            "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24", "F25"
+        ],
+        "{text}"
+    );
     let _ = id;
 }
 
@@ -4978,7 +5185,7 @@ fn stdio_curve_point_cap_rejects_paths_over_1024_points() {
     let created = process.request(
         3,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let blank = response_png(&created);
     let drawn = process.request(
@@ -5054,7 +5261,7 @@ fn stdio_curve_fill_closes_the_loop_ignores_the_brush_and_undoes() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel","ops":[
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","background":"empty","preview":"pixel","ops":[
             {"type":"curve","points":[[0,0],[2,2],[4,0]],"color":"纯黑","fill":true}
         ]}}),
     );
@@ -5134,7 +5341,7 @@ fn stdio_curve_fill_rejects_short_paths_with_step_numbers_and_warns_when_fully_c
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     assert_ne!(created["isError"], true, "{created}");
     let blank_png = response_png(&created);
@@ -5207,7 +5414,7 @@ fn stdio_batch_pixels_budget_rejects_aggregate_bytes_and_stamps() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let blank = response_png(&created);
     let drawn = process.request(
@@ -5280,7 +5487,7 @@ fn stdio_undo_rejects_zero_steps_without_reverting_anything() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     );
     let blank = response_png(&created);
     let first = response_png(&process.request(
@@ -5335,7 +5542,7 @@ fn stdio_replace_color_rewrites_whole_canvas_regions_and_empty_cells() {
     process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221"}}),
     );
     let drawn = process.request(
         3,
@@ -5469,7 +5676,7 @@ fn stdio_replace_color_rewrites_whole_canvas_regions_and_empty_cells() {
             "未知颜色",
         ),
         (
-            one_op("replace_color", json!({"from":"A1","to":"纯黑"})),
+            one_op("replace_color", json!({"from":"a99","to":"纯黑"})),
             "未知颜色",
         ),
         (
@@ -5520,7 +5727,7 @@ fn stdio_replace_color_keeps_history_and_composes_inside_batches() {
     let blank = response_png(&process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"221","preview":"pixel"}}),
     ));
     let painted = response_png(&process.request(
         3,
@@ -5663,7 +5870,7 @@ fn stdio_copy_region_skip_empty_overlays_only_beads() {
     process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":6,"height":1,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":6,"height":1,"palette":"221"}}),
     );
     // Row: [正红, 空格, 纯黑, 纯黑, 纯黑, 纯黑].
     process.request(
@@ -5714,7 +5921,7 @@ fn stdio_copy_region_clips_the_destination_and_warns_when_fully_clipped() {
     process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":4,"height":2,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":4,"height":2,"palette":"221"}}),
     );
     let drawn = process.request(
         3,
@@ -5812,7 +6019,7 @@ fn stdio_replace_color_rejects_ambiguous_parameter_combinations() {
     process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":2,"height":1,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":2,"height":1,"palette":"221"}}),
     );
     let drawn = process.request(
         3,
@@ -5860,7 +6067,7 @@ fn stdio_replace_color_map_replaces_in_one_pass_and_rejects_conflicts() {
     process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":3,"height":1,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":3,"height":1,"palette":"221"}}),
     );
     process.request(
         3,
@@ -6077,7 +6284,7 @@ fn stdio_create_canvas_ops_share_the_pixels_copy_and_replace_contract() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":4,"height":2,"background":"empty","palette":"24","preview":"pixel","ops":[
+        json!({"name":"create_canvas","arguments":{"width":4,"height":2,"background":"empty","palette":"221","preview":"pixel","ops":[
             {"type":"pixels","pixels":"0 0 正红 2 0 纯黑 3 0 纯黑","brush":1},
             {"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":0,"tx":2,"ty":0,"skip_empty":true},
             {"type":"replace_color","map":{"纯黑":"明黄"}}
@@ -6235,7 +6442,9 @@ fn stdio_save_image_preflights_an_explicit_collision_before_writing() {
 /// the default output directory, so `current_dir()` cannot affect them (the
 /// "current_dir() runs only on the default branch" fact is pinned by the unit
 /// tests in `src/main.rs`, which also drive these paths with a failing
-/// `current_dir`).
+/// `current_dir`). #83 (T6): the printed version is pinned to the literal
+/// `0.3.0` (an explicit frozen-contract update from the `CARGO_PKG_VERSION`
+/// round-trip), so a version bump must update this assertion on purpose.
 #[test]
 fn cli_version_prints_the_version_without_a_handshake() {
     let cwd = tempfile::tempdir().expect("working directory");
@@ -6246,7 +6455,7 @@ fn cli_version_prints_the_version_without_a_handshake() {
             .recv_timeout(TIMEOUT)
             .expect("version stdout timed out or closed")
             .expect("read version");
-        assert_eq!(line, format!("pixeldraw {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(line, "pixeldraw 0.3.0");
         assert!(version.wait().success(), "{flag} must exit 0");
         // That line is everything the command says: no JSON-RPC follows.
         assert!(
@@ -6350,7 +6559,7 @@ fn stdio_symmetry_and_every_new_primitive_compose_end_to_end() {
         2,
         "tools/call",
         json!({"name":"create_canvas","arguments":{
-            "width":8,"height":8,"palette":"24","background":"empty","preview":"pixel",
+            "width":8,"height":8,"palette":"221","background":"empty","preview":"pixel",
             "sprites":{"点":{"legend":{"b":"正红"},"rows":["b"]}},
             "ops":[
                 {"type":"grid","x":0,"y":0,"legend":{"a":"纯黑"},"rows":["a.",".a"]},
@@ -6649,23 +6858,23 @@ fn stdio_match_colors_matches_the_locked_palette_end_to_end() {
         "tools/call",
         json!({"name":"match_colors","arguments":{
             "colors":["#FEFFFF"," #fF8800 "],
-            "palette":"24",
+            "palette":"221",
             "top_k":2
         }}),
     );
     assert!(!tool_failed(&matched), "{matched}");
     assert_eq!(
         matched["content"][0]["text"].as_str().unwrap(),
-        "24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
-         #FEFFFF -> 雪白 H2 #FEFFFF (Δ=0.000) | 米粉 E16 #FFF3EB (Δ=0.033)\n\
-         #FF8800 -> 橙黄 A7 #FE8B4C (Δ=0.035) | 橘黄 A6 #FEAC4C (Δ=0.079)"
+        "色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+         #FEFFFF -> 雪白 H2 #FEFFFF (Δ=0.000) | 纯白 H1 #FDFBFF (Δ=0.010)\n\
+         #FF8800 -> 橙黄 A7 #FE8B4C (Δ=0.035) | 橘橙 A10 #F77C31 (Δ=0.039)"
     );
     let again = process.request(
         3,
         "tools/call",
         json!({"name":"match_colors","arguments":{
             "colors":["#FEFFFF"," #fF8800 "],
-            "palette":"24",
+            "palette":"221",
             "top_k":2
         }}),
     );
@@ -6675,12 +6884,12 @@ fn stdio_match_colors_matches_the_locked_palette_end_to_end() {
         "a repeated call must answer byte-identically"
     );
 
-    // With a canvas the answer is locked to its palette — 纯白 H1 is 221-only,
-    // so it can never appear inside the locked 24 table.
+    // With a canvas the answer is locked to the canvas's pack and the first
+    // line says so — the exact beads stay the same single-pack ranking.
     let created = process.request(
         4,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"221","preview":"pixel"}}),
     );
     assert!(!tool_failed(&created), "{created}");
     let locked = process.request(
@@ -6692,10 +6901,9 @@ fn stdio_match_colors_matches_the_locked_palette_end_to_end() {
     let text = locked["content"][0]["text"].as_str().unwrap();
     assert_eq!(
         text,
-        "当前图纸已锁定 24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
-         #FDFBFF -> 雪白 H2 #FEFFFF (Δ=0.010) | 米粉 E16 #FFF3EB (Δ=0.027) | 肉粉 E11 #FCDDD2 (Δ=0.080)"
+        "当前图纸已锁定色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+         #FDFBFF -> 纯白 H1 #FDFBFF (Δ=0.000) | 雪白 H2 #FEFFFF (Δ=0.010) | 乳白 H18 #FFFDF0 (Δ=0.022)"
     );
-    assert!(!text.contains("纯白 H1"), "{text}");
 
     let short = process.request(
         6,
@@ -6704,8 +6912,8 @@ fn stdio_match_colors_matches_the_locked_palette_end_to_end() {
     );
     assert_eq!(
         short["content"][0]["text"].as_str().unwrap(),
-        "当前图纸已锁定 24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
-         #FDFBFF -> 雪白 H2 #FEFFFF (Δ=0.010)"
+        "当前图纸已锁定色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+         #FDFBFF -> 纯白 H1 #FDFBFF (Δ=0.000)"
     );
 }
 
@@ -6721,7 +6929,7 @@ fn stdio_match_colors_rejects_bad_input_and_never_touches_the_canvas() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24","preview":"pixel"}}),
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"221","preview":"pixel"}}),
     );
     let blank = tool_png(&created);
     let drawn = process.request(
@@ -7045,7 +7253,7 @@ fn stdio_tool_descriptions_stay_slim_and_keep_the_key_contracts() {
     let create = description("create_canvas");
     for phrase in [
         "1 到 128",
-        "色表",
+        "色卡包",
         "锁定",
         "不覆盖已有图纸",
         "background_color",
@@ -7072,6 +7280,12 @@ fn stdio_tool_descriptions_stay_slim_and_keep_the_key_contracts() {
         "pixel",
         "pattern",
         "both",
+        // #81 (T4): the data trio and its `output=all` combination are part of
+        // the published contract now.
+        "bfp",
+        "all",
+        ".manifest.json",
+        "canvas_sha256",
         "不覆盖",
         "-pattern",
         "200 字节",

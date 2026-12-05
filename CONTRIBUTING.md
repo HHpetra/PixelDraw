@@ -13,7 +13,8 @@ cargo test --locked
 Add regression tests for behavior changes. File tests must use temporary
 directories, never the user's output directory. Keep tool descriptions,
 README.md and AGENTS.md consistent. Palette changes require provenance and
-tests for unique names/codes and shared 144/221 entries.
+tests for unique names/codes across the single frozen `mard-221` pack; its pack
+indices (`1..=221`) are frozen and must never be renumbered.
 
 Report bugs with the OS, Rust version, MCP client, reproduction instructions,
 and sanitized stderr logs. Do not include credentials or private artwork.

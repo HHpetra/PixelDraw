@@ -45,8 +45,28 @@ _Avoid_: ASCII 画, 文字图, 网格预览
 _Avoid_: 图章, 印章, 素材库, 贴纸
 
 **规范化色号（canonical bead code）**:
-写入时一次性解析并存储的 MARD 色号（如 `H2`、`F2`），是占用信息与图纸的唯一真源，不从 RGB 反查。
+写入时一次性解析并存储的 MARD 色号（如 `H2`、`F2`），是占用信息与图纸的唯一真源，不从 RGB 反查；长期稳定身份是 `(pack_id, color_idx)` 序号对（如 H2 = (1, 185)），中文名与色号都只是可读别名。
 _Avoid_: 颜色索引, color id, 调色板下标
+
+**色卡包（palette pack）**:
+外置 JSON 定义的一套冻结豆色（`pack_id`、包内序号、中文名、`#RRGGBB`），图纸只引用 `(pack_id, color_idx)`、不内嵌完整色卡；当前唯一为 mard-221（`pack_id = 1`，序号 `1..=221` 永久冻结、严禁重编），其定义哈希即 `palette_sha256`。
+_Avoid_: 色表, 调色板, palette mode
+
+**BFP1 数据包（BFP1 data pack）**:
+`.bfp` 成品文件——只含尺寸、色卡包引用与局部色表索引的紧凑二进制豆子矩阵，确定性规范化编码使同一最终画面逐字节一致；不含 RGB、中文名与完整色卡。
+_Avoid_: 图片导出, 二进制图, PNG 替代
+
+**canvas_sha256**:
+对最终格子矩阵（行优先 `(pack_id, color_idx)`）的规范化 SHA-256 去重哈希，忽略背景色、编码方式与局部下标；两张逐格一致的图纸必然得到同一哈希。
+_Avoid_: 文件哈希, 图片指纹, bfp_sha256
+
+**作画日志（session log）**:
+从 `create_canvas` 起只追加、永不截断的会话过程记录（JSONL，导出为 `.bflog.jsonl.zst`）：header 锁定版本与色卡包，每步记规范化参数与 `after_sha256`；被撤回的绘制永远保留。
+_Avoid_: undo 历史, 操作录像, 草稿
+
+**verify-log**:
+离线 CLI 子命令 `pixeldraw verify-log`，从零重放作画日志并逐项核对哈希（可与 `.bfp` 交叉核对），版权举证与回归复现的入口；不是 MCP 工具。
+_Avoid_: 校验工具, verify_log 工具, 在线验证
 
 **初始铺色（initial fill）**:
 `create_canvas` 的 `background` / `background_color` 决定的初始格子内容：white 铺 H2 白豆、empty 留空格、`background_color` 铺指定色豆；之后就是普通格子，画布不记忆任何底色。
@@ -89,7 +109,7 @@ _Avoid_: 取色器, 吸管, RGB 量化
 _Avoid_: 杂色告警, 异常检测, 去噪
 
 **撤回（undo）**:
-单向的绘制历史回退：一次成功且有写入的 `draw_batch` 记 1 步，最多保留 16 步，撤回即丢弃、无法恢复。
+单向的绘制历史回退：一次成功且有写入的 `draw_batch` 记 1 步，最多保留 16 步，撤回即丢弃、无法恢复。撤回只回退画布、与作画日志解耦——被撤回的绘制仍保留在日志里（见作画日志）。
 _Avoid_: 恢复, replay, 撤销栈
 
 **拼豆图纸（pattern sheet）**:

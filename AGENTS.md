@@ -12,12 +12,29 @@
 
 `tools/list` 恰好 6 个工具：
 
-1. `match_colors({ colors, palette?, top_k? })` 感知色差匹配（纯只读）：给一批十六进制目标色，按 **Oklab** 感知色差 `Δ` 在当前色表中由近到远返回最接近的 MARD 色号、中文名、真实 `#RRGGBB` 与 `Δ`（0 为精确命中、越小越接近；等距候选按色表既有顺序稳定排序）。`colors` 为 1 到 64 个十六进制色值，形如 `#FF8800` 或 `ff8800`（可带 `#`、忽略首尾空白、6 位 ASCII 十六进制、大小写混写）；拒绝 3 位简写、8 位含透明度、非法字符与空字符串，多个非法项一次聚合报错（带 1 基序号与原值，最多列前 10 条）。`palette` 为 `"24"`、`"144"` 或 `"221"`，默认 `"221"`，未创建图纸时生效；已有图纸时忽略此参数、按画布锁定的色表匹配并在首行注明。`top_k` 为每个输入色的候选数，1 到 10、默认 3，超过色表长度时截断，`0` 或超范围整次拒绝。不改画布与 undo 历史。
-2. `list_colors({ palette?, series? })` 查色（纯只读）：每行为「中文名 色号 #RRGGBB」。已创建图纸时列出该图纸锁定的色表（并注明已锁定）；未创建时可传 `palette`（`"24"`、`"144"` 或 `"221"`，默认 `"221"`）。可选 `series` 只列出一个 MARD 色系（合法值 A、B、C、D、E、F、G、H、M，忽略首尾空白、大小写不敏感），非法值返回工具错误并列出合法色系。**只在需要查色时调用，不是作画必经步骤。**
-3. `create_canvas({ width, height, palette?, background?, background_color?, ops?, sprites?, preview? })` 创建图纸并锁定色表：宽和高为像素数，范围 `1..=128`。`palette` 为 `"24"`、`"144"` 或 `"221"`，**默认 `"221"`**，创建时锁定、绘制中途不可更改，要换色表请重新 `create_canvas` 覆盖。`background` 默认 `white`（H2 白豆），可选 `empty`（空格，不放豆；像素画导出透明、不计豆数）。`background_color` 为当前色表的中文名或 MARD 色号：整张铺该色豆（只是初始铺色，画布不记忆背景色），与 `background: empty` 互斥；颜色非法时不创建、不覆盖已有图纸。可选 `ops` 携带首轮绘制（与 `draw_batch` 的 `ops` 同构，1 到 1024 步按顺序原子执行，任一步非法整次失败、不覆盖已有图纸与历史）；初始 `ops` 就是初始画面，undo 从 0 步开始。可选 `sprites` 传入请求级模板（与 `draw_batch` 同构）。可选 `preview` 取 `pixel`（8 倍 PNG）/ `grid`（带 1px 细网格线与外围 0 基坐标标注的 PNG）/ `none`（只回文本）：带 `ops` 时省略默认 `pixel`，未传 `ops` 且省略只回文本。带 `ops` 时成功文本内含画布摘要。
+1. `match_colors({ colors, palette?, top_k? })` 感知色差匹配（纯只读）：给一批十六进制目标色，按 **Oklab** 感知色差 `Δ` 在当前色卡包中由近到远返回最接近的 MARD 色号、中文名、真实 `#RRGGBB` 与 `Δ`（0 为精确命中、越小越接近；等距候选按色卡包既有顺序稳定排序）。`colors` 为 1 到 64 个十六进制色值，形如 `#FF8800` 或 `ff8800`（可带 `#`、忽略首尾空白、6 位 ASCII 十六进制、大小写混写）；拒绝 3 位简写、8 位含透明度、非法字符与空字符串，多个非法项一次聚合报错（带 1 基序号与原值，最多列前 10 条）。`palette` 只接受 `"221"`（唯一支持的 mard-221 色卡包，`pack_id=1`），可省略（省略即 mard-221），未创建图纸时生效；显式传入已废弃的 `"24"` / `"144"` 或其他值返回清晰的工具错误、绝不静默回退；已有图纸时忽略此参数、按画布锁定的色卡包匹配并在首行注明。`top_k` 为每个输入色的候选数，1 到 10、默认 3，超过色卡包长度时截断，`0` 或超范围整次拒绝。不改画布与 undo 历史。
+2. `list_colors({ palette?, series? })` 查色（纯只读）：每行为「中文名 色号 #RRGGBB」。已创建图纸时列出该图纸锁定的色卡包（并注明已锁定）；未创建时可传 `palette`（只接受 `"221"`，即 mard-221 色卡包，可省略；显式传 `"24"` / `"144"` 报清晰工具错误）。可选 `series` 只列出一个 MARD 色系（合法值 A、B、C、D、E、F、G、H、M，忽略首尾空白、大小写不敏感），非法值返回工具错误并列出合法色系。**只在需要查色时调用，不是作画必经步骤。**
+3. `create_canvas({ width, height, palette?, background?, background_color?, ops?, sprites?, preview?, context? })` 创建图纸并锁定色卡包：宽和高为像素数，范围 `1..=128`。`palette` 只接受 `"221"`（唯一支持的 mard-221 色卡包，`pack_id=1`），可省略，**创建时锁定**、绘制中途不可更改，要换色卡包请重新 `create_canvas` 覆盖；显式传 `"24"` / `"144"` 等已废弃值返回清晰的工具错误。`background` 默认 `white`（H2 白豆），可选 `empty`（空格，不放豆；像素画导出透明、不计豆数）。`background_color` 为当前色卡包的中文名或 MARD 色号：整张铺该色豆（只是初始铺色，画布不记忆背景色），与 `background: empty` 互斥；颜色非法时不创建、不覆盖已有图纸。可选 `ops` 携带首轮绘制（与 `draw_batch` 的 `ops` 同构，1 到 1024 步按顺序原子执行，任一步非法整次失败、不覆盖已有图纸与历史）；初始 `ops` 就是初始画面，undo 从 0 步开始。可选 `sprites` 传入请求级模板（与 `draw_batch` 同构）。可选 `preview` 取 `pixel`（8 倍 PNG）/ `grid`（带 1px 细网格线与外围 0 基坐标标注的 PNG）/ `none`（只回文本）：带 `ops` 时省略默认 `pixel`，未传 `ops` 且省略只回文本。可选 `context` 传私有创作上下文（如 `model`、`prompt`、`note`；键为字符串，值可以是字符串、数字、布尔、数组等任意 JSON）：只写入作画日志的 header 行、不参与绘制与重放。带 `ops` 时成功文本内含画布摘要。
 4. `draw_batch({ ops, sprites?, preview? })` 批量有序绘制：多笔合并进一次提交、按顺序原子执行、只回最终结果。`ops` 每项以 `type` 区分 **18 种操作**（契约见下节）：`pixels` / `line` / `rect` / `triangle` / `circle` / `ellipse` / `diamond` / `curve` / `grid` / `polygon` / `rounded_rect` / `flood_fill` / `replace_color` / `copy_region` / `mirror` / `outline` / `sprite` / `symmetry`。任一步非法（含颜色非法）整批拒绝、画布不变；成功且有写入时整批记 1 步 undo。执行前预校验并聚合报错：最多列前 10 条带步骤序号的错误（更多时文末注明总数），未知色号附最接近的候选。可选 `sprites` 为请求级模板字典（最多 64 个，只在本次调用内有效）。可选 `preview` 取 `pixel`（默认）/ `grid` / `none`。成功文本内含画布摘要。
 5. `undo({ steps? })` 撤回绘制步骤：`steps` 必须是 ≥ 1 的整数（`0` 报错），省略默认 1；超出可用步数时撤回全部可用步骤，没有可撤回步骤时返回工具错误。每次有写入的 `draw_batch` 记 1 步，`create_canvas` 的初始 `ops` 不计步并清空历史；undo 历史最多保留 16 步（更早的步骤被挤掉）。**单向历史：撤回后无法再恢复（没有 redo）。**返回撤回后的 8 倍预览图。
-6. `save_image({ filename?, output?, return_preview? })` 导出 PNG 到 `--output-dir` 目录，不覆盖已有文件，只接受文件名、不接受路径。`output` 为 `pixel`（默认，8 倍像素画）/ `pattern`（拼豆图纸：四边 1 基序号、逐格 MARD 色号、自中心每 10 格计数线、色号与数量图例）/ `both`（两者，第二张文件名在扩展名前加 `-pattern`）；空格留白不计数，H2 是白豆。`return_preview` 控制回传预览：`pixel`（默认，只附带 1 张 8 倍像素画 PNG；`output` 为 `pattern` 或 `both` 时也不回传拼豆图纸）/ `all`（附带本次 `output` 导出的全部 PNG）/ `none`（只返回保存路径与统计文本）。文件名只接受 ASCII 字母、数字、点、下划线和连字符；禁止路径、空名、尾点、空主干名（`.png`、`..png`）、以 `.` 或 `-` 开头的名字（`.a.png`、`-a.png`）与 Windows 设备名，补全 `.png` 后最多 200 字节；`cat`、`cat.png`、`cat.PNG`、`COM0.png`、`LPT10.png` 合法。省略 `filename` 时按时间戳自动命名，重名最多重试 100 个数字后缀，`both` 的冲突后缀插在 `-pattern` 之前（`pixeldraw-<ts>-<k>.png` + `pixeldraw-<ts>-<k>-pattern.png`）。成功文案里的模式名为小写 `output=pixel|pattern|both`。每个文件独立原子保存；`both` 非多文件事务，中途失败会列出已保存文件。成功文本含已用颜色数、总豆子数与（若有）低频色号参考。
+6. `save_image({ filename?, output?, return_preview? })` 导出到 `--output-dir` 目录，不覆盖已有文件，只接受文件名、不接受路径。`output` 有五种：`bfp`（**默认**，写出 `.bfp` 数据三件套）/ `pixel`（8 倍像素画 PNG）/ `pattern`（拼豆图纸：四边 1 基序号、逐格 MARD 色号、自中心每 10 格计数线、色号与数量图例）/ `both`（像素画 + 图纸，第二张文件名在扩展名前加 `-pattern`）/ `all`（三件套 + 两张 PNG 共五份、共享主干名）。三件套为 `<stem>.bfp`（BFP1 数据包）+ `<stem>.bflog.jsonl.zst`（zstd 压缩的会话作画日志）+ `<stem>.manifest.json`（伴随清单）；空格留白不计数，H2 是白豆。`return_preview` 控制回传预览、与 `output` 独立：`pixel`（默认，只附带 1 张 8 倍像素画 PNG，绝不回传拼豆图纸）/ `all`（附带本次 `output` 导出的全部 PNG；`output=bfp` 时导出物不含 PNG、也就一张都不附带）/ `none`（只返回保存路径与统计文本，不编码任何响应侧 PNG）。文件名只接受 ASCII 字母、数字、点、下划线和连字符；禁止路径、空名、尾点、空主干名（`.png`、`..png`）、以 `.` 或 `-` 开头的名字（`.a.png`、`-a.png`）与 Windows 设备名，补全派生扩展名后每个文件名最多 200 字节；`cat`、`cat.png`、`cat.PNG`、`COM0.png`、`LPT10.png` 合法。可省略扩展名，或带与所选 `output` 匹配的扩展名（如 `.bfp` / `.png`，大小写不敏感，不匹配即拒绝）。省略 `filename` 时按时间戳自动命名，重名最多重试 100 个数字后缀，`-k` 统一插在派生后缀之前（`pixeldraw-<ts>-<k>.bfp` / `pixeldraw-<ts>-<k>.bflog.jsonl.zst` / `pixeldraw-<ts>-<k>.manifest.json` / `pixeldraw-<ts>-<k>.png` + `pixeldraw-<ts>-<k>-pattern.png`，绝不出现 `-pattern-<k>`）。成功文案里的模式名为小写 `output=bfp|pixel|pattern|both|all`；含 `.bfp` 导出时成功文本附 `canvas_sha256`、`bfp_sha256`、`log_sha256`。每个文件独立原子保存；多文件并非事务，中途失败会列出已保存文件。成功文本含已用颜色数、总豆子数与（若有）低频色号参考。
+
+## `.bfp` 数据三件套、作画日志与 `verify-log`
+
+- **BFP1 数据包 `<stem>.bfp`**：成品豆子矩阵的紧凑二进制（确定性规范化编码，同一最终画面逐字节一致），不含 RGB、中文名与完整色卡，只引用色卡包 ID 与包内序号，供下游离线还原与实时渲染。
+- **作画日志 `<stem>.bflog.jsonl.zst`**：从 `create_canvas` 起只追加、永不截断的会话过程日志（UTF-8 + LF 的 JSONL，导出时 zstd 压缩），与 `undo` 的 16 步上限完全解耦——被撤回的绘制永远保留，`undo` 行记实际生效步数；header 锁定 `pixeldraw_version`、`git_commit` 与色卡包（含 `palette_sha256`），每步记规范化参数与 `after_sha256`。导出不清空内存日志，继续绘制后再另存的新日志仍含完整历史。
+- **伴随清单 `<stem>.manifest.json`**：记录 `canvas_sha256`、`bfp_sha256`、`log_sha256`、尺寸、色卡包、豆子计数与版本信息，`bfp_file` / `log_file` 指向本次实际落盘的文件名。
+- **`pixeldraw verify-log <log-path> [--bfp <bfp-path>]`**：离线 CLI 子命令（不是 MCP 工具），从零重放作画日志、逐行核对 `after_sha256` 与最终 `canvas_sha256`，可选交叉核对 `.bfp` 字节哈希与解码矩阵；全部通过退出码 0，任一失败退出码 1 并指出原因（篡改定位到首个分叉的 `seq`）。接受未压缩 `.bflog.jsonl` 与 zstd 形态（按魔数识别）。
+- **纯本地定位不变**：stdio MCP 服务，零网络监听、零数据库凭证；`verify-log` 只读本地文件、不读工作目录。
+
+## mard-221 色卡包（唯一）
+
+标准 MARD A–H + M 全套 221 色（不含 P/Q/R/T/Y/ZG），是唯一支持的色卡包 `mard-221`（`pack_id = 1`，包内序号 `1..=221` 永久冻结、严禁重编）。名称与 HEX 来自 <https://beiyapd.com/zh-CN/bead-tools#mard>，定义固化为外置色卡包文件 `assets/mard-221.json`（编译期内嵌为唯一真源）；`palette_sha256` 为归一化行尾后 JSON 文本字节的 SHA-256：`a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a`。旧的 MARD 24 / 144 色表模式已移除：显式传入 `"24"` / `"144"` 会收到清晰的工具错误，绝不静默回退。
+
+色号与 HEX 不再内联在本文件里，按需查询：
+
+- `list_colors`：列出当前色卡包（可按 `series` 过滤 A、B、C、D、E、F、G、H、M 色系），每行「中文名 色号 #RRGGBB」；
+- `match_colors`：按 `#RRGGBB` 目标色做感知匹配，在当前色卡包中返回最接近的 MARD 色号、中文名、真实 `#RRGGBB` 与 Oklab 感知色差 `Δ`（`top_k` 可调候选数）。
 
 ## 18 种 `ops` 的行为契约
 
@@ -68,15 +85,6 @@
 **画布摘要**：`create_canvas`（含 `ops`）与 `draw_batch` 的成功文本含画布摘要——宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数（空格不计）与按色表顺序的 `code: count` 统计；`save_image` 的成功文本为精简统计（尺寸、已用颜色数、总豆子数）。
 
 **低频色号参考**：摘要里若存在数量为 1..=3 颗的规范化色号，会附一行温和提示，例如「低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：A16(1)、G8(2)」。**仅供参考、不强制合并**；它从不阻塞绘制或导出，也不对画面做任何自动改色；无低频色号时不输出该行。
-
-## 221 色表（24/144 为子集）
-
-标准 MARD A–H + M 全套 221 色（不含 P/Q/R/T/Y/ZG）。名称与 HEX 来自 <https://beiyapd.com/zh-CN/bead-tools#mard>。24 与 144 色表是它的子集（24 ⊂ 144 ⊂ 221），相同色号使用相同中文名和 HEX 色值。144 色各色系配额：A 18、B 22、C 20、D 16、E 16、F 18、G 14、H 12、M 8。
-
-色号与 HEX 不再内联在本文件里，按需查询：
-
-- `list_colors`：列出当前色表（可按 `series` 过滤 A、B、C、D、E、F、G、H、M 色系），每行「中文名 色号 #RRGGBB」；
-- `match_colors`：按 `#RRGGBB` 目标色做感知匹配，在当前色表中返回最接近的 MARD 色号、中文名、真实 `#RRGGBB` 与 Oklab 感知色差 `Δ`（`top_k` 可调候选数）。
 
 ## Agent skills
 

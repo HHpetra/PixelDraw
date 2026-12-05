@@ -7,7 +7,12 @@ use tempfile::NamedTempFile;
 
 const MAX_SAVE_SUFFIX: usize = 100;
 
-pub(crate) fn sanitize_filename(raw: &str) -> Result<String, String> {
+/// Static name rules every save target must pass — the user's `filename` and
+/// every derived file name of a set: ASCII letters / digits / `.` / `_` / `-`
+/// only, no empty name, no tail dot, no `.` / `-` prefix, no Windows device
+/// names and at most 200 bytes. `completion` is the extension the caller
+/// completes the name with (`.png`, `.bfp`, …) when it carries none.
+pub(crate) fn sanitize_filename(raw: &str, completion: &str) -> Result<String, String> {
     let name = raw;
     if name.is_empty() || name.ends_with('.') {
         return Err("文件名无效".into());
@@ -43,68 +48,146 @@ pub(crate) fn sanitize_filename(raw: &str) -> Result<String, String> {
     {
         return Err("文件名不能使用 Windows 设备名".into());
     }
-    let name = if name.to_ascii_lowercase().ends_with(".png") {
+    let name = if has_extension(name, completion) {
         name.to_string()
     } else {
-        format!("{name}.png")
+        format!("{name}{completion}")
     };
     if name.len() > 200 {
-        return Err("文件名补全 .png 后不能超过 200 字节".into());
+        return Err(format!("文件名补全 {completion} 后不能超过 200 字节"));
     }
     Ok(name)
 }
 
-pub(crate) fn timestamp_filename() -> String {
+/// The trailing extension tokens `save_image` recognizes as file-name
+/// extensions (case-insensitive, longest match wins over shorter ones such as
+/// `.bfp` inside `.bflog.jsonl.zst`). Anything else — `cat.jpg`, `cat.json` —
+/// stays part of the stem and is completed like a bare name, exactly as the
+/// pixel-art modes have always done.
+const KNOWN_EXTENSIONS: [&str; 4] = [".bflog.jsonl.zst", ".manifest.json", ".bfp", ".png"];
+
+/// `true` when `name` ends with `extension`, ignoring ASCII case.
+fn has_extension(name: &str, extension: &str) -> bool {
+    name.len() >= extension.len()
+        && name
+            .get(name.len() - extension.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(extension))
+}
+
+/// Split `cat.PNG` into `("cat", ".PNG")`; a name without a recognized
+/// extension splits into `(name, "")`. The longest recognized extension wins,
+/// so `cat.bflog.jsonl.zst` splits at `.bflog.jsonl.zst`, not at `.zst`.
+fn split_extension(name: &str) -> (&str, &str) {
+    for extension in KNOWN_EXTENSIONS {
+        if name.len() > extension.len() && has_extension(name, extension) {
+            return name.split_at(name.len() - extension.len());
+        }
+    }
+    (name, "")
+}
+
+pub(crate) fn timestamp_stem() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    format!("pixeldraw-{secs}.png")
+    format!("pixeldraw-{secs}")
 }
 
-/// Which half of a `save_image` export set a file is: the pixel-art main file
-/// or the bead-pattern companion of a `both` pair.
-#[derive(Debug, Clone, Copy)]
+/// Which file of a `save_image` export set a role writes: the three-file data
+/// trio of `output=bfp` (#81 (T4)) or the two PNG images of the pixel-art
+/// modes. Role order is also file order — the trio first, then the images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExportRole {
+    Bfp,
+    Log,
+    Manifest,
     Pixel,
     Pattern,
 }
 
-/// Split `cat.PNG` into `("cat", ".PNG")`; a name without a `.png` extension
-/// splits into `(name, "")`.
-fn split_extension(name: &str) -> (&str, &str) {
-    match name.len().checked_sub(4) {
-        Some(at)
-            if name
-                .get(at..)
-                .is_some_and(|ext| ext.eq_ignore_ascii_case(".png")) =>
-        {
-            name.split_at(at)
+impl ExportRole {
+    /// The canonical extension this role's file carries.
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            ExportRole::Bfp => ".bfp",
+            ExportRole::Log => ".bflog.jsonl.zst",
+            ExportRole::Manifest => ".manifest.json",
+            ExportRole::Pixel | ExportRole::Pattern => ".png",
         }
-        _ => (name, ""),
+    }
+}
+
+/// The lowercase `output=` label of a role set (`bfp` / `pixel` / `pattern` /
+/// `both` / `all`), derived from the roles themselves so the name rules and the
+/// success text can never disagree about which mode a set belongs to.
+fn set_label(roles: &[ExportRole]) -> &'static str {
+    match roles {
+        [ExportRole::Bfp, ExportRole::Log, ExportRole::Manifest] => "bfp",
+        [ExportRole::Pixel] => "pixel",
+        [ExportRole::Pattern] => "pattern",
+        [ExportRole::Pixel, ExportRole::Pattern] => "both",
+        [
+            ExportRole::Bfp,
+            ExportRole::Log,
+            ExportRole::Manifest,
+            ExportRole::Pixel,
+            ExportRole::Pattern,
+        ] => "all",
+        _ => "custom",
     }
 }
 
 /// The complete name of one export in the set derived from `base` on
-/// auto-naming retry `retry` (0 = first attempt). The pixel file keeps the base
-/// name, the `both` companion is `{stem}-pattern.png`, and a retry `k >= 1`
-/// inserts `-<k>` before `-pattern`: `B-<k>.png` + `B-<k>-pattern.png`, never
-/// `B-pattern-<k>.png`. Every generated name is re-validated, so a suffix that
-/// pushes a name past the 200-byte cap errors out instead of being truncated or
-/// failing at write time.
+/// auto-naming retry `retry` (0 = first attempt). Every role writes
+/// `{stem}[-<k>]{role suffix}{extension}`: the data trio keeps bare stem names
+/// (`cat.bfp` + `cat.bflog.jsonl.zst` + `cat.manifest.json`), the pixel file
+/// keeps the base name and the `both` / `all` companion is
+/// `{stem}-pattern.png`, never a bare `{stem}.png`. A retry `k >= 1` inserts
+/// `-<k>` after the stem and before every derived suffix:
+/// `B-<k>.bfp` / `B-<k>.bflog.jsonl.zst` / `B-<k>.manifest.json` / `B-<k>.png` /
+/// `B-<k>-pattern.png`, never `B-pattern-<k>.png`. The user's extension
+/// spelling survives on the one role that matches it (`cat.PNG` stays
+/// `cat.PNG`), and an extension the chosen `output` never writes is a clear
+/// rejection. Every generated name is re-validated, so a suffix that pushes a
+/// name past the 200-byte cap errors out instead of being truncated or failing
+/// at write time.
 fn export_names(base: &str, roles: &[ExportRole], retry: usize) -> Result<Vec<String>, String> {
+    sanitize_filename(base, "")?;
     let (stem, ext) = split_extension(base);
-    let paired = roles.len() > 1;
+    let primary = roles
+        .iter()
+        .position(|role| !ext.is_empty() && has_extension(ext, role.extension()));
+    if !ext.is_empty() && primary.is_none() {
+        let allowed: Vec<&str> = roles.iter().map(|role| role.extension()).collect();
+        return Err(format!(
+            "文件名扩展名「{ext}」与 output={} 不匹配：请省略扩展名或使用 {}。",
+            set_label(roles),
+            allowed.join("、")
+        ));
+    }
+    let paired = roles.contains(&ExportRole::Pixel) && roles.contains(&ExportRole::Pattern);
     roles
         .iter()
-        .map(|role| {
-            let raw = match (retry, *role) {
-                (0, ExportRole::Pattern) if paired => format!("{stem}-pattern.png"),
-                (0, _) => base.to_string(),
-                (k, ExportRole::Pattern) if paired => format!("{stem}-{k}-pattern.png"),
-                (k, _) => format!("{stem}-{k}{ext}"),
+        .enumerate()
+        .map(|(index, role)| {
+            let spelled = if primary == Some(index) {
+                ext
+            } else {
+                role.extension()
             };
-            sanitize_filename(&raw)
+            let raw = match (retry, *role) {
+                (0, ExportRole::Pattern) if paired => {
+                    format!("{stem}-pattern{}", ExportRole::Pattern.extension())
+                }
+                (0, _) if primary == Some(index) => format!("{stem}{ext}"),
+                (0, _) => format!("{stem}{}", role.extension()),
+                (k, ExportRole::Pattern) if paired => {
+                    format!("{stem}-{k}-pattern{}", ExportRole::Pattern.extension())
+                }
+                (k, _) => format!("{stem}-{k}{spelled}"),
+            };
+            sanitize_filename(&raw, role.extension())
         })
         .collect()
 }
@@ -186,18 +269,25 @@ enum PersistFailure {
     Failed(String),
 }
 
+/// Build the payload bytes of one write attempt from that attempt's final
+/// file names. Most payloads are fixed bytes, but the `manifest` of the data
+/// trio names the `.bfp` and log files of its own set — so a set's bytes are
+/// assembled per attempt and the manifest can never name a suffix the set did
+/// not land on.
+pub(crate) type ExportBuilder = dyn Fn(&[String]) -> Result<Vec<Vec<u8>>, String> + Send;
+
 /// Write a planned export set. Names are generated per attempt from the plan's
 /// unsuffixed base, so an auto-naming retry yields `<base>-<k>.png` (plus
 /// `<base>-<k>-pattern.png` for `both`) instead of appending a second suffix to
 /// a name that already carries one. Every attempt revalidates each generated
-/// name — a suffix alone can cross the 200-byte cap — and preflights the whole
-/// set before writing it. Each file is atomic, but a set is not a filesystem
-/// transaction: a set that loses a target to a concurrent writer mid-way
-/// reports the files that did land.
+/// name — a suffix alone can cross the 200-byte cap — preflights the whole set
+/// and rebuilds its payloads through `build` before writing it. Each file is
+/// atomic, but a set is not a filesystem transaction: a set that loses a target
+/// to a concurrent writer mid-way reports the files that did land.
 pub(crate) fn persist_exports(
     output_dir: &Path,
     plan: &ExportPlan,
-    exports: &[Vec<u8>],
+    build: &ExportBuilder,
 ) -> Result<Vec<PathBuf>, String> {
     let attempts = if plan.autogenerated {
         MAX_SAVE_SUFFIX
@@ -206,7 +296,7 @@ pub(crate) fn persist_exports(
     };
     for retry in plan.start..=attempts {
         let names = export_names(&plan.base, &plan.roles, retry)?;
-        match persist_named_set(output_dir, &names, exports) {
+        match persist_named_set(output_dir, &names, build) {
             Ok(paths) => return Ok(paths),
             Err(PersistFailure::Taken) if plan.autogenerated && retry < attempts => {}
             Err(PersistFailure::Taken) => return Err(EXISTS_MESSAGE.into()),
@@ -216,27 +306,28 @@ pub(crate) fn persist_exports(
     Err(EXISTS_MESSAGE.into())
 }
 
-/// Write one set of already-generated names: preflight the complete set, then
-/// persist each file atomically without clobbering.
+/// Write one set of already-generated names: preflight the complete set,
+/// assemble its payloads and persist each file atomically without clobbering.
 fn persist_named_set(
     output_dir: &Path,
     names: &[String],
-    exports: &[Vec<u8>],
+    build: &ExportBuilder,
 ) -> Result<Vec<PathBuf>, PersistFailure> {
     if names_taken(output_dir, names).map_err(PersistFailure::Failed)? {
         return Err(PersistFailure::Taken);
     }
+    let exports = build(names).map_err(PersistFailure::Failed)?;
     let mut paths = Vec::new();
-    for (name, bytes) in names.iter().zip(exports) {
-        match persist_png(output_dir, name, bytes) {
+    for (name, bytes) in names.iter().zip(&exports) {
+        match persist_file(output_dir, name, bytes) {
             Ok(path) => paths.push(path),
-            Err(PngWriteError::Taken) if paths.is_empty() => return Err(PersistFailure::Taken),
-            Err(PngWriteError::Taken) => {
+            Err(WriteError::Taken) if paths.is_empty() => return Err(PersistFailure::Taken),
+            Err(WriteError::Taken) => {
                 return Err(PersistFailure::Failed(format!(
                     "保存失败：至少一个输出文件已存在；本次已保存：{paths:?}"
                 )));
             }
-            Err(PngWriteError::Other(message)) => {
+            Err(WriteError::Other(message)) => {
                 return Err(PersistFailure::Failed(format!(
                     "{message}；本次已保存：{paths:?}"
                 )));
@@ -247,26 +338,28 @@ fn persist_named_set(
 }
 
 /// Why one file did not land.
-enum PngWriteError {
+enum WriteError {
     /// The atomic no-clobber guard found the target name already taken.
     Taken,
     Other(String),
 }
 
-fn persist_png(output_dir: &Path, name: &str, png: &[u8]) -> Result<PathBuf, PngWriteError> {
+/// Land one export file atomically: same-directory temp file, then an atomic
+/// rename that never clobbers an existing target.
+fn persist_file(output_dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, WriteError> {
     fs::create_dir_all(output_dir).map_err(|err| {
-        PngWriteError::Other(format!("无法创建目录 {}: {err}", output_dir.display()))
+        WriteError::Other(format!("无法创建目录 {}: {err}", output_dir.display()))
     })?;
     let mut temp = NamedTempFile::new_in(output_dir).map_err(|err| {
-        PngWriteError::Other(format!("无法创建临时文件 {}: {err}", output_dir.display()))
+        WriteError::Other(format!("无法创建临时文件 {}: {err}", output_dir.display()))
     })?;
-    temp.write_all(png)
-        .map_err(|err| PngWriteError::Other(format!("写入 PNG 失败: {err}")))?;
+    temp.write_all(bytes)
+        .map_err(|err| WriteError::Other(format!("写入导出文件失败: {err}")))?;
     let path = output_dir.join(name);
     match temp.persist_noclobber(&path) {
         Ok(_) => Ok(path),
-        Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Err(PngWriteError::Taken),
-        Err(err) => Err(PngWriteError::Other(format!(
+        Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Err(WriteError::Taken),
+        Err(err) => Err(WriteError::Other(format!(
             "保存失败 {}: {}",
             path.display(),
             err.error
@@ -292,7 +385,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let paths = persist_exports(dir.path(), &plan, &[vec![1], vec![2]]).unwrap();
+        let paths = persist_exports(dir.path(), &plan, &|_| Ok(vec![vec![1], vec![2]])).unwrap();
         assert_eq!(
             paths,
             vec![
@@ -304,7 +397,8 @@ mod tests {
         assert!(!dir.path().join("a.png").exists());
         // A nested invalid target simulates an I/O failure after the first persist.
         let names = ["first.png".to_string(), "missing/second.png".to_string()];
-        let failure = persist_named_set(dir.path(), &names, &[vec![1], vec![2]]).unwrap_err();
+        let failure =
+            persist_named_set(dir.path(), &names, &|_| Ok(vec![vec![1], vec![2]])).unwrap_err();
         let PersistFailure::Failed(message) = failure else {
             panic!("expected a late write failure, got {failure:?}");
         };
@@ -314,9 +408,9 @@ mod tests {
 
     #[test]
     fn validates_filename_without_stripping_paths() {
-        assert_eq!(sanitize_filename("cat.png").unwrap(), "cat.png");
-        assert_eq!(sanitize_filename("cat").unwrap(), "cat.png");
-        assert_eq!(sanitize_filename("cat.PNG").unwrap(), "cat.PNG");
+        assert_eq!(sanitize_filename("cat.png", ".png").unwrap(), "cat.png");
+        assert_eq!(sanitize_filename("cat", ".png").unwrap(), "cat.png");
+        assert_eq!(sanitize_filename("cat.PNG", ".png").unwrap(), "cat.PNG");
         for name in [
             "",
             " ",
@@ -344,36 +438,39 @@ mod tests {
             "-a.png",
             "-foo.png",
         ] {
-            assert!(sanitize_filename(name).is_err(), "{name:?}");
+            assert!(sanitize_filename(name, ".png").is_err(), "{name:?}");
         }
         for prefix in ["COM", "LPT"] {
             for digit in 1..=9 {
-                assert!(sanitize_filename(&format!("{prefix}{digit}.png")).is_err());
+                assert!(sanitize_filename(&format!("{prefix}{digit}.png"), ".png").is_err());
             }
         }
-        assert!(sanitize_filename("COM0.png").is_ok());
-        assert!(sanitize_filename("LPT10.png").is_ok());
-        assert!(sanitize_filename(&"a".repeat(196)).is_ok());
-        assert!(sanitize_filename(&"a".repeat(197)).is_err());
-        assert!(sanitize_filename(&format!("{}.png", "a".repeat(197))).is_err());
+        assert!(sanitize_filename("COM0.png", ".png").is_ok());
+        assert!(sanitize_filename("LPT10.png", ".png").is_ok());
+        assert!(sanitize_filename(&"a".repeat(196), ".png").is_ok());
+        assert!(sanitize_filename(&"a".repeat(197), ".png").is_err());
+        assert!(sanitize_filename(&format!("{}.png", "a".repeat(197)), ".png").is_err());
     }
 
     #[test]
     fn auto_collision_retries_and_is_bounded() {
         let dir = tempfile::tempdir().unwrap();
-        let base = timestamp_filename();
-        fs::write(dir.path().join(&base), b"original").unwrap();
-        let stem = base.strip_suffix(".png").unwrap();
+        let stem = timestamp_stem();
+        fs::write(dir.path().join(format!("{stem}.png")), b"original").unwrap();
         // The retry is resolved before encoding: `B-<k>.png`.
-        let plan = plan_exports(dir.path(), &base, &[ExportRole::Pixel], true).unwrap();
-        let paths = persist_exports(dir.path(), &plan, &[b"snapshot".to_vec()]).unwrap();
+        let plan = plan_exports(dir.path(), &stem, &[ExportRole::Pixel], true).unwrap();
+        let paths =
+            persist_exports(dir.path(), &plan, &|_| Ok(vec![b"snapshot".to_vec()])).unwrap();
         assert_eq!(paths, vec![dir.path().join(format!("{stem}-1.png"))]);
         assert_eq!(fs::read(&paths[0]).unwrap(), b"snapshot");
-        assert_eq!(fs::read(dir.path().join(&base)).unwrap(), b"original");
+        assert_eq!(
+            fs::read(dir.path().join(format!("{stem}.png"))).unwrap(),
+            b"original"
+        );
         for suffix in 2..=MAX_SAVE_SUFFIX {
             fs::write(dir.path().join(format!("{stem}-{suffix}.png")), b"original").unwrap();
         }
-        assert!(plan_exports(dir.path(), &base, &[ExportRole::Pixel], true).is_err());
+        assert!(plan_exports(dir.path(), &stem, &[ExportRole::Pixel], true).is_err());
         assert_eq!(
             fs::read_dir(dir.path()).unwrap().count(),
             MAX_SAVE_SUFFIX + 1
@@ -391,13 +488,16 @@ mod tests {
             ".hidden.png",
             "-foo.png",
         ] {
-            assert!(sanitize_filename(name).is_err(), "{name:?}");
+            assert!(sanitize_filename(name, ".png").is_err(), "{name:?}");
         }
         for name in ["cat", "cat.png", "cat.PNG", "COM0.png", "LPT10.png"] {
-            assert!(sanitize_filename(name).is_ok(), "{name:?}");
+            assert!(sanitize_filename(name, ".png").is_ok(), "{name:?}");
         }
         // `.`, `_` and `-` in the middle stay allowed.
-        assert_eq!(sanitize_filename("my-cat_v2.PNG").unwrap(), "my-cat_v2.PNG");
+        assert_eq!(
+            sanitize_filename("my-cat_v2.PNG", ".png").unwrap(),
+            "my-cat_v2.PNG"
+        );
     }
 
     #[test]
@@ -428,7 +528,7 @@ mod tests {
         let plan = plan_exports(dir.path(), "cat.png", &[ExportRole::Pixel], true).unwrap();
         // A concurrent writer lands `cat.png` after planning, before writing.
         fs::write(dir.path().join("cat.png"), b"raced").unwrap();
-        let paths = persist_exports(dir.path(), &plan, &[b"mine".to_vec()]).unwrap();
+        let paths = persist_exports(dir.path(), &plan, &|_| Ok(vec![b"mine".to_vec()])).unwrap();
         assert_eq!(paths, vec![dir.path().join("cat-1.png")]);
         assert_eq!(fs::read(dir.path().join("cat-1.png")).unwrap(), b"mine");
         assert_eq!(fs::read(dir.path().join("cat.png")).unwrap(), b"raced");
@@ -449,7 +549,7 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join("cat.png"), b"raced").unwrap();
         fs::write(dir.path().join("cat-pattern.png"), b"raced").unwrap();
-        let paths = persist_exports(dir.path(), &plan, &[vec![1], vec![2]]).unwrap();
+        let paths = persist_exports(dir.path(), &plan, &|_| Ok(vec![vec![1], vec![2]])).unwrap();
         assert_eq!(
             paths,
             vec![
