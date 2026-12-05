@@ -924,6 +924,70 @@ fn stdio_create_ops_and_draw_batch_embed_the_canvas_summary() {
     assert!(!text.contains("非阻塞警告"), "{text}");
 }
 
+/// #55 / #74 (T2): the `create_canvas` (with `ops`) and `draw_batch` success
+/// texts append the gentle low-frequency bead reference — the canonical codes
+/// holding 1..=3 beads (空格 excluded) in palette order, advisory only
+/// ("仅供参考、不强制合并", highlights and accents keep) and never an
+/// isolated-bead or connectivity warning. A code with four beads drops off the
+/// list, and once nothing is that rare the line disappears entirely.
+#[test]
+fn stdio_create_ops_and_draw_batch_append_the_low_frequency_reference() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    // One-call build on a 10x1 empty sheet: 中国红 F5 x1 and 碧绿 B5 x2 are
+    // low-frequency, 纯黑 H7 x4 is busy enough to stay off the list, and the
+    // three trailing 空格 never count as beads.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{
+            "width":10,"height":1,"palette":"24","background":"empty","preview":"none",
+            "ops":[{"type":"pixels","pixels":"0 0 中国红 1 0 碧绿 2 0 碧绿 3 0 纯黑 4 0 纯黑 5 0 纯黑 6 0 纯黑"}]
+        }}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：F5(1)、B5(2)"),
+        "{text}"
+    );
+    assert!(!text.contains("H7("), "four beads never list: {text}");
+    for word in ["孤立", "连通", "断连", "异常色块"] {
+        assert!(!text.contains(word), "{text}");
+    }
+
+    // One black bead over the white 8x8: only the fresh H7(1) is low-frequency,
+    // the 63 H2 beads are not.
+    process.request(
+        3,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"none"}}),
+    );
+    let drawn = process.request(
+        4,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 纯黑"})),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：H7(1)"),
+        "{text}"
+    );
+    assert!(!text.contains("H2("), "{text}");
+
+    // Three more black beads: H7 reaches 4 beads and the whole line is gone.
+    let busy = process.request(
+        5,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"1 0 纯黑 2 0 纯黑 3 0 纯黑"})),
+    );
+    assert_ne!(busy["isError"], true, "{busy}");
+    let text = busy["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("低频色号参考"), "{text}");
+}
+
 /// #58 (T3): the `create_canvas` / `draw_batch` descriptions and the server
 /// instructions document the new `ops` / `preview` parameters minimally and
 /// accurately — including the `pixel` / `grid` / `none` values — and the

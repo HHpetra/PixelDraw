@@ -1295,7 +1295,9 @@ async fn persist_exports_on_disk(
 
 /// Canvas-summary answer text: the whole-canvas summary with the
 /// locked-palette ordered `code: count` list and, when a region was read back,
-/// its row/column-numbered canonical bead-code matrix.
+/// its row/column-numbered canonical bead-code matrix. A gentle low-frequency
+/// bead reference line closes the summary when some canonical code is that
+/// rare.
 fn inspect_message(outcome: &InspectOutcome) -> String {
     let mut text = format!(
         "画布 {}x{}，色表 {}（已锁定），可撤回 {} 步，已用颜色 {} 种、豆子共 {} 颗。\n",
@@ -1326,7 +1328,45 @@ fn inspect_message(outcome: &InspectOutcome) -> String {
             region.matrix_text()
         ));
     }
+    if let Some(reference) = low_frequency_reference(&outcome.counts) {
+        text.push('\n');
+        text.push_str(&reference);
+    }
     text
+}
+
+/// The busiest bead count the gentle low-frequency bead reference lists: a
+/// canonical code with 1..=3 beads makes the list, a code with four beads or
+/// more never does, and 空格 never counts at all.
+const MAX_LOW_FREQUENCY_BEADS: usize = 3;
+
+/// The `code(count)` entries of the gentle low-frequency bead reference: the
+/// canonical codes with 1..=3 beads in the shared `code: count` statistics'
+/// locked-palette order, joined by `、`. `None` when no code is that rare — an
+/// all-empty 0-bead canvas included — so the reply stays clean.
+fn low_frequency_entries(counts: &[(&str, usize)]) -> Option<String> {
+    let listed: Vec<String> = counts
+        .iter()
+        .filter(|(_, count)| (1..=MAX_LOW_FREQUENCY_BEADS).contains(count))
+        .map(|(code, count)| format!("{code}({count})"))
+        .collect();
+    if listed.is_empty() {
+        None
+    } else {
+        Some(listed.join("、"))
+    }
+}
+
+/// The gentle low-frequency bead reference line of a canvas summary: advisory
+/// only — nothing is merged automatically and highlights / accents are
+/// legitimate colors to keep — and never an isolated-bead, connectivity or
+/// automatic-repaint message. Pure text: the picture is untouched by it.
+fn low_frequency_reference(counts: &[(&str, usize)]) -> Option<String> {
+    low_frequency_entries(counts).map(|entries| {
+        format!(
+            "低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：{entries}"
+        )
+    })
 }
 
 /// The canvas summary embedded in a `create_canvas` (with `ops`) or
@@ -3469,6 +3509,88 @@ mod tests {
         assert!(warned.contains("非阻塞警告"), "{warned}");
         assert!(warned.contains("第 3 步全裁空，未写入任何格子"), "{warned}");
         assert!(warned.contains("第 5 步全裁空，未写入任何格子"), "{warned}");
+    }
+
+    /// #55 / #74 (T2): the canvas summary embedded in a `create_canvas` (with
+    /// `ops`) or `draw_batch` answer ends with one gentle low-frequency bead
+    /// reference line listing the canonical codes holding 1..=3 beads (空格
+    /// never counts) in locked-palette order. The copy is advisory only —
+    /// "不强制合并", highlights and accents keep — never an isolated-bead or
+    /// connectivity warning, and no automatic recolor follows. Codes with four
+    /// beads stay off the list; when nothing is that rare (an all-empty 0-bead
+    /// canvas included) the line is omitted entirely.
+    #[test]
+    fn batch_summary_appends_the_low_frequency_bead_reference() {
+        let mut canvas = Canvas::new_empty(10, 1, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(
+                &[
+                    // H7: 2 beads, F2: 1 bead and B5: 3 beads are all listed;
+                    // G8: 4 beads is not.
+                    PixelUpdate { x: 0, y: 0, color: "纯黑".into() },
+                    PixelUpdate { x: 1, y: 0, color: "纯黑".into() },
+                    PixelUpdate { x: 2, y: 0, color: "正红".into() },
+                    PixelUpdate { x: 3, y: 0, color: "碧绿".into() },
+                    PixelUpdate { x: 4, y: 0, color: "碧绿".into() },
+                    PixelUpdate { x: 5, y: 0, color: "碧绿".into() },
+                    PixelUpdate { x: 6, y: 0, color: "暗棕".into() },
+                    PixelUpdate { x: 7, y: 0, color: "暗棕".into() },
+                    PixelUpdate { x: 8, y: 0, color: "暗棕".into() },
+                    PixelUpdate { x: 9, y: 0, color: "暗棕".into() },
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let text = summary_message(&canvas.inspect(None, None, None, None).unwrap(), &[]);
+        let line = "低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：H7(2)、F2(1)、B5(3)";
+        assert!(text.contains(line), "{text}");
+        assert!(
+            text.trim_end().ends_with(line),
+            "the reference belongs at the summary's end: {text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|row| row.starts_with("低频色号参考"))
+                .count(),
+            1,
+            "{text}"
+        );
+        let reference = text
+            .lines()
+            .find(|row| row.starts_with("低频色号参考"))
+            .unwrap();
+        assert!(
+            !reference.contains("G8"),
+            "four beads never list: {text}"
+        );
+        for word in ["孤立", "连通", "断连", "异常色块"] {
+            assert!(!text.contains(word), "{text}");
+        }
+
+        // A canvas whose every code holds four beads renders no line at all.
+        let mut busy = Canvas::new_empty(8, 1, PaletteMode::Colors24).unwrap();
+        busy.paint(
+            &[
+                PixelUpdate { x: 0, y: 0, color: "纯黑".into() },
+                PixelUpdate { x: 1, y: 0, color: "纯黑".into() },
+                PixelUpdate { x: 2, y: 0, color: "纯黑".into() },
+                PixelUpdate { x: 3, y: 0, color: "纯黑".into() },
+                PixelUpdate { x: 4, y: 0, color: "正红".into() },
+                PixelUpdate { x: 5, y: 0, color: "正红".into() },
+                PixelUpdate { x: 6, y: 0, color: "正红".into() },
+                PixelUpdate { x: 7, y: 0, color: "正红".into() },
+            ],
+            BrushSize::One,
+        )
+        .unwrap();
+        let text = summary_message(&busy.inspect(None, None, None, None).unwrap(), &[]);
+        assert!(!text.contains("低频色号参考"), "{text}");
+
+        // An all-empty canvas (0 beads) keeps the reply clean too.
+        let empty = Canvas::new_empty(4, 4, PaletteMode::Colors24).unwrap();
+        let text = summary_message(&empty.inspect(None, None, None, None).unwrap(), &[]);
+        assert!(text.contains("颜色计数（按色表顺序）：无"), "{text}");
+        assert!(!text.contains("低频色号参考"), "{text}");
     }
 
     #[tokio::test]
