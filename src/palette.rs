@@ -249,10 +249,8 @@ impl PalettePack {
 
     /// The pack's deterministic [`palette_sha256`], 64 lowercase hex digits.
     ///
-    /// The accessor stays test-only for now: no export path prints it yet —
-    /// T80's log `palette_packs[].sha256` and T83's ADR are its first
-    /// production consumers — while the value itself is pinned by tests.
-    #[cfg(test)]
+    /// T80's log `palette_packs[].sha256` and T83's ADR print it; the value
+    /// itself is pinned by tests.
     pub fn sha256(&self) -> &'static str {
         self.sha256
     }

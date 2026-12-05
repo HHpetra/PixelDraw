@@ -1,5 +1,5 @@
 use rmcp::schemars;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::canvas::{COORD_MAX, COORD_MIN, CanvasError, MAX_POLYGON_POINTS, MAX_SIZE, PixelUpdate};
@@ -45,7 +45,7 @@ pub(crate) const MIN_MATCH_TOP_K: u32 = 1;
 pub(crate) const MAX_MATCH_TOP_K: u32 = 10;
 pub(crate) const DEFAULT_MATCH_TOP_K: usize = 3;
 
-#[derive(Debug, Default, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Background {
     #[default]
@@ -53,7 +53,7 @@ pub(crate) enum Background {
     Empty,
 }
 
-#[derive(Debug, Default, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ExportOutput {
     #[default]
@@ -79,7 +79,7 @@ impl ExportOutput {
 ///
 /// `Pixel` is the 8x pixel-art PNG, `Grid` the labeled 1px grid PNG of the
 /// whole canvas and `None` a text-only answer that encodes no PNG at all.
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PreviewMode {
     #[default]
@@ -95,7 +95,7 @@ pub(crate) enum PreviewMode {
 /// the pattern sheet never rides back into the model's context, whatever the
 /// `output` exported — `All` attaches every PNG this `output` exported and
 /// `None` answers with the saved paths and statistics only.
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReturnPreview {
     #[default]
@@ -104,7 +104,7 @@ pub(crate) enum ReturnPreview {
     None,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateCanvasRequest {
     /// 图纸宽度（像素），范围 1..=128
@@ -116,12 +116,14 @@ pub(crate) struct CreateCanvasRequest {
     /// 色卡包：只接受 `"221"`（唯一支持的 mard-221 色卡包，pack_id=1）。省略即 mard-221。创建时锁定、绘制中途不可更改。
     #[serde(default)]
     #[schemars(with = "String", extend("enum" = ["221"]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) palette: Option<String>,
     /// 背景：white（默认，H2 白豆）或 empty（空格，不放豆）。
     #[serde(default)]
     pub(crate) background: Background,
     /// 可选铺底颜色（当前色表的中文名或 MARD 色号）。省略则沿用 background。指定后整张铺该色豆。不能与 background 为 empty 同时使用。
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) background_color: Option<String>,
     /// 可选初始绘制操作，与 draw_batch 的 ops 同构（按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸）。至少 1 步、最多与 draw_batch 共用同一步数上限；成功后初始 ops 就是初始画面，undo 从 0 步开始。
     // `minItems` / `maxItems` read the shared batch cap so the schema cannot
@@ -131,6 +133,7 @@ pub(crate) struct CreateCanvasRequest {
         with = "Vec<DrawOp>",
         extend("minItems" = 1, "maxItems" = MAX_BATCH_OPS)
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ops: Option<Vec<DrawOp>>,
     /// 请求级 sprite 模板字典：模板名（非空、按原样精确匹配）→ {legend, rows}，最多 64 个。模板与 grid 共用字符解析规则（空白剔除、等宽校验、. 跳过、- 清为空格，不是 H2 白豆）；只在本次 create_canvas 调用内有效，不写入画布状态、不跨调用保留（ADR-0001），用 sprite op 摆放；未被引用的模板同样校验格式与颜色
     #[serde(default)]
@@ -138,19 +141,22 @@ pub(crate) struct CreateCanvasRequest {
         "maxProperties" = MAX_SPRITES,
         "propertyNames" = {"minLength": 1}
     ))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sprites: Option<BTreeMap<String, SpriteDef>>,
     /// 预览模式：pixel（8 倍 PNG）、grid（1px 网格线与 0 基坐标标注 PNG）或 none（只返回文本、不编码 PNG）。带 ops 时省略默认 pixel；未传 ops 且省略时只返回文本。
     #[serde(default)]
     #[schemars(with = "String", extend("enum" = ["pixel", "grid", "none"]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) preview: Option<PreviewMode>,
 }
 
-#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListColorsRequest {
     /// 未创建图纸时指定要列出的色卡包：只接受 `"221"`（mard-221），省略即 mard-221。已有图纸时忽略此参数，列出当前锁定色卡包。
     #[serde(default)]
     #[schemars(with = "String", extend("enum" = ["221"]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) palette: Option<String>,
     /// 可选 MARD 色系过滤：`A`、`B`、`C`、`D`、`E`、`F`、`G`、`H`、`M` 之一，忽略首尾空白、大小写不敏感，只列出该色系的颜色（每行为「中文名 色号 #RRGGBB」）；省略则列出全部。非法值（如 `Z`、空串）返回工具错误并列出合法色系。
     #[serde(default)]
@@ -158,10 +164,11 @@ pub(crate) struct ListColorsRequest {
         with = "String",
         extend("enum" = ["A", "B", "C", "D", "E", "F", "G", "H", "M"])
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) series: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MatchColorsRequest {
     /// 目标色列表：1 到 64 个十六进制色值，每个形如 `#FF8800` 或 `ff8800`（可带 `#`、忽略首尾空白、6 位 ASCII 十六进制、大小写混写）；拒绝 3 位简写、8 位含透明度、非法字符与空字符串，多个非法项一次聚合报错（带 1 基序号与原值，最多列前 10 条）
@@ -172,6 +179,7 @@ pub(crate) struct MatchColorsRequest {
     /// 匹配色卡包：只接受 `"221"`（mard-221），省略即 mard-221。未创建图纸时生效；已有图纸时忽略此参数，按画布锁定的色卡包匹配并在首行注明。
     #[serde(default)]
     #[schemars(with = "String", extend("enum" = ["221"]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) palette: Option<String>,
     /// 每个输入色返回的候选数：1 到 10，默认 3；大于色表长度时截断为色表长度。
     #[serde(default)]
@@ -179,10 +187,11 @@ pub(crate) struct MatchColorsRequest {
         with = "u32",
         range(min = MIN_MATCH_TOP_K, max = MAX_MATCH_TOP_K)
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) top_k: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawPixelsRequest {
     /// 全部像素写成一个字符串：`x y 颜色` 三元组，可用空格或换行分隔。例如 `0 0 正红 0 1 纯黑`。落点坐标为有界有符号整数 -128..=256，支持负号（如 `-2 0 F2`），区间外整次拒绝。最多 1 MiB（1048576 字节）、65536 个落点。任一非法则整批拒绝。
@@ -190,10 +199,11 @@ pub(crate) struct DrawPixelsRequest {
     /// 笔刷大小：`1`、`2`、`4` 或 `8`，默认 `1`。从落点向右下一次涂满 size×size 方块并裁剪到画布，不要求网格对齐（与几何图元描边足迹一致）。
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawLineRequest {
     /// 起点 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝
@@ -213,10 +223,11 @@ pub(crate) struct DrawLineRequest {
     /// 线宽笔刷：1、2、4 或 8，默认 1。按画笔大小加粗，不要求网格对齐。
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawRectRequest {
     /// 对角起点 X（可大于 x1，自动归一化）。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
@@ -238,10 +249,11 @@ pub(crate) struct DrawRectRequest {
     /// 描边时的线宽笔刷 1/2/4/8，默认 1；填充时忽略
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawTriangleRequest {
     /// 顶点 A 的 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
@@ -269,10 +281,11 @@ pub(crate) struct DrawTriangleRequest {
     /// 描边线宽笔刷 1/2/4/8，默认 1；填充时忽略
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawCircleRequest {
     /// 占据方形的左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
@@ -291,10 +304,11 @@ pub(crate) struct DrawCircleRequest {
     /// 描边线宽笔刷 1/2/4/8，默认 1；填充时忽略
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawEllipseRequest {
     /// 占据矩形的左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
@@ -316,6 +330,7 @@ pub(crate) struct DrawEllipseRequest {
     /// 描边线宽笔刷 1/2/4/8，默认 1；填充时忽略
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) brush: Option<u32>,
 }
 
@@ -326,7 +341,7 @@ pub(crate) struct DrawEllipseRequest {
 /// fail by name instead of as generic unknown fields; strictness and the error
 /// text for ordinary typos stay exactly the derive's. The `deny_unknown_fields`
 /// attribute keeps `additionalProperties: false` in the JSON Schema.
-#[derive(Debug, Clone, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawDiamondRequest {
     /// 外接矩形左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
@@ -348,6 +363,7 @@ pub(crate) struct DrawDiamondRequest {
     /// 描边线宽笔刷 1/2/4/8，默认 1；填充时忽略
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) brush: Option<u32>,
 }
 
@@ -466,7 +482,7 @@ impl<'de> Deserialize<'de> for DrawDiamondRequest {
 #[derive(schemars::JsonSchema)]
 pub(crate) struct BoundedCoord(#[schemars(range(min = COORD_MIN, max = COORD_MAX))] i32);
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawCurveRequest {
     /// 路径点列表，每项为 [x, y]，至少 2 个点、最多 1024 个点。
@@ -491,13 +507,14 @@ pub(crate) struct DrawCurveRequest {
     /// 线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 pixels 一致），坐标不必对齐网格；填充时忽略
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) brush: Option<u32>,
 }
 
 /// The `grid` character-matrix request: the `draw_batch` `grid` op payload (the
 /// op wraps this very struct). Row parsing and the legend rules live in
 /// `shapes::parse_grid_*`; the expansion happens in `Canvas::paint_grid`.
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GridRequest {
     /// 左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝
@@ -508,6 +525,7 @@ pub(crate) struct GridRequest {
     pub(crate) y: i32,
     /// 字符图例：把单字符映射到当前锁定色表的规范化色号（中文名或 MARD 色号）或 -（- 清为空格，不是 H2 白豆）。键必须恰好是单个字符，不得重定义 .（跳过）、- 或空白字符；省略则默认空表，rows 中只允许 .、- 与被剔除的空白
     #[serde(default)]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) legend: BTreeMap<String, String>,
     /// 字符点阵行列表，非空；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行剔除后的列数必须一致。. 固定跳过不覆盖已有格子；- 清为空格（不是 H2 白豆）；其余字符必须在 legend 中
     #[schemars(extend("minItems" = 1))]
@@ -515,6 +533,7 @@ pub(crate) struct GridRequest {
     /// 逐格放大倍数 1..=8，默认 1：先做 flip_x/flip_y 翻转，再以 (x, y) 为左上角把每格铺成 scale×scale 实心方块，越出画布的部分裁剪
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 3, 4, 5, 6, 7, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) scale: Option<u32>,
     /// 左右翻转点阵，默认 false；与 flip_y 一同先于 scale 生效
     #[serde(default)]
@@ -528,7 +547,7 @@ pub(crate) struct GridRequest {
 /// template from the request-scoped `sprites` dictionary (the op wraps this
 /// very struct). The template never outlives the call that defined it — the
 /// canvas stores no template state (ADR-0001).
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SpriteRequest {
     /// 模板名：必须与本次请求 sprites 中定义的某个模板名完全一致（按原样精确匹配）。模板只在当次 create_canvas / draw_batch 调用内有效，不写入画布状态、不跨调用保留
@@ -543,10 +562,12 @@ pub(crate) struct SpriteRequest {
     /// 逐格放大倍数 1..=8，默认 1。变换顺序固定：先 rotate，再 flip_x/flip_y，最后 scale 以 (x, y) 为左上角把变换后的每格铺成 scale×scale 实心方块，越出画布的部分裁剪
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 3, 4, 5, 6, 7, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) scale: Option<u32>,
     /// 顺时针旋转角度：0（默认）、90、180、270 之一。变换顺序固定：先 rotate，再 flip_x/flip_y，最后 scale
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [0, 90, 180, 270]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rotate: Option<u32>,
     /// 左右翻转，默认 false；作用于旋转后的矩阵，在 rotate 之后、scale 之前生效
     #[serde(default)]
@@ -556,10 +577,11 @@ pub(crate) struct SpriteRequest {
     pub(crate) flip_y: bool,
     /// 局部图例覆盖：与模板 legend 按同名键合并、op 侧优先，未覆盖的字符沿用模板映射。键必须恰好是单个字符，不得重定义 .（跳过）、- 或空白字符；值为规范化色号（当前色表的中文名或 MARD 色号）或 -（- 清为空格，不是 H2 白豆）
     #[serde(default)]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) legend: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PolygonRequest {
     /// 顶点列表，每项为 [x, y]，至少 3 个顶点、最多 1024 个顶点，末点到首点自动闭合。每个坐标都是有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝。
@@ -578,11 +600,12 @@ pub(crate) struct PolygonRequest {
     /// 描边线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 pixels 一致），坐标不必对齐网格；填充时忽略
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) brush: Option<u32>,
 }
 
 /// The `draw_batch` `rounded_rect` op payload (the op wraps this very struct).
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RoundedRectRequest {
     /// 对角起点 X（可大于 x1，反序自动归一化）。几何坐标为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝
@@ -607,19 +630,21 @@ pub(crate) struct RoundedRectRequest {
     /// 描边线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 pixels 一致），坐标不必对齐网格；填充时忽略
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UndoRequest {
     /// 撤回步数，必须是大于等于 1 的整数，默认 1。每次成功的 draw_batch 调用记为一步（create_canvas 的初始 ops 不计步）。
     #[serde(default)]
     #[schemars(with = "u32", range(min = 1))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) steps: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FloodFillRequest {
     /// 种子点 X，必须在图纸范围内
@@ -632,34 +657,41 @@ pub(crate) struct FloodFillRequest {
 
 /// The single `replace_color` request and the `draw_batch` `replace_color` op
 /// payload (the op wraps this very struct).
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReplaceColorRequest {
     /// 要替换的源颜色：当前色表的中文名、MARD 色号，或 -（空格，不是 H2 白豆）。与 to 成对给出，二者与 map 互斥
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) from: Option<String>,
     /// 替换成的目标颜色：当前色表的中文名、MARD 色号，或 -（清为空格，不是 H2 白豆）。与 from 成对给出，二者与 map 互斥
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) to: Option<String>,
     /// 批量映射（换色表）：源色→新色的键值对，键和值都接受当前色表的中文名、MARD 色号或 -。与 from/to 互斥：要么同时给 from 与 to，要么只给非空 map。多个键解析为同一源色却映射到不同新值时按冲突拒绝；单遍原子替换，A→B、B→C 不串色
     #[serde(default)]
     #[schemars(extend("minProperties" = 1))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) map: Option<BTreeMap<String, String>>,
     /// 可选区域起点 X，含端点，可大于 x1，自动归一化。x0/y0/x1/y1 必须 4 个全给或全省略，省略时替换整张图纸
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) x0: Option<u32>,
     /// 可选区域起点 Y。与 x0/x1/y1 同时给出或同时省略
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) y0: Option<u32>,
     /// 可选区域终点 X。与 x0/y0/y1 同时给出或同时省略
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) x1: Option<u32>,
     /// 可选区域终点 Y。与 x0/y0/x1 同时给出或同时省略
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) y1: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RegionRequest {
     /// 源区域起点 X，含端点，可大于 x1，自动归一化
@@ -672,15 +704,19 @@ pub(crate) struct RegionRequest {
     pub(crate) y1: u32,
     /// 相对位移 X，可负。与 tx/ty 互斥，必须且只能给一组。
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) dx: Option<i32>,
     /// 相对位移 Y，可负。与 tx/ty 互斥。
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) dy: Option<i32>,
     /// 目标区域左上角绝对 X。与 dx/dy 互斥。
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tx: Option<i32>,
     /// 目标区域左上角绝对 Y。与 dx/dy 互斥。
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ty: Option<i32>,
     /// 可选，true 时源区域的空格不覆盖目标格子（透明叠加，只复制非空豆子）；默认 false，目标整块覆盖（空格也覆盖）
     #[serde(default)]
@@ -690,35 +726,41 @@ pub(crate) struct RegionRequest {
 /// The `mirror` payload of the `draw_batch` `mirror` op: mirror-copy one source
 /// area onto the far side of an axis while keeping the source (never an
 /// in-place flip).
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MirrorRequest {
     /// 可选源区域起点 X，含端点，可大于 x1，自动归一化。x0/y0/x1/y1 必须 4 个全给或全省略，端点必须在画布内；省略时 horizontal 取 sx <= floor(center) 的左半画布为源、vertical 取 sy <= floor(center) 的上半画布为源
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) x0: Option<u32>,
     /// 可选源区域起点 Y。与 x0/x1/y1 同时给出或同时省略
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) y0: Option<u32>,
     /// 可选源区域终点 X。与 x0/y0/y1 同时给出或同时省略
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) x1: Option<u32>,
     /// 可选源区域终点 Y。与 x0/y0/x1 同时给出或同时省略
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) y1: Option<u32>,
     /// 镜像轴：horizontal 沿垂直中轴把源区域镜像复制到左右另一侧（x 映射）、vertical 沿水平中轴镜像复制到上下另一侧（y 映射），源区域一律保留。忽略首尾空白、大小写不敏感
     #[schemars(with = "String", extend("enum" = ["horizontal", "vertical"]))]
     pub(crate) axis: String,
     /// 镜像中轴位置，必须是有限数值且为 0.5 的整数倍（如 15.0 或 15.5）：axis 为 horizontal 时范围 0.0..=(width-1)、vertical 时 0.0..=(height-1)；省略时默认几何中心 (width-1)/2.0 / (height-1)/2.0，奇偶宽高都对齐。设 center2=round(center*2)，源格 (sx,sy) 映射到 (center2-sx, sy)（horizontal）或 (sx, center2-sy)（vertical），越出画布的格子裁剪
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) center: Option<f64>,
     /// 是否跳过源空格，默认 true：为 true 时源区域的空格不覆盖目标已有格子，false 时目标整块覆盖（空格也覆盖）；源与目标重叠时先完整快照源区域再写目标
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) skip_empty: Option<bool>,
 }
 
 /// The `outline` payload of the `draw_batch` `outline` op: wrap the subject with
 /// a one-cell automatic outline ring.
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OutlineRequest {
     /// 描边颜色：规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
@@ -726,28 +768,34 @@ pub(crate) struct OutlineRequest {
     /// 邻域连通方式：4 为上下左右 4 邻域（默认 4）、8 为含对角的 8 邻域；扫描格等于 background 且邻域内至少 1 格不等于 background（即主体豆子）时改写为 color
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [4, 8]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) connectivity: Option<u32>,
     /// 视为「外部底色」的格目标：当前色表的中文名、MARD 色号，或 - 表示空格（不是 H2 白豆），默认 -；白豆底可传 H2——只有等于它且紧邻主体的格子才会被描边改写
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) background: Option<String>,
     /// 可选扫描区域起点 X，含端点，可大于 x1，自动归一化。x0/y0/x1/y1 必须 4 个全给或全省略，端点必须在画布内；省略时扫描整张图纸
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) x0: Option<u32>,
     /// 可选扫描区域起点 Y。与 x0/x1/y1 同时给出或同时省略
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) y0: Option<u32>,
     /// 可选扫描区域终点 X。与 x0/y0/y1 同时给出或同时省略
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) x1: Option<u32>,
     /// 可选扫描区域终点 Y。与 x0/y0/x1 同时给出或同时省略
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) y1: Option<u32>,
 }
 
 /// The `symmetry` payload of the `draw_batch` `symmetry` op: the symmetric
 /// drawing scope whose sub-operations mirror every cell they write — a picture
 /// only ever paints half (or one quadrant) of itself.
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SymmetryRequest {
     /// 对称轴：x 沿垂直中轴左右对称（写入格 (gx,gy) 同步到 (cx2-gx, gy)）、y 沿水平中轴上下对称（同步到 (gx, cy2-gy)）、both 同时两个方向四向对称；忽略首尾空白、大小写不敏感
@@ -755,9 +803,11 @@ pub(crate) struct SymmetryRequest {
     pub(crate) axis: String,
     /// 对称中轴 X，必须是有限数值且为 0.5 的整数倍（如 15.0 或 15.5），范围 0.0..=(width-1)；省略默认几何中心 (width-1)/2.0，奇偶宽高都对齐。设 cx2=round(center_x*2)，写入格 (gx,gy) 同步到 (cx2-gx, gy)，越出画布裁剪、落在中轴上的格子只写一次
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) center_x: Option<f64>,
     /// 对称中轴 Y，同 center_x 的 0.5 整数倍规则，范围 0.0..=(height-1)；省略默认 (height-1)/2.0。设 cy2=round(center_y*2)，写入格 (gx,gy) 同步到 (gx, cy2-gy)
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) center_y: Option<f64>,
     /// 子操作列表（至少 1 个，元素与 draw_batch 的 ops 同构，可再嵌 symmetry 但嵌套不超过 2 层）：作用域内子操作写入的每一格（含 - 清为空格（不是 H2 白豆））都同步写到对称位置，任何子操作都自动获得对称语义；子操作按顺序执行、每步完成后立即同步，展开后的每个子操作计入整批 1024 步上限，整批只记一步 undo
     #[schemars(extend("minItems" = 1, "maxItems" = MAX_BATCH_OPS))]
@@ -773,7 +823,7 @@ pub(crate) struct SymmetryRequest {
 // newtype payloads — strict rejection comes from each request struct's own
 // `#[serde(deny_unknown_fields)]`, which rejects unknown fields with the same
 // error text as the single-tool path.
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum DrawOp {
     /// 直线
@@ -814,7 +864,7 @@ pub(crate) enum DrawOp {
     Pixels(DrawPixelsRequest),
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawBatchRequest {
     /// 有序绘制操作；按数组顺序执行。任一步失败则整批拒绝、画布不变。最多 1024 步。所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝。
@@ -828,17 +878,20 @@ pub(crate) struct DrawBatchRequest {
         "maxProperties" = MAX_SPRITES,
         "propertyNames" = {"minLength": 1}
     ))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sprites: Option<BTreeMap<String, SpriteDef>>,
     /// 预览模式：pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。
     #[serde(default)]
     #[schemars(with = "String", extend("enum" = ["pixel", "grid", "none"]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) preview: Option<PreviewMode>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SaveImageRequest {
     /// 可选文件名，例如 `cat.png`，不填则按时间戳自动命名。不覆盖已有文件。仅允许 ASCII 字母、数字、点、下划线和连字符；禁止路径、空名、尾点、空主干名（`.png`、`..png`）、以 `.` 或 `-` 开头的名字（`.hidden.png`、`-a.png`）、Windows 设备名，补全 .png 后最多 200 字节。自动命名重名时最多尝试 100 个数字后缀；`both` 的后缀插在 `-pattern` 之前（`<base>-<n>.png` + `<base>-<n>-pattern.png`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) filename: Option<String>,
     /// pixel（默认）：8 倍像素画；pattern：四边序号、逐格色号、计数线与色号数量图例的 PNG；both：两者。
     #[serde(default)]
@@ -849,6 +902,7 @@ pub(crate) struct SaveImageRequest {
         with = "String",
         extend("enum" = ["pixel", "all", "none"], "default" = "pixel")
     )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) return_preview: Option<ReturnPreview>,
 }
 
