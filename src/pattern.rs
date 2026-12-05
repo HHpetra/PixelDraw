@@ -40,6 +40,17 @@ const CODE_FIT: f32 = 0.94;
 const INDEX_PX_RATIO: f32 = 0.58;
 const INDEX_PX_MAX: f32 = 28.0;
 const LEGEND_PX_RATIO: f32 = 0.36;
+const LEGEND_PX_MAX: f32 = 22.0;
+/// Inner width of a legend swatch as a fraction of its edge: the code and its
+/// `(count)` line leave breathing room on both sides so neither can touch the
+/// gap to the next swatch.
+const LEGEND_INNER_RATIO: f32 = 0.88;
+/// Height of one legend text row relative to its font size. The two rows are
+/// stacked on these heights, so shrinking one row keeps them from colliding.
+const LEGEND_LINE_HEIGHT: f32 = 1.15;
+/// Smallest font size the sheet considers legible; `draw_text` refuses to paint
+/// below it, so fitting returns `None` instead of forcing a size back up.
+const MIN_READABLE_PX: f32 = 4.0;
 
 pub fn counts(frame: &CanvasFrame) -> BTreeMap<&'static str, usize> {
     let mut counts = BTreeMap::new();
@@ -96,8 +107,7 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
         content_w,
     );
 
-    let index_px = (cell as f32 * INDEX_PX_RATIO).clamp(8.0, INDEX_PX_MAX);
-    let index_fit = (cell as f32 * CODE_FIT).max(8.0);
+    let index_base_px = (cell as f32 * INDEX_PX_RATIO).min(INDEX_PX_MAX);
     for gy in 0..(grid_h + 2) {
         for gx in 0..(grid_w + 2) {
             let x0 = origin_x + gx * cell;
@@ -114,13 +124,9 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
                 } else {
                     None
                 };
-                if let Some(text) = label {
-                    let mut ix = index_px;
-                    let w = measure_text(font, &text, ix);
-                    if w > index_fit && w > 0.0 {
-                        ix *= index_fit / w;
-                    }
-                    let ix = ix.max(8.0);
+                if let Some(text) = label
+                    && let Some(ix) = fit_cell_text_px(font, &text, cell, index_base_px)
+                {
                     // Match bead-code weight: second pass thickens strokes.
                     draw_text_centered(
                         &mut image,
@@ -152,8 +158,9 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
             let code = frame.code_at(index);
             let fill = frame.rgb_at(index).unwrap_or(PAGE_RGB);
             fill_rect(&mut image, x0, y0, x0 + cell, y0 + cell, fill);
-            if let Some(code) = code {
-                let code_px = fit_code_px(font, code, cell);
+            if let Some(code) = code
+                && let Some(code_px) = fit_code_px(font, code, cell)
+            {
                 let ink = contrast_text_rgb(fill);
                 // Second pass at +0.45px thickens strokes so codes survive
                 // platform downscale (XHS compress) without going muddy.
@@ -199,8 +206,8 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
 
     if legend_rows > 0 {
         let legend_top = origin_y + grid_px_h + section_gap;
-        let swatch_px = (swatch as f32 * LEGEND_PX_RATIO).clamp(9.0, 22.0);
-        let line_gap = swatch_px * 1.15;
+        let base_px = (swatch as f32 * LEGEND_PX_RATIO).min(LEGEND_PX_MAX);
+        let inner_w = swatch as f32 * LEGEND_INNER_RATIO;
         for (i, color) in used.iter().enumerate() {
             let row = i as u32 / per_row;
             let col = i as u32 % per_row;
@@ -211,26 +218,39 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
             let cx = x0 as f32 + swatch as f32 * 0.5;
             let cy = y0 as f32 + swatch as f32 * 0.5;
             let count = format!("({})", counts[color.code]);
-            draw_text_centered(
-                &mut image,
-                font,
-                &mut glyphs,
-                color.code,
-                cx,
-                cy - line_gap * 0.5,
-                swatch_px,
-                text_rgb,
-            );
-            draw_text_centered(
-                &mut image,
-                font,
-                &mut glyphs,
-                &count,
-                cx,
-                cy + line_gap * 0.5,
-                swatch_px,
-                text_rgb,
-            );
+            // Both lines fit the swatch inner width on their own; a line that
+            // cannot stay readable is skipped rather than drawn over the edge.
+            let code_px = fit_text_px(font, color.code, base_px, inner_w, MIN_READABLE_PX);
+            let count_px = fit_text_px(font, &count, base_px, inner_w, MIN_READABLE_PX);
+            // Stack the two rows on their own scaled heights and center the
+            // pair vertically, so a shrunk row never collides with the other.
+            let code_h = code_px.map_or(0.0, |px| px * LEGEND_LINE_HEIGHT);
+            let count_h = count_px.map_or(0.0, |px| px * LEGEND_LINE_HEIGHT);
+            let total_h = code_h + count_h;
+            if let Some(px) = code_px {
+                draw_text_centered(
+                    &mut image,
+                    font,
+                    &mut glyphs,
+                    color.code,
+                    cx,
+                    cy - total_h * 0.5 + code_h * 0.5,
+                    px,
+                    text_rgb,
+                );
+            }
+            if let Some(px) = count_px {
+                draw_text_centered(
+                    &mut image,
+                    font,
+                    &mut glyphs,
+                    &count,
+                    cx,
+                    cy + total_h * 0.5 - count_h * 0.5,
+                    px,
+                    text_rgb,
+                );
+            }
         }
     }
 
@@ -390,16 +410,41 @@ fn downscale_to_fit(image: RgbImage) -> RgbImage {
     image::imageops::resize(&image, nw, nh, image::imageops::FilterType::Triangle)
 }
 
+/// Shrink `base_px` until `text` fits `max_w`. Returns `None` when even a
+/// readable size would still overflow, so callers can skip that stroke instead
+/// of forcing the font back up and spilling into the neighbouring cell.
+fn fit_text_px(font: &Font, text: &str, base_px: f32, max_w: f32, min_px: f32) -> Option<f32> {
+    if text.is_empty() || base_px <= 0.0 || max_w <= 0.0 {
+        return None;
+    }
+    let width = measure_text(font, text, base_px);
+    if width <= max_w {
+        return (base_px >= min_px).then_some(base_px);
+    }
+    if width <= 0.0 {
+        return None;
+    }
+    let px = base_px * (max_w / width);
+    (px >= min_px).then_some(px)
+}
+
+/// Fit text into one bead cell. The font size is capped by the cell box on
+/// both axes, then shrunk by the shared width fitting.
+fn fit_cell_text_px(font: &Font, text: &str, cell: u32, base_px: f32) -> Option<f32> {
+    let cell_px = cell as f32;
+    // The box text may occupy inside the cell: the same `CODE_FIT` fraction
+    // caps the glyph box on both axes, so the font size can never exceed the
+    // cell height even where the width alone would allow more.
+    let fit_box = cell_px * CODE_FIT;
+    let base_px = base_px.min(fit_box);
+    fit_text_px(font, text, base_px, fit_box, MIN_READABLE_PX)
+}
+
 /// Font size that fills most of a bead cell, shrinking only when the code
 /// would clip. Keeps codes readable after external downscale.
-fn fit_code_px(font: &Font, text: &str, cell: u32) -> f32 {
-    let mut px = (cell as f32 * CODE_PX_RATIO).clamp(6.0, CODE_PX_MAX);
-    let max_w = cell as f32 * CODE_FIT;
-    let w = measure_text(font, text, px);
-    if w > max_w && w > 0.0 {
-        px *= max_w / w;
-    }
-    px.max(6.0)
+fn fit_code_px(font: &Font, text: &str, cell: u32) -> Option<f32> {
+    let base_px = (cell as f32 * CODE_PX_RATIO).min(CODE_PX_MAX);
+    fit_cell_text_px(font, text, cell, base_px)
 }
 
 /// Bead-boundary indices in `0..=n`: outer edges plus every `every` beads
@@ -858,9 +903,11 @@ mod tests {
     #[test]
     fn sheet_stays_within_xhs_cap_and_codes_fit_cells() {
         let font = sheet_font();
-        let px = fit_code_px(font, "A12", 20);
-        assert!(px >= 6.0);
+        let px = fit_code_px(font, "A12", 20).expect("A12 fits in a 20px cell");
+        assert!(px >= MIN_READABLE_PX);
         assert!(measure_text(font, "A12", px) <= 20.0 * CODE_FIT + 0.5);
+        // A cell too small for a readable code is skipped, not forced back up.
+        assert_eq!(fit_code_px(font, "A12", 2), None);
 
         // Typical XHS grid: 104×104 with a full legend.
         let mut c = Canvas::new(104, 104, PaletteMode::Colors221).unwrap();
@@ -1046,5 +1093,240 @@ mod tests {
             .to_rgb8();
         assert!(im.width() <= MAX_SHEET_SIDE);
         assert!(im.height() <= MAX_SHEET_SIDE);
+    }
+
+    /// Paint every cell of a `width × height` canvas, cycling through the
+    /// first `used` palette colors.
+    fn canvas_cycling(width: u32, height: u32, used: usize) -> Canvas {
+        let mode = PaletteMode::Colors221;
+        let mut c = Canvas::new(width, height, mode).unwrap();
+        let colors = mode.colors();
+        let updates: Vec<PixelUpdate> = (0..(width * height))
+            .map(|i| PixelUpdate {
+                x: i % width,
+                y: i / width,
+                color: colors[(i as usize) % used].code.to_string(),
+            })
+            .collect();
+        c.paint(&updates, BrushSize::One).unwrap();
+        c
+    }
+
+    #[test]
+    fn legend_count_stays_inside_the_swatch() {
+        // 128×128 of one bead: a single minimum-width legend swatch holding the
+        // largest possible count, `(16384)`.
+        let c = Canvas::new(128, 128, PaletteMode::Colors221).unwrap();
+        let plan = sheet_plan(&c);
+        let im = decode(&c);
+        let layout = plan.layout;
+        assert_eq!(layout.swatch, 36, "expected a minimum-width legend swatch");
+        let legend_top =
+            layout.pad + HEADER_H + layout.header_gap + layout.grid_px_h + layout.section_gap;
+        let swatch_x0 = layout.pad;
+        let swatch_x1 = swatch_x0 + layout.swatch;
+        // Neither side of the swatch may receive ink: the right strip is the
+        // gap before the next swatch, the left strip is the page padding.
+        for y in legend_top..legend_top + layout.swatch {
+            for x in swatch_x1..swatch_x1 + layout.gap {
+                assert_eq!(
+                    im.get_pixel(x, y).0,
+                    PAGE_RGB,
+                    "count text bled into the legend gap at ({x}, {y})"
+                );
+            }
+            for x in (swatch_x0 - layout.gap)..swatch_x0 {
+                assert_eq!(
+                    im.get_pixel(x, y).0,
+                    PAGE_RGB,
+                    "count text bled into the page padding at ({x}, {y})"
+                );
+            }
+        }
+        // The count is still drawn inside the swatch, just fitted to its width.
+        let count_ink = (legend_top..legend_top + layout.swatch)
+            .any(|y| (swatch_x0..swatch_x1).any(|x| im.get_pixel(x, y).0[0] < 128));
+        assert!(
+            count_ink,
+            "the (16384) count was not drawn inside the swatch"
+        );
+    }
+
+    #[test]
+    fn full_color_grid_keeps_codes_and_three_digit_index_inside_cells() {
+        let mode = PaletteMode::Colors221;
+        let colors = mode.colors();
+        let c = canvas_cycling(128, 128, colors.len());
+        assert_eq!(counts(&c.frame()).len(), colors.len());
+        let plan = sheet_plan(&c);
+        let im = decode(&c);
+        assert!(im.width() <= MAX_SHEET_SIDE, "width {}", im.width());
+        assert!(im.height() <= MAX_SHEET_SIDE, "height {}", im.height());
+
+        let cell = plan.cell;
+        let pad = plan.layout.pad;
+        let origin_y = pad + HEADER_H + plan.layout.header_gap;
+        let grid_w = c.frame().width();
+        let grid_h = c.frame().height();
+        // Every cell still carries its 3-character code: some pixel inside the
+        // cell is far enough from the fill to be ink (counting lines excluded).
+        for gy in 0..grid_h {
+            for gx in 0..grid_w {
+                let fill = colors[((gy * grid_w + gx) as usize) % colors.len()].rgb;
+                let x0 = pad + (gx + 1) * cell;
+                let y0 = origin_y + (gy + 1) * cell;
+                let inked = (y0..y0 + cell).any(|y| {
+                    (x0..x0 + cell).any(|x| {
+                        let p = im.get_pixel(x, y).0;
+                        p != fill && p != MAJOR_LINE_RGB
+                    })
+                });
+                assert!(inked, "cell ({gx}, {gy}) lost its code");
+            }
+        }
+        // The 1-based index band: label-free corners catch any number that
+        // spills out of its cell, and every labelled cell keeps its number.
+        for (gx, gy) in [
+            (0, 0),
+            (grid_w + 1, 0),
+            (0, grid_h + 1),
+            (grid_w + 1, grid_h + 1),
+        ] {
+            let x0 = pad + gx * cell;
+            let y0 = origin_y + gy * cell;
+            for y in y0..y0 + cell {
+                for x in x0..x0 + cell {
+                    let p = im.get_pixel(x, y).0;
+                    assert!(
+                        p == INDEX_RGB || p == MAJOR_LINE_RGB,
+                        "index text bled into the corner cell at ({x}, {y})"
+                    );
+                }
+            }
+        }
+        let mut labels = Vec::new();
+        for gx in 1..=grid_w {
+            labels.push((gx, 0));
+            labels.push((gx, grid_h + 1));
+        }
+        for gy in 1..=grid_h {
+            labels.push((0, gy));
+            labels.push((grid_w + 1, gy));
+        }
+        for (gx, gy) in labels {
+            let x0 = pad + gx * cell;
+            let y0 = origin_y + gy * cell;
+            let inked = (y0..y0 + cell).any(|y| {
+                (x0..x0 + cell).any(|x| {
+                    let p = im.get_pixel(x, y).0;
+                    p != INDEX_RGB && p != MAJOR_LINE_RGB
+                })
+            });
+            assert!(inked, "index cell ({gx}, {gy}) lost its number");
+        }
+        // Adjacent legend swatches never receive each other's text.
+        let swatch = plan.layout.swatch;
+        let legend_gap = plan.layout.gap;
+        let legend_top = origin_y + plan.layout.grid_px_h + plan.layout.section_gap;
+        for (i, _) in colors.iter().enumerate() {
+            let col = i as u32 % plan.layout.per_row;
+            if col + 1 >= plan.layout.per_row {
+                continue;
+            }
+            let row = i as u32 / plan.layout.per_row;
+            let x0 = pad + col * (swatch + legend_gap);
+            let y0 = legend_top + row * (swatch + legend_gap);
+            for y in y0..y0 + swatch {
+                for x in (x0 + swatch)..(x0 + swatch + legend_gap) {
+                    assert_eq!(
+                        im.get_pixel(x, y).0,
+                        PAGE_RGB,
+                        "legend ink in the swatch gap at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn minimum_cell_index_numbers_stay_inside_their_cells() {
+        // 2×127 with all 221 codes hits the smallest cell edge the layout can
+        // produce; the side index runs to 127 and used to be forced to 8px.
+        let mode = PaletteMode::Colors221;
+        let c = canvas_cycling(2, 127, mode.colors().len());
+        assert_eq!(counts(&c.frame()).len(), mode.colors().len());
+        let plan = sheet_plan(&c);
+        // The old 8px index floor overflowed a cell once `0.94 * cell < 12px`.
+        assert!(
+            plan.cell < 12,
+            "expected a small cell edge, got {}",
+            plan.cell
+        );
+        let im = decode(&c);
+        assert!(im.width() <= MAX_SHEET_SIDE);
+        assert!(im.height() <= MAX_SHEET_SIDE);
+
+        let cell = plan.cell;
+        let pad = plan.layout.pad;
+        let origin_y = pad + HEADER_H + plan.layout.header_gap;
+        let grid_w = c.frame().width();
+        let grid_h = c.frame().height();
+        // Label-free corner cells: 3-digit index entries must not spill in.
+        for (gx, gy) in [
+            (0, 0),
+            (grid_w + 1, 0),
+            (0, grid_h + 1),
+            (grid_w + 1, grid_h + 1),
+        ] {
+            let x0 = pad + gx * cell;
+            let y0 = origin_y + gy * cell;
+            for y in y0..y0 + cell {
+                for x in x0..x0 + cell {
+                    let p = im.get_pixel(x, y).0;
+                    assert!(
+                        p == INDEX_RGB || p == MAJOR_LINE_RGB,
+                        "3-digit index bled into the corner cell at ({x}, {y})"
+                    );
+                }
+            }
+        }
+        // The 3-digit side numbers are still drawn in their own cells.
+        for gy in [100u32, grid_h] {
+            let x0 = pad;
+            let y0 = origin_y + gy * cell;
+            let inked = (y0..y0 + cell).any(|y| {
+                (x0..x0 + cell).any(|x| {
+                    let p = im.get_pixel(x, y).0;
+                    p != INDEX_RGB && p != MAJOR_LINE_RGB
+                })
+            });
+            assert!(inked, "3-digit index {gy} was not drawn");
+        }
+    }
+
+    #[test]
+    fn fit_text_px_skips_sizes_below_the_readable_floor() {
+        let font = sheet_font();
+        // A 3-digit index in a 10px cell is fitted below the old 8px floor
+        // instead of being pushed back up over the cell edge.
+        let index_base = 10.0 * INDEX_PX_RATIO;
+        let px = fit_cell_text_px(font, "128", 10, index_base).expect("readable fit");
+        assert!(px < 8.0, "index kept the old 8px floor: {px}");
+        assert!(px >= MIN_READABLE_PX);
+        assert!(measure_text(font, "128", px) <= 10.0 * CODE_FIT + f32::EPSILON);
+        // A wide code in an 8px cell shrinks below the old 6px floor as well.
+        let px = fit_code_px(font, "A12", 8).expect("readable fit");
+        assert!(px < 6.0, "code kept the old 6px floor: {px}");
+        assert!(px >= MIN_READABLE_PX);
+        assert!(measure_text(font, "A12", px) <= 8.0 * CODE_FIT + f32::EPSILON);
+        // When even the readable floor overflows, fitting returns None so the
+        // caller skips the stroke instead of drawing past the cell.
+        assert_eq!(fit_code_px(font, "A12", 4), None);
+        assert_eq!(fit_cell_text_px(font, "128", 4, 4.0 * INDEX_PX_RATIO), None);
+        assert_eq!(fit_text_px(font, "128", 12.0, 2.0, MIN_READABLE_PX), None);
+        assert_eq!(
+            fit_text_px(font, "128", 12.0, 100.0, MIN_READABLE_PX),
+            Some(12.0)
+        );
     }
 }

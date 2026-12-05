@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 拼豆图纸上的文字改为按可用内宽自适应拟合，四类文本（格内规范化色号、四边 1 基序号、图例色号与图例 `(count)` 计数）共用同一套字号求解：图例两行文本都按色块内宽的 88% 缩放，最小 36px 色块下 `(16384)` 也完整落在色块内，不再冲进相邻色块之间的白色间隙；格内色号与序号同时受单元格宽高约束，按比例缩小后低于可读字号时直接跳过该笔，不再用 8px/6px 硬下限把字撑出所属单元格。
+
 - 拼豆图纸的版面尺寸改为只在规划阶段计算一次：页眉（统计文本、Logo 与品牌名）测出的最小宽度会参与图例排布，窄画布搭配大量规范化色号时单元格不再塌缩到 1px，常见尺寸也不会再额外损失一格宽度。图例块只保留色块行本身的高度，最后一个图例色块到图片底边的留白与页顶、左右外边距一致（此前多出两倍内边距）；空画布（0 颗豆子）不再预留图例区高度，页眉、四边 1 基序号带与计数线照旧完整。
 
 - Shape painters (`draw_line`, `draw_rect`, `draw_triangle`, `draw_circle`, `draw_ellipse`, `draw_diamond`, `draw_curve`) now resolve and validate the color after checking geometry but before rasterizing any points, so an unknown color on a huge circle, ellipse, diamond, triangle, or curve fails immediately with `UnknownColor` and leaves the canvas and undo history untouched instead of building a large rasterization first. `draw_pixels` with brush 2/4/8 now reports a footprint-specific error when an aligned landing point is on the canvas but its `N×N` footprint runs past the right or bottom edge — e.g. `笔刷 4×4 足迹 (8..12, 0..4) 超出画布 0..10 x 0..10。…` — while brush 1 keeps the short coordinate-only out-of-bounds wording.
