@@ -10,6 +10,7 @@ use fontdue::{Font, Metrics};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 
 use crate::canvas::CanvasFrame;
+use crate::palette::Color;
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/SheetFont.ttf");
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../assets/xiaohongshu-logo.png");
@@ -82,6 +83,18 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
         .iter()
         .filter(|color| counts.contains_key(color.code))
         .collect();
+    // One row per used canonical code, resolved before the cell loop. The
+    // 16,384-cell pass then only reads `code_at` and this table instead of
+    // querying the palette and re-fitting the code on every cell. Glyph bitmaps
+    // are deliberately absent: `GlyphCache` stays their only source.
+    let code_renders: HashMap<&'static str, CodeRender> = used
+        .iter()
+        .map(|color| (color.code, CodeRender::new(font, color, cell)))
+        .collect();
+    // Ring numbers repeat on both sides of the grid, so each text (`"1"`,
+    // `"128"`, …) is fitted and measured once for the whole sheet.
+    let mut index_texts: HashMap<String, Option<FittedText>> = HashMap::new();
+    let index_base_px = (cell as f32 * INDEX_PX_RATIO).min(INDEX_PX_MAX);
     let grid_px_w = layout.grid_px_w;
     let grid_px_h = layout.grid_px_h;
     let pad = layout.pad;
@@ -107,7 +120,6 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
         content_w,
     );
 
-    let index_base_px = (cell as f32 * INDEX_PX_RATIO).min(INDEX_PX_MAX);
     for gy in 0..(grid_h + 2) {
         for gx in 0..(grid_w + 2) {
             let x0 = origin_x + gx * cell;
@@ -124,46 +136,68 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
                 } else {
                     None
                 };
-                if let Some(text) = label
-                    && let Some(ix) = fit_cell_text_px(font, &text, cell, index_base_px)
-                {
+                if let Some(text) = label {
+                    // Fit and measure each ring text once, then reuse it for the
+                    // matching cell on the opposite side.
+                    let fitted = *index_texts.entry(text.clone()).or_insert_with(|| {
+                        FittedText::fit(
+                            font,
+                            &text,
+                            fit_cell_text_px(font, &text, cell, index_base_px),
+                        )
+                    });
                     // Index numbers carry the same bold weight as bead codes.
-                    draw_text_centered(
-                        &mut image,
-                        font,
-                        &mut glyphs,
-                        &text,
-                        cx,
-                        cy,
-                        ix,
-                        [255, 255, 255],
-                        true,
-                    );
+                    if let Some(fitted) = fitted {
+                        draw_fitted_centered(
+                            &mut image,
+                            font,
+                            &mut glyphs,
+                            &text,
+                            fitted,
+                            cx,
+                            cy,
+                            [255, 255, 255],
+                            true,
+                        );
+                    }
                 }
                 continue;
             }
             let x = gx - 1;
             let y = gy - 1;
-            // Read the stored cell directly: O(1) canonical code and RGB.
+            // One table lookup per cell. The table is built from `counts`, which
+            // covers exactly the codes the frame stores, so a stored code can
+            // never miss it.
             let index = (y * grid_w + x) as usize;
             let code = frame.code_at(index);
-            let fill = frame.rgb_at(index).unwrap_or(PAGE_RGB);
-            fill_rect(&mut image, x0, y0, x0 + cell, y0 + cell, fill);
-            if let Some(code) = code
-                && let Some(code_px) = fit_code_px(font, code, cell)
+            let render = code.and_then(|code| code_renders.get(code)).copied();
+            debug_assert_eq!(
+                code.is_some(),
+                render.is_some(),
+                "per-code render table missed a stored code"
+            );
+            fill_rect(
+                &mut image,
+                x0,
+                y0,
+                x0 + cell,
+                y0 + cell,
+                render.map_or(PAGE_RGB, |render| render.rgb),
+            );
+            if let (Some(code), Some(render)) = (code, render)
+                && let Some(text) = render.text
             {
-                let ink = contrast_text_rgb(fill);
                 // Codes are bold at the bitmap level so strokes survive platform
                 // downscale without the old sub-pixel redraw drift.
-                draw_text_centered(
+                draw_fitted_centered(
                     &mut image,
                     font,
                     &mut glyphs,
                     code,
+                    text,
                     cx,
                     cy,
-                    code_px,
-                    ink,
+                    render.ink,
                     true,
                 );
             }
@@ -211,35 +245,43 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
             let count = format!("({})", counts[color.code]);
             // Both lines fit the swatch inner width on their own; a line that
             // cannot stay readable is skipped rather than drawn over the edge.
-            let code_px = fit_text_px(font, color.code, base_px, inner_w, MIN_READABLE_PX);
-            let count_px = fit_text_px(font, &count, base_px, inner_w, MIN_READABLE_PX);
+            let code_text = FittedText::fit(
+                font,
+                color.code,
+                fit_text_px(font, color.code, base_px, inner_w, MIN_READABLE_PX),
+            );
+            let count_text = FittedText::fit(
+                font,
+                &count,
+                fit_text_px(font, &count, base_px, inner_w, MIN_READABLE_PX),
+            );
             // Stack the two rows on their own scaled heights and center the
             // pair vertically, so a shrunk row never collides with the other.
-            let code_h = code_px.map_or(0.0, |px| px * LEGEND_LINE_HEIGHT);
-            let count_h = count_px.map_or(0.0, |px| px * LEGEND_LINE_HEIGHT);
+            let code_h = code_text.map_or(0.0, |text| text.px * LEGEND_LINE_HEIGHT);
+            let count_h = count_text.map_or(0.0, |text| text.px * LEGEND_LINE_HEIGHT);
             let total_h = code_h + count_h;
-            if let Some(px) = code_px {
-                draw_text_centered(
+            if let Some(text) = code_text {
+                draw_fitted_centered(
                     &mut image,
                     font,
                     &mut glyphs,
                     color.code,
+                    text,
                     cx,
                     cy - total_h * 0.5 + code_h * 0.5,
-                    px,
                     text_rgb,
                     false,
                 );
             }
-            if let Some(px) = count_px {
-                draw_text_centered(
+            if let Some(text) = count_text {
+                draw_fitted_centered(
                     &mut image,
                     font,
                     &mut glyphs,
                     &count,
+                    text,
                     cx,
                     cy + total_h * 0.5 - count_h * 0.5,
-                    px,
                     text_rgb,
                     false,
                 );
@@ -438,6 +480,45 @@ fn fit_cell_text_px(font: &Font, text: &str, cell: u32, base_px: f32) -> Option<
 fn fit_code_px(font: &Font, text: &str, cell: u32) -> Option<f32> {
     let base_px = (cell as f32 * CODE_PX_RATIO).min(CODE_PX_MAX);
     fit_cell_text_px(font, text, cell, base_px)
+}
+
+/// Fitted text with its advance width measured once at that size, so centering
+/// a sheet's repeated labels costs nothing per cell.
+#[derive(Clone, Copy)]
+struct FittedText {
+    px: f32,
+    width: f32,
+}
+
+impl FittedText {
+    /// Pair a fitted size with its measured width. `None` carries the fitting's
+    /// "skip this stroke" decision through unchanged.
+    fn fit(font: &Font, text: &str, px: Option<f32>) -> Option<Self> {
+        px.map(|px| Self {
+            px,
+            width: measure_text(font, text, px),
+        })
+    }
+}
+
+/// Everything one canonical code needs while the grid is drawn: its fill RGB,
+/// the contrast ink its label is painted in, and the fitted, pre-measured code
+/// text. Built once per used code; it holds no glyph bitmap.
+#[derive(Clone, Copy)]
+struct CodeRender {
+    rgb: [u8; 3],
+    ink: [u8; 3],
+    text: Option<FittedText>,
+}
+
+impl CodeRender {
+    fn new(font: &Font, color: &Color, cell: u32) -> Self {
+        Self {
+            rgb: color.rgb,
+            ink: contrast_text_rgb(color.rgb),
+            text: FittedText::fit(font, color.code, fit_code_px(font, color.code, cell)),
+        }
+    }
 }
 
 /// Bead-boundary indices in `0..=n`: outer edges plus every `every` beads
@@ -640,26 +721,25 @@ fn draw_header(
 }
 
 #[allow(clippy::too_many_arguments)] // Text drawing needs font, cache, geometry and ink.
-fn draw_text_centered(
+fn draw_fitted_centered(
     image: &mut RgbImage,
     font: &Font,
     cache: &mut GlyphCache,
     text: &str,
+    fitted: FittedText,
     cx: f32,
     cy: f32,
-    px: f32,
     rgb: [u8; 3],
     bold: bool,
 ) {
-    let text_w = measure_text(font, text, px);
     draw_text(
         image,
         font,
         cache,
         text,
-        cx - text_w * 0.5,
-        cy + px * 0.35,
-        px,
+        cx - fitted.width * 0.5,
+        cy + fitted.px * 0.35,
+        fitted.px,
         rgb,
         bold,
     );
@@ -1477,6 +1557,68 @@ mod tests {
             }
         }
         assert!(added > 0, "bold glyph added no coverage");
+    }
+
+    /// #35: every bead cell is filled from the palette entry of the code it
+    /// stores — the same value the per-code render table caches — and a space
+    /// stays on the page color, so H2 remains distinguishable from an empty
+    /// cell.
+    #[test]
+    fn bead_cells_are_filled_from_their_canonical_code() {
+        let mode = PaletteMode::Colors221;
+        let mut c = Canvas::new_empty(4, 4, mode).unwrap();
+        c.paint(
+            &[
+                PixelUpdate {
+                    x: 0,
+                    y: 0,
+                    color: "F5".into(),
+                },
+                PixelUpdate {
+                    x: 1,
+                    y: 0,
+                    color: "A12".into(),
+                },
+                PixelUpdate {
+                    x: 2,
+                    y: 0,
+                    color: "H2".into(),
+                },
+            ],
+            BrushSize::One,
+        )
+        .unwrap();
+        let plan = sheet_plan(&c);
+        let im = decode(&c);
+        let cell = plan.cell;
+        // Inside corner of a cell's top row: clear of the centered code and of
+        // the counting lines drawn on the cell borders.
+        let inset = |gx: u32| {
+            (
+                plan.layout.pad + (gx + 1) * cell + 2,
+                plan.layout.pad + HEADER_H + plan.layout.header_gap + cell + 2,
+            )
+        };
+        for (gx, code) in [(0u32, "F5"), (1, "A12"), (2, "H2")] {
+            let (x, y) = inset(gx);
+            assert_eq!(
+                im.get_pixel(x, y).0,
+                crate::palette::resolve_color(mode, code).unwrap().rgb,
+                "cell of {code} was not filled from its canonical code"
+            );
+        }
+        let (h2_x, h2_y) = inset(2);
+        assert_ne!(
+            im.get_pixel(h2_x, h2_y).0,
+            PAGE_RGB,
+            "the H2 bead was drawn as a space"
+        );
+        let (space_x, space_y) = inset(3);
+        assert_eq!(
+            im.get_pixel(space_x, space_y).0,
+            PAGE_RGB,
+            "the empty cell was not left blank"
+        );
     }
 
     #[test]
