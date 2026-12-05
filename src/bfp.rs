@@ -1081,4 +1081,79 @@ mod tests {
         }
         assert!(decode_bfp(&base).is_ok(), "基础向量本身必须可解码");
     }
+
+    /// #79 (T2)：严格拒绝矩阵·payload 与流一侧——格子索引越界、RLE 读穿、
+    /// 格数不等于 `width * height`、尾部多余字节、长度不自洽、数据截断与
+    /// `used_color_count` 超限，每项点名原因。
+    #[test]
+    fn decode_rejects_a_broken_payload_or_stream_with_its_own_reason() {
+        // 2×1 两颗豆的 raw 基础向量（18 字节）与 4×1 RLE 基础向量（17 字节）。
+        let raw_base: [u8; 18] = [
+            0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x02, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x02,
+            0x05, 0x09, 0x01, 0x02,
+        ];
+        let rle_base: [u8; 17] = [
+            0x42, 0x46, 0x50, 0x31, 0x01, 0x05, 0x04, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01,
+            0x07, 0xFD, 0x01,
+        ];
+        let mut cases: Vec<(Vec<u8>, &str)> = Vec::new();
+
+        // 格子索引 > K（第 2 格取色表第 3 项，K 只有 2）。
+        let mut broken = raw_base.to_vec();
+        broken[17] = 0x03;
+        cases.push((broken, "格子索引越界"));
+        // RLE 控制符把流读穿：0xFD 承诺 1 个符号却没了，字面段同理。
+        let broken = rle_base[..16].to_vec();
+        cases.push((broken, "RLE 控制符把流读穿"));
+        let mut broken = rle_base[..15].to_vec();
+        broken.extend([0x05, 0x01, 0x01]); // 字面段要 6 个符号，只给 2 个
+        cases.push((broken, "RLE 控制符把流读穿"));
+        // 解码格数不等于 width*height：展开不足（width=5 只解出 4 格）与溢出
+        // （重复段 129 次 > 4 格）。
+        let mut broken = rle_base.to_vec();
+        broken[6] = 0x05;
+        cases.push((broken, "解码格数不等于 width * height"));
+        let mut broken = rle_base.to_vec();
+        broken[15] = 0x80; // 257-128 = 129 次重复
+        cases.push((broken, "解码格数不等于 width * height"));
+        // 尾部多余字节：RLE 恰好展开 4 格后再多 1 字节。
+        let mut broken = rle_base.to_vec();
+        broken.push(0x00);
+        cases.push((broken, "尾部存在多余字节"));
+        // payload 长度与 K / codec 不自洽：raw 多 1 字节、raw 少 1 字节、
+        // K=0 却有 payload。
+        let mut broken = raw_base.to_vec();
+        broken.push(0x00);
+        cases.push((broken, "payload 长度与 K / codec 不自洽"));
+        let broken = raw_base[..17].to_vec();
+        cases.push((broken, "payload 长度与 K / codec 不自洽"));
+        let mut broken: Vec<u8> = raw_base[..14].to_vec();
+        broken[5] = 0x04;
+        broken[6] = 0x01;
+        broken[10] = 0x01;
+        broken.splice(11..14, [0x01, 0x00, 0x00]);
+        broken.push(0x00);
+        cases.push((broken, "payload 长度与 K / codec 不自洽"));
+        // 数据截断：头部读到一半。
+        cases.push((raw_base[..10].to_vec(), "数据截断"));
+        // used_color_count 超出上限：宽索引 K=2041 > 2040。
+        let mut broken: Vec<u8> = raw_base[..13].to_vec();
+        broken[5] = 0x08; // wide_cell_index=1
+        broken[6] = 0x01;
+        broken[10] = 0x01;
+        broken.splice(11..13, [0x01, 0x00]);
+        broken.extend([0xF9, 0x07]); // K = 2041（0x07F9）> 2040
+        cases.push((broken, "used_color_count 超出上限"));
+
+        for (bytes, reason) in cases {
+            let err = decode_bfp(&bytes).unwrap_err();
+            assert!(
+                err.contains(reason),
+                "{reason} 缺失于：{err}（字节 {:02X?}）",
+                bytes
+            );
+        }
+        assert!(decode_bfp(&raw_base).is_ok(), "raw 基础向量必须可解码");
+        assert!(decode_bfp(&rle_base).is_ok(), "RLE 基础向量必须可解码");
+    }
 }
