@@ -219,10 +219,6 @@ pub struct InspectOutcome {
 
 impl InspectOutcome {
     /// Bounds a grid preview draws: the requested region, or the whole canvas.
-    ///
-    /// Kept as part of the internal grid-preview seam for the coming response
-    /// work; no tool exposes it any more.
-    #[allow(dead_code)]
     pub fn preview_bounds(&self) -> [u32; 4] {
         match &self.region {
             Some(region) => region.bounds(),
@@ -607,6 +603,15 @@ impl Canvas {
         self.undo.len()
     }
 
+    /// Drop every undo step while keeping the current cells.
+    ///
+    /// `create_canvas`'s initial `ops` are the new canvas's initial picture,
+    /// not an undoable step: the freshly built canvas installs with an empty
+    /// history.
+    pub fn clear_history(&mut self) {
+        self.undo.clear();
+    }
+
     /// Read-only report on the canvas, optionally covering one region.
     ///
     /// Nothing is written: cells and the undo history are untouched, so the
@@ -617,10 +622,6 @@ impl Canvas {
     /// rejected — reversed endpoints normalize like the transplant tools, an
     /// endpoint outside the canvas is rejected, and a region above
     /// [`MAX_INSPECT_AREA`] cells is rejected with a shrink-the-range message.
-    ///
-    /// Kept as the internal canvas-summary seam for the coming response work;
-    /// no tool exposes it any more.
-    #[allow(dead_code)]
     pub fn inspect(
         &self,
         x0: Option<u32>,

@@ -183,7 +183,7 @@ fn stdio_draws_and_saves_outside_the_working_directory() {
         3,
         "tools/call",
         json!({
-            "name": "create_canvas", "arguments": {"width": 8, "height": 8, "palette": "24"}
+            "name": "create_canvas", "arguments": {"width": 8, "height": 8, "palette": "24", "preview": "pixel"}
         }),
     );
     let blank = image::load_from_memory(&response_png(&created))
@@ -283,7 +283,7 @@ fn stdio_exports_both_with_empty_background_and_clear() {
     let created = process.request(
         3,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"background":"empty"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"background":"empty","preview":"pixel"}}),
     );
     let blank = image::load_from_memory(&response_png(&created))
         .unwrap()
@@ -454,7 +454,7 @@ fn stdio_create_canvas_initial_fills_are_cells_and_responses_report_no_backgroun
         "tools/call",
         json!({
             "name": "create_canvas",
-            "arguments": {"width": 8, "height": 8, "palette": "24", "background_color": "正红"}
+            "arguments": {"width": 8, "height": 8, "palette": "24", "background_color": "正红", "preview": "pixel"}
         }),
     );
     assert_ne!(created["isError"], true, "{created}");
@@ -489,7 +489,7 @@ fn stdio_create_canvas_initial_fills_are_cells_and_responses_report_no_backgroun
     let white = process.request(
         6,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
     );
     let white_text = white["content"][0]["text"].as_str().unwrap();
     assert!(!white_text.contains("背景"), "{white_text}");
@@ -502,7 +502,7 @@ fn stdio_create_canvas_initial_fills_are_cells_and_responses_report_no_backgroun
     let empty = process.request(
         7,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel"}}),
     );
     let empty_text = empty["content"][0]["text"].as_str().unwrap();
     assert!(!empty_text.contains("背景"), "{empty_text}");
@@ -510,6 +510,470 @@ fn stdio_create_canvas_initial_fills_are_cells_and_responses_report_no_backgroun
         .unwrap()
         .to_rgba8();
     assert!(empty_img.pixels().all(|pixel| pixel.0[3] == 0));
+}
+
+/// #58 (T3): `create_canvas` without `ops` answers with the text only — no PNG
+/// is encoded at all (there is no image block) — unless a preview is asked for
+/// explicitly: `preview: "pixel"` attaches the 8x PNG, `"grid"` the labeled
+/// grid PNG of the whole new canvas, and `"none"` is text-only even when it is
+/// spelled out.
+#[test]
+fn stdio_create_canvas_without_ops_returns_text_only_and_honors_explicit_preview() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    // No ops and no preview: one text block and not a single image block.
+    let plain = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    assert_ne!(plain["isError"], true, "{plain}");
+    let blocks = plain["content"].as_array().expect("content");
+    assert_eq!(blocks.len(), 1, "text only: {plain}");
+    assert!(
+        blocks.iter().all(|block| block["type"] == "text"),
+        "{plain}"
+    );
+
+    // Explicit pixel: the 8x preview of the 8x8 canvas.
+    let pixel = process.request(
+        3,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+    );
+    response_png(&pixel);
+
+    // Explicit grid: the labeled 1px grid of the whole new canvas — two 16px
+    // cells plus three 1px lines inside the 28px/20px label margins (63x55) —
+    // and clearly not the grid-free 8x pixel preview of the same canvas.
+    let grid = process.request(
+        4,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":2,"height":2,"palette":"24","preview":"grid"}}),
+    );
+    let grid_png = tool_png(&grid);
+    let image =
+        image::load_from_memory_with_format(&grid_png, image::ImageFormat::Png).expect("valid PNG");
+    assert_eq!((image.width(), image.height()), (63, 55));
+    let pixel_same_canvas = process.request(
+        5,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":2,"height":2,"palette":"24","preview":"pixel"}}),
+    );
+    assert_ne!(
+        grid_png,
+        tool_png(&pixel_same_canvas),
+        "the grid preview must not be the plain 8x pixel preview"
+    );
+
+    // Explicit none: text only again, with no PNG encoded.
+    let none = process.request(
+        6,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":2,"height":2,"palette":"24","preview":"none"}}),
+    );
+    assert_ne!(none["isError"], true, "{none}");
+    let blocks = none["content"].as_array().expect("content");
+    assert_eq!(blocks.len(), 1, "text only: {none}");
+    assert!(blocks.iter().all(|block| block["type"] == "text"), "{none}");
+}
+
+/// #58 (T3): `create_canvas` with `ops` builds the picture in one call — the
+/// initial fill plus every op lands on the new canvas in order — and `preview`
+/// omitted defaults to `pixel` for that built picture, while an explicit
+/// `"none"` answers with the text only and the export shows the very same
+/// frame.
+#[test]
+fn stdio_create_canvas_with_ops_draws_the_picture_in_one_call() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let arguments = json!({
+        "width": 8, "height": 8, "palette": "24", "background": "empty",
+        "ops": [
+            {"type":"pixels","pixels":"0 0 纯黑 1 0 纯黑"},
+            {"type":"rect","x0":0,"y0":2,"x1":3,"y1":3,"color":"中国红","fill":true}
+        ]
+    });
+
+    // ops present and preview omitted: the default 8x pixel preview of the
+    // built picture (8x8 canvas -> 64x64).
+    let mut create_args = arguments.clone();
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":create_args}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let png = response_png(&created);
+    let image = image::load_from_memory(&png).unwrap();
+    let rgb = image.to_rgb8();
+    // The ops ran in order on top of the empty fill: two black beads on row 0
+    // and a filled red rect — while the untouched cells stay empty (空格).
+    assert_eq!(cell(&rgb, 0, 0), [0, 0, 0]);
+    assert_eq!(cell(&rgb, 1, 0), [0, 0, 0]);
+    assert_eq!(cell(&rgb, 0, 2), [0xE7, 0x00, 0x2F]);
+    assert_eq!(cell(&rgb, 3, 2), [0xE7, 0x00, 0x2F]);
+    assert_eq!(cell(&rgb, 0, 3), [0xE7, 0x00, 0x2F]);
+    assert_eq!(cell(&rgb, 3, 3), [0xE7, 0x00, 0x2F]);
+    assert_eq!(image.to_rgba8().get_pixel(16, 8).0[3], 0, "cell (2,1)");
+    assert_eq!(image.to_rgba8().get_pixel(40, 16).0[3], 0, "cell (5,2)");
+
+    // The same build with an explicit `preview: "none"` is text-only — and the
+    // exported frame is byte-for-byte the picture the default preview showed.
+    create_args["preview"] = json!("none");
+    let hidden = process.request(
+        3,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":create_args}),
+    );
+    assert_ne!(hidden["isError"], true, "{hidden}");
+    let blocks = hidden["content"].as_array().expect("content");
+    assert!(
+        blocks.iter().all(|block| block["type"] == "text"),
+        "preview none must not encode a PNG: {hidden}"
+    );
+    let saved = process.request(
+        4,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"ops-built","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&saved), png);
+}
+
+/// #58 (T3): an illegal `create_canvas` `ops` step fails the whole call — the
+/// previous canvas, its undo history and the current preview stay exactly as
+/// they were. The failure matrix covers an illegal step behind a legal one, an
+/// empty `ops` array, one step over the batch cap shared with `draw_batch` and
+/// a `pixels` batch over the shared 2 MiB budget.
+#[test]
+fn stdio_create_canvas_with_illegal_ops_keeps_the_old_canvas_and_history() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    // An existing picture with exactly one undo step.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+    );
+    let blank = response_png(&created);
+    let drawn = process.request(
+        3,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 纯黑"})),
+    );
+    let painted = response_png(&drawn);
+
+    // Step 1 is legal, step 2 is not: the whole call fails and names the
+    // failing 1-based step.
+    let rejected = process.exchange(
+        4,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{
+            "width":8,"height":8,"palette":"24","ops":[
+                {"type":"pixels","pixels":"0 0 正红"},
+                {"type":"line","x0":0,"y0":0,"x1":3,"y1":3,"color":"彩虹"}
+            ]
+        }}),
+    );
+    assert!(tool_failed(&rejected), "{rejected}");
+    let text = failure_text(&rejected);
+    assert!(text.contains("第 2 步失败"), "{text}");
+    assert!(text.contains("整批已拒绝"), "{text}");
+
+    // The same whole-call rejection for the other illegal `ops` shapes: an
+    // empty array (the schema's `minItems: 1`), 257 steps (the shared 256-step
+    // cap) and a `pixels` batch over the shared 2 MiB budget.
+    let mib = " ".repeat(1024 * 1024);
+    let over_limit: Vec<Value> = (0..257)
+        .map(|_| json!({"type":"pixels","pixels":"0 0 纯黑"}))
+        .collect();
+    let rejections: [(&str, Value, &str); 4] = [
+        (
+            "illegal step",
+            json!([
+                {"type":"pixels","pixels":"0 0 正红"},
+                {"type":"line","x0":0,"y0":0,"x1":3,"y1":3,"color":"彩虹"}
+            ]),
+            "整批已拒绝",
+        ),
+        ("empty ops", json!([]), "ops 不能为空"),
+        ("over limit", json!(over_limit), "256"),
+        (
+            "pixels budget",
+            json!([
+                {"type":"pixels","pixels":mib.clone()},
+                {"type":"pixels","pixels":mib},
+                {"type":"pixels","pixels":" "}
+            ]),
+            "2 MiB（2097152 字节）",
+        ),
+    ];
+    let mut id = 5u64;
+    for (label, ops, needle) in rejections {
+        let response = process.exchange(
+            id,
+            "tools/call",
+            json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","ops":ops}}),
+        );
+        id += 1;
+        assert!(tool_failed(&response), "{label} -> {response}");
+        let text = failure_text(&response);
+        assert!(text.contains(needle), "{label} -> {text}");
+    }
+
+    // None of the rejections touched the picture or its history: the export is
+    // still the one-bead frame and exactly one undo step is left.
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-sheet","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(tool_png(&still), painted);
+    let undone = process.request(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    id += 1;
+    assert_eq!(response_png(&undone), blank);
+    let empty = process.exchange(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #58 (T3): a successful `create_canvas` with `ops` starts at zero undo
+/// steps — the initial ops are the initial picture and cannot be undone — and
+/// the replaced canvas's history is cleared with it. Only a later drawing step
+/// becomes undoable again.
+#[test]
+fn stdio_create_canvas_with_ops_starts_with_zero_undo_steps() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    // A previous canvas carrying one recorded step.
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+    );
+    let old_drawn = process.request(
+        3,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 纯黑"})),
+    );
+    assert_ne!(old_drawn["isError"], true, "{old_drawn}");
+
+    // The one-call build replaces it: the built picture is the initial state.
+    let built = process.request(
+        4,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{
+            "width":8,"height":8,"palette":"24","preview":"pixel","ops":[
+                {"type":"pixels","pixels":"3 3 正红"}
+            ]
+        }}),
+    );
+    assert_ne!(built["isError"], true, "{built}");
+    let built_png = response_png(&built);
+
+    // Nothing is undoable: neither the initial ops nor the replaced canvas's
+    // step.
+    let no_undo = process.exchange(5, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&no_undo), "{no_undo}");
+    assert!(failure_text(&no_undo).contains("没有可撤回"), "{no_undo}");
+    let still = process.request(
+        6,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"built-sheet","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), built_png);
+
+    // A later drawing step is the first undoable one again.
+    let drawn = process.request(
+        7,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 纯黑"})),
+    );
+    let drawn_png = response_png(&drawn);
+    assert_ne!(drawn_png, built_png);
+    let undone = process.request(8, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), built_png);
+}
+
+/// #58 (T3): `draw_batch`'s `preview` picks the response picture — `pixel` (the
+/// default, identical when spelled out) is the 8x PNG, `grid` is the labeled
+/// grid PNG of the whole canvas and `none` is text-only with no PNG encoded at
+/// all. The three calls repaint the same bead, so the pictures only differ by
+/// their preview mode.
+#[test]
+fn stdio_draw_batch_preview_modes_pixel_grid_and_none() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":2,"height":2,"palette":"24","preview":"none"}}),
+    );
+    let op = json!({"type":"pixels","pixels":"0 0 纯黑"});
+
+    // Omitted preview: the 8x pixel preview of the 2x2 canvas (16x16).
+    let omitted = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[op.clone()]}}),
+    );
+    assert_ne!(omitted["isError"], true, "{omitted}");
+    let pixel_png = tool_png(&omitted);
+    let image = image::load_from_memory_with_format(&pixel_png, image::ImageFormat::Png)
+        .expect("valid PNG");
+    assert_eq!((image.width(), image.height()), (16, 16));
+
+    // Explicit `pixel`: byte-identical to the default.
+    let explicit = process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[op.clone()],"preview":"pixel"}}),
+    );
+    assert_eq!(tool_png(&explicit), pixel_png);
+
+    // Explicit `grid`: the labeled grid PNG of the whole canvas (two 16px cells
+    // plus three 1px lines inside the 28px/20px label margins) — not the
+    // grid-free pixel preview.
+    let grid = process.request(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[op.clone()],"preview":"grid"}}),
+    );
+    assert_ne!(grid["isError"], true, "{grid}");
+    let grid_png = tool_png(&grid);
+    let image =
+        image::load_from_memory_with_format(&grid_png, image::ImageFormat::Png).expect("valid PNG");
+    assert_eq!((image.width(), image.height()), (63, 55));
+    assert_ne!(grid_png, pixel_png, "grid preview must carry the grid");
+
+    // Explicit `none`: one text block and no image block at all.
+    let none = process.request(
+        6,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[op],"preview":"none"}}),
+    );
+    assert_ne!(none["isError"], true, "{none}");
+    let blocks = none["content"].as_array().expect("content");
+    assert_eq!(blocks.len(), 1, "text only: {none}");
+    assert!(blocks.iter().all(|block| block["type"] == "text"), "{none}");
+}
+
+/// #58 (T3): the success text of `create_canvas` (with `ops`) and `draw_batch`
+/// embeds the canvas summary — size, locked palette, remaining undo steps,
+/// used colors, total beads (empty cells not counted) and the `code: count`
+/// list in palette order — with no warning section while the batch produced
+/// no warnings.
+#[test]
+fn stdio_create_ops_and_draw_batch_embed_the_canvas_summary() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    // A one-call build over an empty 4x3: four beads on empty cells (the empty
+    // cells are not counted), the colors listed in the 24-palette order
+    // H7 / F5 / B5, and the initial ops leave zero undo steps.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{
+            "width":4,"height":3,"palette":"24","background":"empty","preview":"none",
+            "ops":[
+                {"type":"pixels","pixels":"0 0 中国红 1 0 纯黑 2 0 纯黑"},
+                {"type":"pixels","pixels":"3 2 碧绿"}
+            ]
+        }}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("画布 4x3，色表 24（已锁定），可撤回 0 步，已用颜色 3 种、豆子共 4 颗。"),
+        "{text}"
+    );
+    assert!(
+        text.contains("颜色计数（按色表顺序）：H7: 2、F5: 1、B5: 1"),
+        "{text}"
+    );
+    assert!(!text.contains("非阻塞警告"), "{text}");
+
+    // One `draw_batch` bead over the white 8x8: the black bead rewrites one of
+    // the 64 H2 beads, so the sheet holds 63 H2 + 1 H7 and exactly one undo
+    // step for the batch.
+    process.request(
+        3,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"none"}}),
+    );
+    let drawn = process.request(
+        4,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 纯黑"})),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("画布 8x8，色表 24（已锁定），可撤回 1 步，已用颜色 2 种、豆子共 64 颗。"),
+        "{text}"
+    );
+    assert!(
+        text.contains("颜色计数（按色表顺序）：H2: 63、H7: 1"),
+        "{text}"
+    );
+    assert!(!text.contains("非阻塞警告"), "{text}");
+}
+
+/// #58 (T3): the `create_canvas` / `draw_batch` descriptions and the server
+/// instructions document the new `ops` / `preview` parameters minimally and
+/// accurately — including the `pixel` / `grid` / `none` values — and the
+/// `create_canvas` description no longer promises a PNG in every case.
+#[test]
+fn stdio_tool_descriptions_and_instructions_document_ops_and_preview() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+
+    let create = tool(&listed, "create_canvas")["description"]
+        .as_str()
+        .expect("create_canvas description");
+    assert!(create.contains("ops"), "{create}");
+    assert!(create.contains("preview"), "{create}");
+    assert!(create.contains("pixel"), "{create}");
+    assert!(create.contains("grid"), "{create}");
+    assert!(create.contains("none"), "{create}");
+    assert!(
+        !create.contains("返回放大 8 倍后的 PNG"),
+        "a text-only answer is the default without ops now: {create}"
+    );
+
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .expect("draw_batch description");
+    assert!(batch.contains("preview"), "{batch}");
+    assert!(batch.contains("pixel"), "{batch}");
+    assert!(batch.contains("grid"), "{batch}");
+    assert!(batch.contains("none"), "{batch}");
+
+    let output_dir = tempfile::tempdir().expect("second output directory");
+    let mut fresh = Process::spawn(
+        output_dir.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output_dir.path().as_os_str(),
+        ],
+    );
+    let initialized = fresh.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "instructions-test", "version": "1"}
+        }),
+    );
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    assert!(instructions.contains("ops"), "{instructions}");
+    assert!(instructions.contains("preview"), "{instructions}");
 }
 
 /// #57: `background: empty` and `background_color` describe two different
@@ -523,7 +987,7 @@ fn stdio_create_canvas_rejects_empty_with_background_color_as_mutually_exclusive
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background_color":"正红"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background_color":"正红","preview":"pixel"}}),
     );
     let filled = response_png(&created);
 
@@ -904,7 +1368,7 @@ fn stdio_diamond_uses_center_and_half_axes() {
     process.request(
         3,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
     );
     let created = process.request(
         4,
@@ -1044,7 +1508,7 @@ fn stdio_batch_failure_keeps_a_full_undo_history_and_restores_cells() {
     let created = process.request(
         id,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
     );
     let blank = response_png(&created);
 
@@ -1493,12 +1957,14 @@ fn stdio_tool_surface_is_exactly_the_five_foundation_tools() {
                 "background",
                 "background_color",
                 "height",
+                "ops",
                 "palette",
+                "preview",
                 "width",
             ],
         ),
         ("list_colors", &["palette", "series"]),
-        ("draw_batch", &["ops"]),
+        ("draw_batch", &["ops", "preview"]),
         ("undo", &["steps"]),
         ("save_image", &["filename", "output"]),
     ];
@@ -1622,7 +2088,7 @@ fn stdio_draw_batch_accepts_eleven_ops_and_rejects_removed_op_types() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
     );
     let blank = response_png(&created);
 
@@ -1905,6 +2371,29 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert_eq!(ops["minItems"], 1, "{ops}");
     assert_eq!(ops["maxItems"], 256, "{ops}");
 
+    // #58 (T3): `create_canvas`'s optional initial `ops` shares the batch
+    // bounds (1..=256 steps), both `create_canvas` and `draw_batch` publish the
+    // `preview` enum `pixel` / `grid` / `none` with a Chinese field
+    // description, and the strict field sets stay `additionalProperties: false`.
+    let create_ops = &create["properties"]["ops"];
+    assert_eq!(create_ops["minItems"], 1, "{create_ops}");
+    assert_eq!(create_ops["maxItems"], 256, "{create_ops}");
+    for name in ["create_canvas", "draw_batch"] {
+        let input = &tool(&listed, name)["inputSchema"];
+        let preview = &input["properties"]["preview"];
+        assert_eq!(preview["type"], "string", "{name}: {preview}");
+        assert_eq!(
+            preview["enum"],
+            json!(["pixel", "grid", "none"]),
+            "{name}: {preview}"
+        );
+        assert!(
+            has_chinese(preview["description"].as_str().unwrap_or_default()),
+            "{name}: {preview}"
+        );
+        assert_eq!(input["additionalProperties"], false, "{name}: {input}");
+    }
+
     let steps = &tool(&listed, "undo")["inputSchema"]["properties"]["steps"];
     assert_eq!(steps["minimum"], 1, "{steps}");
 
@@ -2074,7 +2563,7 @@ fn stdio_tool_requests_reject_unknown_fields_without_touching_the_canvas() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
     );
     let blank = response_png(&created);
     let drawn = process.request(
@@ -2153,7 +2642,7 @@ fn stdio_batch_ops_reject_unknown_fields_without_touching_the_canvas() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
     );
     let blank = response_png(&created);
     let drawn = process.request(
@@ -2448,7 +2937,7 @@ fn stdio_curve_point_cap_rejects_paths_over_1024_points() {
     let created = process.request(
         3,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
     );
     let blank = response_png(&created);
     let drawn = process.request(
@@ -2516,7 +3005,7 @@ fn stdio_batch_pixels_budget_rejects_aggregate_bytes_and_stamps() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
     );
     let blank = response_png(&created);
     let drawn = process.request(
@@ -2589,7 +3078,7 @@ fn stdio_undo_rejects_zero_steps_without_reverting_anything() {
     let created = process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
     );
     let blank = response_png(&created);
     let first = response_png(&process.request(
@@ -2829,7 +3318,7 @@ fn stdio_replace_color_keeps_history_and_composes_inside_batches() {
     let blank = response_png(&process.request(
         2,
         "tools/call",
-        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
     ));
     let painted = response_png(&process.request(
         3,
