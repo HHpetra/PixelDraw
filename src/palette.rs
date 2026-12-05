@@ -485,6 +485,102 @@ pub fn format_list(mode: PaletteMode, series: Option<&str>) -> Result<String, St
     Ok(out)
 }
 
+/// Parse one `match_colors` target color into its `[r, g, b]` bytes.
+///
+/// The input is an optional `#` followed by exactly six ASCII hex digits after
+/// surrounding whitespace is ignored, in any letter case. The three bytes are
+/// the normalized form the answer echoes as an uppercase `#RRGGBB`. Everything
+/// else is rejected with a reason naming what is wrong: the 3-digit shorthand,
+/// an 8-digit value carrying alpha, a wrong digit count, an illegal character
+/// and the empty string each report their own clause, so an aggregated
+/// `match_colors` error can quote them per item.
+pub fn parse_hex_color(input: &str) -> Result<[u8; 3], String> {
+    let trimmed = input.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if digits.is_empty() {
+        return Err("空字符串不是合法色值，请提供 6 位十六进制色值（可带 #）。".to_string());
+    }
+    if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(
+            "含非法字符，请只用 ASCII 十六进制数字 0-9、A-F（大小写混写均可）。".to_string(),
+        );
+    }
+    match digits.len() {
+        6 => {
+            let mut rgb = [0u8; 3];
+            for (index, byte) in rgb.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&digits[index * 2..index * 2 + 2], 16)
+                    .map_err(|_| "含非法字符，请只用 ASCII 十六进制数字 0-9、A-F。".to_string())?;
+            }
+            Ok(rgb)
+        }
+        3 => Err("不支持 3 位简写，请展开为 6 位十六进制（如 #FF8800）。".to_string()),
+        8 => Err("不支持 8 位含透明度色值，请去掉透明度、只留 6 位。".to_string()),
+        len => Err(format!(
+            "长度不对（去掉 # 后 {len} 位），请提供 6 位十六进制色值（可带 #，忽略首尾空白）。"
+        )),
+    }
+}
+
+/// Oklab coordinates `(L, a, b)` of one sRGB color — Björn Ottosson's standard
+/// transform in pure `f64`: the sRGB bytes normalize to `[0.0, 1.0]` and go
+/// through the piecewise linear-RGB transfer, the 3×3 matrix to `l, m, s`, the
+/// cube roots and the 3×3 matrix to `(L, a, b)`.
+fn oklab(rgb: [u8; 3]) -> [f64; 3] {
+    let mut linear = [0.0; 3];
+    for (channel, byte) in linear.iter_mut().zip(rgb) {
+        let c = f64::from(byte) / 255.0;
+        *channel = if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        };
+    }
+    let [r, g, b] = linear;
+    let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
+    let m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
+    let s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b;
+    let (l, m, s) = (l.cbrt(), m.cbrt(), s.cbrt());
+    [
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    ]
+}
+
+/// Perceptual color difference `Δ`: the Euclidean distance of two sRGB colors
+/// in Oklab. `0.0` is an exact hit and smaller is closer.
+fn oklab_delta(left: [u8; 3], right: [u8; 3]) -> f64 {
+    let [l1, a1, b1] = oklab(left);
+    let [l2, a2, b2] = oklab(right);
+    ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt()
+}
+
+/// The `top_k` nearest palette candidates for one target color, each as
+/// `(palette index, entry, Δ)`, closest first.
+///
+/// The lookup never leaves `palette`: a candidate is always an entry of the
+/// palette the call was given (the palette locked at canvas creation time for
+/// `match_colors`). The sort key is `(Δ, palette index)` with
+/// [`f64::total_cmp`], so two candidates at exactly the same distance keep the
+/// palette's existing order and the same input always answers with the same
+/// sequence. A `top_k` above the palette length truncates to the palette
+/// length.
+pub fn nearest_colors(
+    palette: &[Color],
+    target: [u8; 3],
+    top_k: usize,
+) -> Vec<(usize, &Color, f64)> {
+    let mut ranked: Vec<(usize, &Color, f64)> = palette
+        .iter()
+        .enumerate()
+        .map(|(index, color)| (index, color, oklab_delta(target, color.rgb)))
+        .collect();
+    ranked.sort_by(|left, right| left.2.total_cmp(&right.2).then(left.0.cmp(&right.0)));
+    ranked.truncate(top_k);
+    ranked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,5 +1018,178 @@ mod tests {
         assert!(list_24.contains("24 色模式"));
         assert!(list_24.contains("中国红 F5"));
         assert!(list_24.contains("雪白 H2"));
+    }
+
+    /// #55 / #73 (T1): a `match_colors` target color is an optional `#` plus
+    /// exactly six ASCII hex digits after ignoring surrounding whitespace, in
+    /// any letter case; the parse normalizes to the three bytes the answer
+    /// echoes as an uppercase `#RRGGBB`.
+    #[test]
+    fn hex_color_parsing_accepts_optional_hash_case_and_whitespace() {
+        assert_eq!(parse_hex_color("#FEFFFF"), Ok([0xFE, 0xFF, 0xFF]));
+        assert_eq!(parse_hex_color("feffff"), Ok([0xFE, 0xFF, 0xFF]));
+        assert_eq!(parse_hex_color(" #fF8800 "), Ok([0xFF, 0x88, 0x00]));
+        assert_eq!(parse_hex_color("\tFF8800\r\n"), Ok([0xFF, 0x88, 0x00]));
+        assert_eq!(parse_hex_color("000000"), Ok([0, 0, 0]));
+    }
+
+    /// #55 / #73 (T1): the 3-digit shorthand, an 8-digit value with alpha, any
+    /// illegal character, the wrong digit count and the empty string are all
+    /// rejected, and every reason names what is wrong so the aggregated
+    /// `match_colors` error can quote it.
+    #[test]
+    fn hex_color_parsing_rejects_shorthand_alpha_illegal_and_empty() {
+        for (input, reason) in [
+            ("#fff", "3 位简写"),
+            ("FFF", "3 位简写"),
+            ("FF880011", "8 位"),
+            ("#ff880011", "8 位"),
+            ("#ff880x", "非法字符"),
+            ("red", "非法字符"),
+            ("#FF 8800", "非法字符"),
+            ("##FF0000", "非法字符"),
+            ("#FF880", "长度"),
+            ("FF88", "长度"),
+            ("", "空字符串"),
+            ("   ", "空字符串"),
+        ] {
+            let err = parse_hex_color(input).unwrap_err();
+            assert!(
+                err.contains(reason),
+                "{input:?} must report {reason}: {err}"
+            );
+        }
+    }
+
+    /// #55 / #73 (T1): an exact palette hex matches its own bead first at
+    /// Δ=0.000 — `#FEFFFF` is 雪白 H2 and `#000000` is 纯黑 H7 in the 221 table.
+    #[test]
+    fn nearest_colors_hits_an_exact_bead_at_delta_zero() {
+        let white = nearest_colors(COLORS_221, [0xFE, 0xFF, 0xFF], 3);
+        assert_eq!(white[0].1.name, "雪白");
+        assert_eq!(white[0].1.code, "H2");
+        assert_eq!(white[0].2, 0.0);
+        assert_eq!(COLORS_221[white[0].0].code, "H2");
+        let black = nearest_colors(COLORS_221, [0, 0, 0], 3);
+        assert_eq!(black[0].1.name, "纯黑");
+        assert_eq!(black[0].1.code, "H7");
+        assert_eq!(black[0].2, 0.0);
+    }
+
+    /// #55 / #73 (T1): the ranking is perceptual — pure red lands on the red
+    /// beads (never a green or a blue), and a light warm gray separates the
+    /// warm beads from the cool grays instead of mixing them by raw RGB. The
+    /// pinned red order is hand-checked against an independent Oklab
+    /// computation over the built-in 221-color table: 大红 F4 (#FC283C), 正红 F2
+    /// (#FC3D46), 火红 F3 (#F74941) are the three nearest reds to #FF0000.
+    #[test]
+    fn nearest_colors_ranks_perceptually_close_beads_first() {
+        let red = nearest_colors(COLORS_221, [0xFF, 0x00, 0x00], 3);
+        let codes: Vec<&str> = red.iter().map(|(_, color, _)| color.code).collect();
+        assert_eq!(codes, ["F4", "F2", "F3"], "{red:?}");
+        assert!(
+            red.iter().all(|(_, color, _)| color.name.contains("红")),
+            "{red:?}"
+        );
+
+        // #EDE3D2 is a light warm gray: 米白 H13, 暖灰 H10 and 暖白 H19 all
+        // rank ahead of 冷灰 H17, 青灰 H14 and 蓝灰 H11, in that order.
+        let ranked = nearest_colors(COLORS_221, [0xED, 0xE3, 0xD2], COLORS_221.len());
+        let position = |code: &str| {
+            ranked
+                .iter()
+                .position(|(_, color, _)| color.code == code)
+                .unwrap_or_else(|| panic!("{code} missing from the warm-gray ranking"))
+        };
+        assert!(
+            position("H13") < position("H10")
+                && position("H10") < position("H19")
+                && position("H19") < position("H17")
+                && position("H17") < position("H14")
+                && position("H14") < position("H11"),
+            "warm and cool grays are not separated: {ranked:?}"
+        );
+    }
+
+    /// #55 / #73 (T1): two candidates at exactly the same distance keep the
+    /// palette's existing order — the sort key is (Δ, palette index) — and
+    /// repeated calls answer with the byte-identical sequence. The synthetic
+    /// three-entry table carries one bead twice; the real 221 table has no
+    /// duplicate hex, so only a synthetic table produces an exactly equal
+    /// distance.
+    #[test]
+    fn equal_deltas_keep_the_palette_order() {
+        let palette = [
+            Color {
+                name: "甲",
+                code: "T1",
+                rgb: [0x10, 0x20, 0x30],
+            },
+            Color {
+                name: "乙",
+                code: "T2",
+                rgb: [0xAA, 0xBB, 0xCC],
+            },
+            Color {
+                name: "丙",
+                code: "T3",
+                rgb: [0x10, 0x20, 0x30],
+            },
+        ];
+        for _ in 0..3 {
+            let hits = nearest_colors(&palette, [0x10, 0x20, 0x30], 3);
+            let order: Vec<(usize, &str)> = hits
+                .iter()
+                .map(|(index, color, _)| (*index, color.code))
+                .collect();
+            assert_eq!(order, [(0, "T1"), (2, "T3"), (1, "T2")], "{hits:?}");
+            assert_eq!(hits[0].2, 0.0);
+            assert_eq!(hits[1].2, 0.0);
+        }
+    }
+
+    /// #55 / #73 (T1): the 24 / 144 / 221 tables never leak into each other —
+    /// 纯白 H1 is 221-only, so `#FDFBFF` matches H1 at Δ=0 in the 221 table
+    /// while the 24 and 144 answers stay inside their own table and lead with
+    /// 雪白 H2.
+    #[test]
+    fn nearest_colors_stays_inside_the_subset_palette() {
+        let target = [0xFD, 0xFB, 0xFF];
+        let full = nearest_colors(COLORS_221, target, 3);
+        assert_eq!(full[0].1.code, "H1");
+        assert_eq!(full[0].2, 0.0);
+        for subset in [COLORS_24, COLORS_144] {
+            let hits = nearest_colors(subset, target, 3);
+            assert_eq!(hits[0].1.code, "H2", "{:?}", subset);
+            for (index, color, _) in &hits {
+                assert_eq!(
+                    subset[*index].code, color.code,
+                    "{:?} answered a bead outside the subset",
+                    subset
+                );
+                assert_ne!(color.code, "H1", "{:?} leaked H1", subset);
+            }
+        }
+    }
+
+    /// #55 / #73 (T1): `top_k` above the palette length truncates to the
+    /// palette length — the tool's 1..=10 range can never exceed the 24 table,
+    /// so the clamp is observable on a short table.
+    #[test]
+    fn nearest_colors_clamps_top_k_to_the_palette_length() {
+        let palette = [
+            Color {
+                name: "甲",
+                code: "T1",
+                rgb: [0, 0, 0],
+            },
+            Color {
+                name: "乙",
+                code: "T2",
+                rgb: [1, 2, 3],
+            },
+        ];
+        assert_eq!(nearest_colors(&palette, [0, 0, 0], 10).len(), 2);
+        assert_eq!(nearest_colors(COLORS_24, [0, 0, 0], 10).len(), 10);
     }
 }

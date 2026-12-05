@@ -17,10 +17,11 @@ use crate::export::{
 use crate::palette::{self, PaletteMode};
 use crate::pattern;
 use crate::schema::{
-    Background, CreateCanvasRequest, DrawBatchRequest, DrawCircleRequest, DrawCurveRequest,
-    DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawOp, DrawPixelsRequest,
-    DrawRectRequest, DrawTriangleRequest, ExportOutput, FloodFillRequest, GridRequest,
-    ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, MirrorRequest, OutlineRequest,
+    Background, CreateCanvasRequest, DEFAULT_MATCH_TOP_K, DrawBatchRequest, DrawCircleRequest,
+    DrawCurveRequest, DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawOp,
+    DrawPixelsRequest, DrawRectRequest, DrawTriangleRequest, ExportOutput, FloodFillRequest,
+    GridRequest, ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, MAX_MATCH_COLORS,
+    MAX_MATCH_TOP_K, MIN_MATCH_TOP_K, MatchColorsRequest, MirrorRequest, OutlineRequest,
     PolygonRequest, PreparedOp, PreviewMode, RegionRequest, ReplaceColorRequest, ReturnPreview,
     RoundedRectRequest, SaveImageRequest, SpriteRequest, SymmetryRequest, UndoRequest,
     check_grid_budget, check_sprites, check_symmetry_depth, expanded_op_count, parse_batch_pixels,
@@ -45,7 +46,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "创建指定尺寸的像素图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明，不计豆数）。可选 background_color 为当前色表的中文名或 MARD 色号：整张铺该色豆；省略时与只传 background 相同。background 为 empty 时不能同时传 background_color。宽和高必须在 1 到 128 之间。(0,0) 为左上角。palette 为色表模式：\"24\"、\"144\" 或 \"221\"，默认 \"221\"。色表在创建时锁定，绘制中途不可更改；要换色表请重新 create_canvas（会覆盖当前图纸）。颜色非法时不创建、不覆盖已有图纸。可选 ops 携带初始绘制（与 draw_batch 的 ops 同构、含 grid 字符点阵、sprite 模板摆放、polygon 多边形、rounded_rect 圆角矩形、mirror 镜像复制、outline 自动外轮廓与 symmetry 对称绘制作用域在内的 18 种操作，1 到 1024 步、按顺序原子执行；任一步非法则整次失败，不覆盖已有图纸与历史），成功后初始 ops 就是初始画面、undo 从 0 步开始。curve 用 points 画曲线（2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点）：可选 fill=true 把采样折线首尾闭合后按格心奇偶规则填充内部（闭合填充至少需要 3 个路径点），填充忽略 brush，填充结果含采样轮廓经过的全部格子、防极细花瓣与尖端丢格，color 可用 - 清为空格（不是 H2 白豆）。polygon 用 points（3 到 1024 个 [x, y] 顶点，末点到首点自动闭合）画任意多边形：fill=true 按格心奇偶规则填充内部、fill=false 沿顶点连线首尾闭合描边（描边可用 brush），color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称，fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush），color 可用 - 清为空格（不是 H2 白豆）。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 取 horizontal（沿垂直中轴左右镜像复制）或 vertical（沿水平中轴上下镜像复制）；center 为 0.5 的整数倍中轴（如 15.0 或 15.5），省略默认几何中心 (width-1)/2.0 / (height-1)/2.0、奇偶宽高都对齐；可选源区域 x0/y0/x1/y1 必须 4 个全给或全省略（省略时取 sx <= floor(center) 的左半或上半画布为源）；skip_empty 默认 true 不拿源空格覆盖目标已有格子。outline 自动外轮廓描边：connectivity 取 4（默认）或 8，background 指定视为外部底色的格（默认 - 空格，白豆底传 H2），对等于 background 且紧邻主体的格子改写为 color，操作前快照只包 1 格宽、绝不连锁蔓延；color 可用 - 清为空格（不是 H2 白豆）。symmetry 对称绘制作用域：ops 为非空子操作数组（元素与 draw_batch 的 ops 同构，可再嵌 symmetry 但嵌套不超过 2 层），子操作按顺序执行、每步完成后立即同步——作用域内每个被写入的格子（含用 - 清为空格（不是 H2 白豆）的清除写入）都自动同步写到对称位置，grid/sprite/polygon/rounded_rect/curve/mirror/outline/pixels 等任何子操作都自动获得对称语义。axis 取 x（沿垂直中轴左右对称，写入格 (gx,gy) 同步到 (cx2-gx, gy)）、y（沿水平中轴上下对称，同步到 (gx, cy2-gy)）或 both（同时两个方向、四个象限），忽略首尾空白、大小写不敏感；center_x/center_y 为 0.5 的整数倍中轴（如 15.0 或 15.5），省略默认几何中心 (width-1)/2.0 与 (height-1)/2.0、奇偶宽高都对齐，设 cx2=round(center_x*2)、cy2=round(center_y*2)；越出画布的对称格自动裁剪，落在中轴上的格子只写一次；展开后的子操作计入整批 1024 步上限与 pixels/grid 预算，整批只记一步 undo。可选 preview 取 pixel（8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）；带 ops 时省略默认 pixel，未传 ops 且省略时只返回文本。创建后用 draw_batch 作画，画错可用 undo 撤回；带 ops 的成功文本内含画布摘要。sprites 可带请求级局部模板：字典为模板名（非空、按原样精确匹配）→ {legend, rows}，最多 64 个，与 grid 共用字符解析（每行剔除 ASCII 空白、严格等宽、. 跳过不覆盖、- 清为空格（不是 H2 白豆））；legend 把单字符映射到规范化色号或 -（- 清为空格，不是 H2 白豆），不得重定义 .、- 或空白字符，grid op 以 (x, y) 为左上角摆放、可选 scale 1..=8 逐格放大、flip_x/flip_y 先于 scale 做左右/上下翻转。sprite op 用 name 引用模板、以 (x, y) 为左上角摆放，变换顺序固定：先 rotate（顺时针 0/90/180/270），再 flip_x/flip_y（作用于旋转后的矩阵），最后按 scale 1..=8 逐格铺成实心方块并裁剪；op 的 legend 为局部覆盖表，与模板同名键合并、op 侧优先。模板只在当次 create_canvas / draw_batch 调用内有效，不写入画布状态、不跨调用保留（下一次调用引用上次的模板名会报错），未被引用的模板同样校验格式与颜色。sprite 与 grid 共享预算：单个模板展开前（行数×列数）不超过 16384 格，单批所有 grid 与 sprite 摆放的非跳过单元（非 . 字符）总数不超过 65536（每次 sprite 摆放按模板的非跳过单元数计，展开前、不含 scale 放大），超出时执行前整批拒绝。",
+        description = "创建指定尺寸的像素图纸并锁定色表：宽和高为 1 到 128 的像素数，(0,0) 为左上角。palette 为 \"24\"、\"144\" 或 \"221\"（默认 \"221\"），色表创建时锁定、绘制中途不可更改，要换色表请重新 create_canvas 覆盖当前图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明、不计豆数）；background_color 为当前色表的中文名或 MARD 色号，整张铺该色豆，与 background 为 empty 互斥；颜色非法时不创建、不覆盖已有图纸。可选 ops 携带首轮绘制、可选 sprites 传入请求级模板：与 draw_batch 的 ops/sprites 同构（含 grid、sprite、polygon、rounded_rect、curve、mirror、outline、symmetry 在内的 18 种操作，契约见 draw_batch 描述与各操作 Schema），1 到 1024 步按顺序原子执行，任一步非法整次失败、不覆盖已有图纸与历史；初始 ops 就是初始画面、undo 从 0 步开始。可选 preview 取 pixel（8 倍 PNG）/grid（带 1px 细网格线与外围 0 基坐标标注）/none（只回文本）：带 ops 时省略默认 pixel，未传 ops 且省略只回文本；带 ops 时成功文本内含画布摘要。",
         annotations(
             title = "新建像素图纸",
             read_only_hint = false,
@@ -174,7 +175,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "列出可用颜色（中文名、MARD 色号与 #RRGGBB 色值，每行为「中文名 色号 #RRGGBB」）。已创建图纸时列出该图纸锁定的色表；未创建时可传 palette（\"24\"、\"144\" 或 \"221\"），默认 221。可选 series 只列出一个 MARD 色系，合法值为 A、B、C、D、E、F、G、H、M（忽略首尾空白、大小写不敏感），非法值（如 Z、空串）返回工具错误并列出合法色系。",
+        description = "列出可用颜色，每行为「中文名 色号 #RRGGBB」。已创建图纸时列出该图纸锁定的色表；未创建时可传 palette（\"24\"、\"144\" 或 \"221\"，默认 \"221\"）。可选 series 只列出一个 MARD 色系，合法值为 A、B、C、D、E、F、G、H、M（忽略首尾空白、大小写不敏感），非法值返回工具错误并列出合法色系。",
         annotations(
             title = "查询色表",
             read_only_hint = true,
@@ -187,17 +188,9 @@ impl PixelDraw {
         &self,
         Parameters(ListColorsRequest { palette, series }): Parameters<ListColorsRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let (mode, locked) = {
-            let guard = self.lock_canvas();
-            match guard.as_ref() {
-                Some(canvas) => (canvas.mode(), true),
-                None => match PaletteMode::parse(palette.as_deref()) {
-                    Ok(mode) => (mode, false),
-                    Err(err) => {
-                        return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
-                    }
-                },
-            }
+        let (mode, locked) = match self.read_only_palette(palette.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         };
         let mut text = match palette::format_list(mode, series.as_deref()) {
             Ok(text) => text,
@@ -212,7 +205,98 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "撤回最近的绘制步骤。每次成功的 draw_batch 调用记为一步；create_canvas 会清空历史且不可撤回。undo 历史最多保留 16 步，撤回后无法再恢复，请确认画错再撤回。可选 steps 指定一次撤回几步，必须是大于等于 1 的整数，默认 1。返回撤回后的 8 倍预览图。",
+        description = "感知色差匹配：给一批十六进制目标色，按 Oklab 感知色差 Δ 在当前色表中由近到远给出最接近的 MARD 色号、中文名、真实 #RRGGBB 与 Δ。colors 为 1 到 64 个十六进制色值：可带 #、忽略首尾空白、6 位 ASCII 十六进制、大小写混写；拒绝 3 位简写、8 位含透明度、非法字符与空字符串，多个非法项一次聚合报错（带 1 基序号与原值，最多列前 10 条）。每个输入色一行，Δ=0.000 为精确命中、越小越接近。可选 palette 为 \"24\"、\"144\" 或 \"221\"（默认 \"221\"），未创建图纸时生效；已有图纸时忽略并按画布锁定的色表匹配，首行注明已锁定。可选 top_k 为每个输入色的候选数，1 到 10、默认 3，超过色表长度时截断，0 或超范围整次拒绝。等距候选按色表既有顺序稳定排序。纯只读，不改画布与 undo 历史。",
+        annotations(
+            title = "感知色差匹配",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn match_colors(
+        &self,
+        Parameters(MatchColorsRequest {
+            colors,
+            palette,
+            top_k,
+        }): Parameters<MatchColorsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let top_k = match top_k {
+            None => DEFAULT_MATCH_TOP_K,
+            Some(value) if (MIN_MATCH_TOP_K..=MAX_MATCH_TOP_K).contains(&value) => value as usize,
+            Some(value) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "top_k 必须是 {MIN_MATCH_TOP_K} 到 {MAX_MATCH_TOP_K} 的整数，当前为 {value}。"
+                ))]));
+            }
+        };
+        if colors.is_empty() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "colors 不能为空：请提供 1 到 {MAX_MATCH_COLORS} 个十六进制色值。"
+            ))]));
+        }
+        if colors.len() > MAX_MATCH_COLORS {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "colors 最多 {MAX_MATCH_COLORS} 个色值，当前 {} 个。",
+                colors.len()
+            ))]));
+        }
+        let mut parsed = Vec::with_capacity(colors.len());
+        let mut invalid: Vec<(usize, &str, String)> = Vec::new();
+        for (position, raw) in colors.iter().enumerate() {
+            match palette::parse_hex_color(raw) {
+                Ok(rgb) => parsed.push(rgb),
+                Err(reason) => invalid.push((position + 1, raw.as_str(), reason)),
+            }
+        }
+        if !invalid.is_empty() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                aggregated_hex_errors(&invalid),
+            )]));
+        }
+        // The palette is the one locked at canvas creation time; without a
+        // canvas the request picks the table exactly like `list_colors` does.
+        let (mode, locked) = match self.read_only_palette(palette.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        };
+        let mut text = if locked {
+            format!(
+                "当前图纸已锁定 {} 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：",
+                mode.as_str()
+            )
+        } else {
+            format!(
+                "{} 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：",
+                mode.as_str()
+            )
+        };
+        for rgb in parsed {
+            let candidates: Vec<String> = palette::nearest_colors(mode.colors(), rgb, top_k)
+                .into_iter()
+                .map(|(_, color, delta)| {
+                    format!(
+                        "{} {} {} (Δ={delta:.3})",
+                        color.name,
+                        color.code,
+                        color.hex()
+                    )
+                })
+                .collect();
+            text.push_str(&format!(
+                "\n#{:02X}{:02X}{:02X} -> {}",
+                rgb[0],
+                rgb[1],
+                rgb[2],
+                candidates.join(" | ")
+            ));
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+
+    #[tool(
+        description = "撤回最近的绘制步骤：每次成功的 draw_batch 记 1 步，create_canvas 清空历史且不可撤回；undo 历史最多保留 16 步，撤回后无法再恢复。可选 steps 为一次撤回的步数，必须是大于等于 1 的整数、默认 1。返回撤回后的 8 倍预览图。",
         annotations(
             title = "撤回绘制步骤",
             read_only_hint = false,
@@ -273,7 +357,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "批量绘制：多笔有序操作一次提交、原子执行，只返回最终一张预览。适合多笔绘制：需要多笔时一次画完，避免拆成多次调用打乱顺序。ops 数组按顺序执行，每项用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry（字段见各操作的 Schema 说明；grid 为字符点阵操作，与 preview 的 grid 网格预览模式互不相干）。任一步非法则整批拒绝且画布不变；成功时整批只记一次 undo。执行前预校验并聚合报错：一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。可选 preview 取 pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。成功文本内含画布摘要：宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数（空格不计）与按色表顺序的 code: count 列表。最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点；单个 grid 展开前（行数×列数）不超过 16384 格、单批所有 grid 与 sprite 摆放的非跳过单元（非 . 字符）总数不超过 65536（每次 sprite 摆放按模板的非跳过单元数计，展开前、不含 scale 放大），超出时执行前整批拒绝。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号，用 - 清为空格，不是 H2 白豆）；大面积再用图元。矩形、圆角矩形、三角形、圆、椭圆、菱形、polygon 与 curve（curve 默认 false）用 fill=true|false 区分填充/描边；直线、曲线与描边用 brush=1|2|4|8 控制线宽（向右下扩展 N×N，坐标不必对齐网格），填充与 flood_fill 忽略 brush；pixels 的粗笔刷同样从落点向右下涂满 N×N 并裁剪到画布，不要求网格对齐。9 个图元 line/rect/rounded_rect/triangle/circle/ellipse/diamond/curve/polygon 的 color 可用 - 挖空为空格（不是 H2 白豆）。它们的坐标（curve 的全部路径点与 polygon 的全部顶点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。circle 用左上角 (x, y) 与直径 diameter；ellipse 用左上角 (x, y)、宽 width、高 height；diamond 用左上角 (x, y) 与外接矩形宽 width、高 height（三者的尺寸均为 ≥1 的整数，超过 512 按 512；ellipse 宽高相等时与同直径的圆逐格相同；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形。curve 用 points 画曲线：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条（最多 1024 个路径点）；可选 fill=true 把采样折线首尾闭合后按格心奇偶规则填充内部（闭合填充至少需要 3 个路径点），填充忽略 brush，填充结果含采样轮廓经过的全部格子、防极细花瓣与尖端丢格，color 可用 - 清为空格（不是 H2 白豆）。grid 用多行字符点阵一次画出图案（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到当前色表的规范化色号或 -；- 清为空格（不是 H2 白豆），. 固定跳过不覆盖已有格子；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行剔除后的列数必须一致，空行、行宽不一致或未知字符会报错并指明 1 基行列位置。x、y 为左上角（有界有符号整数 -128..=256，负坐标与右下越界自动裁剪出贴边图形）；可选 scale 为 1 到 8 的逐格放大倍数（默认 1，每格铺成 scale×scale 实心方块），可选 flip_x、flip_y 先于 scale 做左右/上下翻转；legend 的键必须恰好单个字符，不得重定义 .、- 或空白字符。polygon 用 points（3 到 1024 个 [x, y] 顶点，末点到首点自动闭合，顶点坐标同为有界有符号整数 -128..=256）画任意多边形：fill=true 在垂直包围盒内按格心 (x+0.5, y+0.5) 做确定性奇偶（even-odd）扫描线填充，水平边、重复顶点与首尾闭合边都不会重复计数；fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边，退化共线多边形也可正确画出，描边用 brush=1|2|4|8 向右下扩展 N×N 并裁剪、填充忽略 brush；polygon 的 color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）；rounded_rect 的 color 可用 - 清为空格（不是 H2 白豆）。flood_fill 从种子点四连通替换同色号区域，color 可用 - 清为空格（不是 H2 白豆）。replace_color 换色有两种互斥写法：from 与 to 成对给定（把 from 的格子全部改写为 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -（- 清为空格，不是 H2 白豆），单遍原子替换、A→B 与 B→C 不串色，多个键解析为同一源却映射不同新值按冲突拒绝）；可选含端点区域 x0/y0/x1/y1（4 个坐标全给或全省略，反序归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 二选一），源区域端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空时产生非阻塞警告且不改画布。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 取 horizontal（沿垂直中轴左右镜像复制）或 vertical（沿水平中轴上下镜像复制），忽略首尾空白、大小写不敏感；center 为 0.5 的整数倍中轴（如 15.0 或 15.5），省略默认几何中心 (width-1)/2.0 / (height-1)/2.0、奇偶宽高都对齐，设 center2=round(center*2) 后源格 (sx,sy) 映射到 (center2-sx, sy) 或 (sx, center2-sy)、越出画布裁剪；可选源区域 x0/y0/x1/y1 必须 4 个全给或全省略（含端点、反序归一化、端点越界整次拒绝），省略取 sx <= floor(center) 的左半或上半；skip_empty 默认 true 不拿源空格覆盖目标已有格子、false 目标整块覆盖，源与目标重叠时先快照源区域再写目标；结果无变化不写画布、不记 undo，镜像目标全裁出画布时按全裁空警告提示。outline 自动外轮廓描边：connectivity 取 4（默认）或 8（含对角），background 指定视为外部底色的格目标（默认 - 空格，白豆底传 H2）；对扫描范围（可选区域 x0/y0/x1/y1 全给或全省略，省略整图）内等于 background 且 4/8 邻域内至少 1 格不等于 background 的格子改写为 color，操作前快照只包 1 格宽、绝不连锁蔓延（区域外的主体也算邻居）；color 与 background 相同或 0 格改写时不写画布、不记 undo；color 可用 - 清为空格（不是 H2 白豆）。symmetry 对称绘制作用域：ops 为非空子操作数组（元素与本清单同构，可再嵌 symmetry 但嵌套不超过 2 层），子操作按顺序执行、每步完成后立即同步——作用域内每个被写入的格子（含用 - 清为空格（不是 H2 白豆）的清除写入）都自动同步写到对称位置，grid/sprite/polygon/rounded_rect/curve/mirror/outline/pixels 等任何子操作都自动获得对称语义。axis 取 x（沿垂直中轴左右对称，写入格 (gx,gy) 同步到 (cx2-gx, gy)）、y（沿水平中轴上下对称，同步到 (gx, cy2-gy)）或 both（同时两个方向、四个象限），忽略首尾空白、大小写不敏感；center_x/center_y 为 0.5 的整数倍中轴（如 15.0 或 15.5），省略默认几何中心 (width-1)/2.0 与 (height-1)/2.0、奇偶宽高都对齐，设 cx2=round(center_x*2)、cy2=round(center_y*2)；越出画布的对称格自动裁剪，落在中轴上的格子只写一次；展开后的子操作计入整批 1024 步上限与 pixels/grid 预算，整批只记一步 undo。颜色用当前色表的中文名或 MARD 色号；完整色表调用 list_colors。严格拒绝未知字段。sprites 可带请求级局部模板：字典为模板名（非空、按原样精确匹配）→ {legend, rows}，最多 64 个，与 grid 共用字符解析（每行剔除 ASCII 空白、严格等宽、. 跳过不覆盖、- 清为空格（不是 H2 白豆））；legend 把单字符映射到规范化色号或 -（- 清为空格，不是 H2 白豆），不得重定义 .、- 或空白字符，grid op 以 (x, y) 为左上角摆放、可选 scale 1..=8 逐格放大、flip_x/flip_y 先于 scale 做左右/上下翻转。sprite op 用 name 引用模板、以 (x, y) 为左上角摆放，变换顺序固定：先 rotate（顺时针 0/90/180/270），再 flip_x/flip_y（作用于旋转后的矩阵），最后按 scale 1..=8 逐格铺成实心方块并裁剪；op 的 legend 为局部覆盖表，与模板同名键合并、op 侧优先。模板只在当次 create_canvas / draw_batch 调用内有效，不写入画布状态、不跨调用保留（下一次调用引用上次的模板名会报错），未被引用的模板同样校验格式与颜色。sprite 与 grid 共享预算：单个模板展开前（行数×列数）不超过 16384 格，单批所有 grid 与 sprite 摆放的非跳过单元（非 . 字符）总数不超过 65536（每次 sprite 摆放按模板的非跳过单元数计，展开前、不含 scale 放大），超出时执行前整批拒绝。",
+        description = "批量绘制：多笔合并进一次提交、按顺序原子执行、只回最终结果，不要拆成多次调用、不要并行调用绘制工具。ops 每项以 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry（字段契约见各操作 Schema；grid 是字符点阵操作，与 preview 的 grid 网格预览互不相干）。任一步非法（含颜色非法）整批拒绝、画布不变，成功整批记 1 步 undo。执行前预校验并聚合报错：最多列前 10 条带步骤序号的错误（更多时文末注明总数），未知色号附最接近的候选。上限：最多 1024 步（symmetry 子操作按展开计数、嵌套不超过 2 层）；pixels 累计原始字节不超过 2 MiB（2097152 字节）、总落点数不超过 65536；curve 的 points 最多 1024 个路径点；单个 grid 展开前不超过 16384 格，grid 与 sprite 摆放的非跳过单元（非 . 字符，展开前、不含 scale 放大）合计不超过 65536；超出一律执行前整批拒绝。可选 preview 取 pixel（默认，8 倍 PNG）/grid（带 1px 细网格线与外围 0 基坐标标注）/none（只回文本）；成功文本内含画布摘要（宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数与 code: count 列表）。几何图元 line/rect/rounded_rect/triangle/circle/ellipse/diamond/curve/polygon（含 curve 全部路径点与 polygon 全部顶点）的坐标为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；裁剪后 0 格写入不报错，按 1 基步骤序号给非阻塞警告，整批 0 写入不记 undo。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y) 与宽 width、高 height，diamond 用左上角 (x,y) 与外接矩形 width/height（尺寸为 ≥1 的整数、超过 512 按 512，格心落在形状内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius：radius 为 0 等同同坐标的 rect，超过短边一半自动钳位（不报错），四角按像素圆的格心判据裁出圆角。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，fill=true 把采样折线首尾闭合后按格心奇偶规则填充内部（至少 3 个路径点），填充忽略 brush。polygon 用 3 到 1024 个 [x,y] 顶点（末点到首点闭合），fill 按格心奇偶规则填充、fill=false 沿顶点连线首尾闭合描边。rect/rounded_rect/triangle/circle/ellipse/diamond/polygon/curve 用 fill=true|false 区分填充/描边（curve 默认 false）；brush=1|2|4|8 从落点向右下涂满 N×N 并裁剪、不要求网格对齐，填充与 flood_fill 忽略 brush。所有 color 可用 - 清为空格（不是 H2 白豆）。grid 的 rows 为字符矩阵、legend 把单字符映射到色号或 -，. 跳过不覆盖；每行剔除 ASCII 空白后等宽，x/y 为左上角，可选 scale 1..=8 逐格放大、flip_x/flip_y 先于 scale 翻转。flood_fill 四连通替换种子点同色号区域。replace_color 有两种互斥写法：from/to 成对，或非空 map 批量映射（单遍原子替换、不串色，同源冲突拒绝）；可选含端点区域 x0/y0/x1/y1 全给或全省略（反序自动归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 互斥、二选一），源区域保留；skip_empty 默认 false 为整块覆盖、true 为透明叠加（源空格不覆盖目标），目标矩形超出画布自动裁剪、全裁空给非阻塞警告。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 为 horizontal/vertical，center 为 0.5 的整数倍中轴（省略默认几何中心），可选源区域 x0/y0/x1/y1 全给或全省略，skip_empty 默认 true。outline 自动外轮廓描边：connectivity 为 4（默认）或 8，background 指定视为外部底色的格（默认 - 空格），只改写紧邻主体的 1 格宽外圈、绝不连锁蔓延。sprite 用 name 引用 sprites 请求级模板（模板名→{legend,rows}，最多 64 个、不跨调用，未引用也校验），以 (x,y) 为左上角摆放，变换顺序固定：rotate 顺时针 0/90/180/270 → flip_x/flip_y → scale 1..=8，op 的 legend 局部覆盖、op 侧优先。symmetry 对称绘制作用域：非空子 ops 每步写入即时同步到对称位置，axis 取 x/y/both（both 为四向对称），center_x/center_y 为 0.5 的整数倍中轴（省略默认几何中心），嵌套不超过 2 层。严格拒绝未知字段。颜色用当前色表的中文名或 MARD 色号，完整色表调用 list_colors。",
         annotations(
             title = "批量有序绘制",
             read_only_hint = false,
@@ -371,8 +455,22 @@ impl PixelDraw {
         self.canvas.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The palette a read-only color query works against.
+    ///
+    /// An existing canvas pins the table it locked at creation time, so both
+    /// `list_colors` and `match_colors` report that lock instead of honoring
+    /// the request's optional `palette`; only a canvas-less server takes the
+    /// requested table (ADR-0002: the palette is a canvas property).
+    fn read_only_palette(&self, palette: Option<&str>) -> Result<(PaletteMode, bool), String> {
+        let guard = self.lock_canvas();
+        match guard.as_ref() {
+            Some(canvas) => Ok((canvas.mode(), true)),
+            None => PaletteMode::parse(palette).map(|mode| (mode, false)),
+        }
+    }
+
     #[tool(
-        description = "导出当前快照：output 为 pixel（默认，8 倍 PNG）、pattern（四边序号、逐格 MARD 色号、自中心每 10 格计数线，以及色号与数量图例的 PNG）或 both（两者）。空格留白、不计数；H2 是白豆。both 使用 filename 保存像素画，并在扩展名前加 -pattern 保存图纸。每个文件原子保存且不覆盖；多文件并非事务，如遇中途磁盘故障会返回已保存路径。未创建图纸时不可调用。可选 filename（如 cat.png）仅允许 ASCII 字母、数字、点、下划线和连字符；禁止正反斜杠、空名、.、..、尾点、空主干名、以 . 或 - 开头的名字（如 .png、-a.png）及 Windows 设备名（含扩展名），补全 .png 后最多 200 字节。省略则按时间戳命名，重名时最多尝试 100 个数字后缀，both 时后缀插在 -pattern 之前。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG，output 为 pattern 或 both 时也不回传拼豆图纸；none 只返回保存路径与统计文本，不附带任何 PNG；all 附带本次 output 导出的全部 PNG。保存失败返回工具错误。",
+        description = "导出当前快照：output 为 pixel（默认，8 倍 PNG）、pattern（四边序号、逐格 MARD 色号、自中心每 10 格计数线与色号数量图例的拼豆图纸）或 both（两者，图纸文件名在扩展名前加 -pattern）。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径分隔符、空名、. 与 ..、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名（含扩展名），补全 .png 后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（both 时插在 -pattern 之前）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（output 为 pattern 或 both 时也不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。保存失败返回工具错误。",
         annotations(
             title = "导出 PNG 图像",
             read_only_hint = false,
@@ -458,7 +556,7 @@ impl PixelDraw {
             Ok(paths) => paths,
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         };
-        let mut content = vec![ContentBlock::text(format!(
+        let mut text = format!(
             "已保存 {}x{}，output={}：{}\n已用颜色 {} 种、豆子共 {} 颗。",
             frame.width(),
             frame.height(),
@@ -470,7 +568,15 @@ impl PixelDraw {
                 .join(", "),
             outcome.used_colors,
             outcome.total_beads
-        ))];
+        );
+        // The compact low-frequency reference closes the answer when some code
+        // is that rare — text only, the saved files are already on disk and
+        // untouched by it.
+        if let Some(reference) = compact_low_frequency_reference(&outcome.counts) {
+            text.push('\n');
+            text.push_str(&reference);
+        }
+        let mut content = vec![ContentBlock::text(text)];
         for image in images {
             content.push(ContentBlock::image(image, "image/png"));
         }
@@ -487,7 +593,7 @@ impl ServerHandler for PixelDraw {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "PixelDraw：用强约束像素指令绘图，不要直接文生图。共 5 个工具。流程：create_canvas(width, height, palette?, background?, background_color?, ops?, sprites?, preview?) 建图并锁定色表（ops 可带初始绘制，与 draw_batch 的 ops 同构、按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸；初始 ops 就是初始画面，undo 从 0 步开始；preview 取 pixel/grid/none，带 ops 时默认 pixel，未传 ops 且省略时只回文本）→ draw_batch 多笔一次提交作画（ops 有序数组，原子执行；preview 可选 pixel（默认）/grid/none，成功文本内含画布摘要；多笔请合并进一次调用，禁止并行调用多个工具，会打乱顺序）→ 看 8 倍预览继续修改调整（画错用 undo 撤回）→ save_image 保存。需要查色时用 list_colors（可按 series 过滤色系）。draw_batch 的 ops 用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry（grid 为字符点阵操作，与 preview 的 grid 网格预览模式互不相干）。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号；用 - 清为空格，不是 H2 白豆），大面积再用图元；9 个几何图元的 color 同样可用 - 挖空为空格。矩形、圆角矩形、三角形、圆、椭圆、菱形、polygon 与 curve（curve 默认 false）用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N 并裁剪；pixels 的粗笔刷同样向右下扩展 N×N 并裁剪到画布，不要求网格对齐）。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y)、宽 width 与高 height，diamond 用左上角 (x,y) 与外接矩形宽 width、高 height（尺寸均为 ≥1 的整数，超过 512 按 512；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，fill=false 取该填充的 1 格轮廓；diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形）。9 个图元 line/rect/rounded_rect/triangle/circle/ellipse/diamond/curve/polygon 的坐标（curve 的全部路径点与 polygon 的全部顶点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点；可选 fill=true 把采样折线首尾闭合后按格心奇偶规则填充内部（闭合填充至少需要 3 个路径点），填充忽略 brush，填充结果含采样轮廓经过的全部格子、防极细花瓣与尖端丢格，color 可用 - 清为空格（不是 H2 白豆）。polygon 用 points 画任意多边形：3 到 1024 个 [x, y] 顶点，末点到首点自动闭合；fill=true 在垂直包围盒内按格心 (x+0.5, y+0.5) 做确定性奇偶（even-odd）扫描线填充，水平边、重复顶点与首尾闭合边不会重复计数；fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边，退化共线多边形也可正确画出；描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush；polygon 的 color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）；rounded_rect 的 color 可用 - 清为空格（不是 H2 白豆）。grid 用多行字符点阵一次画出图案（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到当前色表的规范化色号或 -；- 清为空格（不是 H2 白豆），. 固定跳过不覆盖已有格子；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行列数必须一致，空行、行宽不一致或未知字符会报错并指明 1 基行列位置。x、y 为左上角（有界有符号整数 -128..=256，负坐标与右下越界自动裁剪）；可选 scale 为 1 到 8 的逐格放大倍数（默认 1，每格铺成 scale×scale 实心方块），可选 flip_x、flip_y 先于 scale 做左右/上下翻转；legend 的键必须恰好单个字符，不得重定义 .、- 或空白字符。flood_fill 从种子点四连通替换同色号区域，color 可用 - 清为空格（不是 H2 白豆）。replace_color 无状态换色有两种互斥写法：from 与 to 成对给定（把 from 在整张图纸或可选含端点区域 (x0,y0)-(x1,y1)（4 个坐标全给或全省略，反序归一化）内全部改成 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -（- 清为空格，不是 H2 白豆），单遍原子替换、不串色，同源不同目标按冲突拒绝）；恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域到 dx/dy 或 tx/ty 指定的位置（两组寻址只能给一组），源端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空产生非阻塞警告且不改画布。所有操作严格拒绝未知字段；颜色非法、坐标超出 -128..=256 范围时整批拒绝、画布不变；执行前预校验并聚合报错，一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。draw_batch 最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；单个 grid 展开前（行数×列数）不超过 16384 格、单批所有 grid 与 sprite 的非跳过单元（非 . 字符）总数不超过 65536，超出时同样执行前整批拒绝。每次成功的 draw_batch 记一步 undo，create_canvas 清空历史，undo 历史最多保留 16 步且撤回后无法再恢复；undo({ steps? }) 撤回最近步骤（默认 1，0 报错）。颜色只用当前锁定色表的中文名或 MARD 色号；完整色表用 list_colors（每行「中文名 色号 #RRGGBB」，series 取 A、B、C、D、E、F、G、H、M）。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both，不覆盖已有文件；return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（output 为 pattern 或 both 时也不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 取 horizontal/vertical（大小写不敏感、忽略首尾空白），center 为 0.5 的整数倍中轴、省略默认几何中心（可选源区域省略时取 sx <= floor(center) 的左半或上半画布为源），skip_empty 默认 true 不拿源空格覆盖目标已有格子。outline 自动外轮廓描边：connectivity 取 4（默认）或 8，background 指定视为外部底色的格（默认 - 空格，白豆底传 H2），对等于 background 且紧邻主体的格子改写为 color，操作前快照只包 1 格宽、绝不连锁蔓延；color 可用 - 清为空格（不是 H2 白豆）。symmetry 对称绘制作用域：ops 非空（元素与上列 18 种操作同构，可再嵌 symmetry 但嵌套不超过 2 层），作用域内每个被写入的格子（含 - 清为空格（不是 H2 白豆）的清除写入）都自动同步写到对称位置，任何子操作都自动获得对称语义；axis 取 x/y/both（x 左右对称、y 上下对称、both 四向对称，忽略首尾空白、大小写不敏感），center_x/center_y 为 0.5 的整数倍中轴（如 15.0 或 15.5）、省略默认几何中心 (width-1)/2.0 与 (height-1)/2.0、奇偶宽高都对齐，越出画布的对称格裁剪、落在中轴上的格子只写一次；展开后的子操作计入整批 1024 步与 pixels/grid 预算，整批只记一步 undo。tools/list 的 JSON Schema 带枚举/范围/长度约束，各工具带标准 MCP Tool Annotations。sprites 定义请求级局部模板（模板名 → {legend, rows}，最多 64 个，与 grid 共用字符解析、- 清为空格（不是 H2 白豆）），sprite op 用 name 引用模板摆放：变换顺序固定先 rotate（顺时针 0/90/180/270）、再 flip_x/flip_y、最后 scale 1..=8 放大裁剪，op 的 legend 为局部覆盖（op 侧优先）；模板只在当次 create_canvas / draw_batch 调用内有效、不跨调用保留，未被引用的模板同样校验，sprite 与 grid 共享 16384/65536 预算，超出执行前整批拒绝。",
+                "PixelDraw：用强约束像素指令绘图，不要直接文生图，共 6 个工具：create_canvas 建图、draw_batch 批量绘制、undo 撤回、save_image 导出、match_colors 选色、list_colors 列色。推荐单轮工作流：match_colors / list_colors 定精简色盘 → create_canvas（可带首轮 ops 与 sprites 模板）铺底与主体 → draw_batch 补色块与细节（按需 preview: \"grid\" 自查坐标）→ save_image 导出。多笔合并进一次 draw_batch 提交（原子、顺序执行、只回最终结果），禁止并行调用多个绘制工具；画错用 undo({steps?}) 撤回：最多 16 步、撤回后无法再恢复，create_canvas 清空历史。拼豆风格：用干净的扁平色块（flat shading），克制总色数，避免抖动和无意义的零散单颗豆子；精细局部优先 grid/sprite，大块面优先 polygon/rounded_rect/curve(fill)（自动闭合填充），对称结构用 symmetry/mirror，外缘用 outline 自动包边。ops 用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry。grid 是字符点阵（legend 映色），与 preview 的 grid 网格预览互不相干；symmetry 的 axis 取 x/y/both（both 为四向对称）、center_x/center_y 为 0.5 的整数倍中轴、嵌套不超过 2 层。颜色只用当前锁定色表的中文名或 MARD 色号，非法即整批拒绝；契约细节见各工具描述与 Schema。",
             )
     }
 }
@@ -1195,7 +1301,9 @@ async fn persist_exports_on_disk(
 
 /// Canvas-summary answer text: the whole-canvas summary with the
 /// locked-palette ordered `code: count` list and, when a region was read back,
-/// its row/column-numbered canonical bead-code matrix.
+/// its row/column-numbered canonical bead-code matrix. A gentle low-frequency
+/// bead reference line closes the summary when some canonical code is that
+/// rare.
 fn inspect_message(outcome: &InspectOutcome) -> String {
     let mut text = format!(
         "画布 {}x{}，色表 {}（已锁定），可撤回 {} 步，已用颜色 {} 种、豆子共 {} 颗。\n",
@@ -1226,7 +1334,54 @@ fn inspect_message(outcome: &InspectOutcome) -> String {
             region.matrix_text()
         ));
     }
+    if let Some(reference) = low_frequency_reference(&outcome.counts) {
+        text.push('\n');
+        text.push_str(&reference);
+    }
     text
+}
+
+/// The busiest bead count the gentle low-frequency bead reference lists: a
+/// canonical code with 1..=3 beads makes the list, a code with four beads or
+/// more never does, and 空格 never counts at all.
+const MAX_LOW_FREQUENCY_BEADS: usize = 3;
+
+/// The `code(count)` entries of the gentle low-frequency bead reference: the
+/// canonical codes with 1..=3 beads in the shared `code: count` statistics'
+/// locked-palette order, joined by `、`. `None` when no code is that rare — an
+/// all-empty 0-bead canvas included — so the reply stays clean.
+fn low_frequency_entries(counts: &[(&str, usize)]) -> Option<String> {
+    let listed: Vec<String> = counts
+        .iter()
+        .filter(|(_, count)| (1..=MAX_LOW_FREQUENCY_BEADS).contains(count))
+        .map(|(code, count)| format!("{code}({count})"))
+        .collect();
+    if listed.is_empty() {
+        None
+    } else {
+        Some(listed.join("、"))
+    }
+}
+
+/// The gentle low-frequency bead reference line of a canvas summary: advisory
+/// only — nothing is merged automatically and highlights / accents are
+/// legitimate colors to keep — and never an isolated-bead, connectivity or
+/// automatic-repaint message. Pure text: the picture is untouched by it.
+fn low_frequency_reference(counts: &[(&str, usize)]) -> Option<String> {
+    low_frequency_entries(counts).map(|entries| {
+        format!(
+            "低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：{entries}"
+        )
+    })
+}
+
+/// The compact low-frequency bead reference line of a `save_image` answer: the
+/// same codes and counts as [`low_frequency_reference`], with the advisory
+/// wording kept and only the merge hint dropped.
+fn compact_low_frequency_reference(counts: &[(&str, usize)]) -> Option<String> {
+    low_frequency_entries(counts).map(|entries| {
+        format!("低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留）：{entries}")
+    })
 }
 
 /// The canvas summary embedded in a `create_canvas` (with `ops`) or
@@ -1250,6 +1405,28 @@ fn image_result(text: impl Into<String>, png: Vec<u8>) -> Result<CallToolResult,
         ContentBlock::text(text.into()),
         ContentBlock::image(STANDARD.encode(png), "image/png"),
     ]))
+}
+
+/// Upper bound on the items listed inside one `match_colors` hex-error
+/// aggregate; the answer always names the total.
+const MAX_MATCH_HEX_ERRORS: usize = 10;
+
+/// The `match_colors` aggregate answer for every illegal hex value of one
+/// call: the total is always named, and at most the first
+/// [`MAX_MATCH_HEX_ERRORS`] items are listed, each with its 1-based position in
+/// `colors`, the raw value and the parse reason.
+fn aggregated_hex_errors(invalid: &[(usize, &str, String)]) -> String {
+    let total = invalid.len();
+    let suffix = if total > MAX_MATCH_HEX_ERRORS {
+        format!("（最多列出前 {MAX_MATCH_HEX_ERRORS} 条）")
+    } else {
+        String::new()
+    };
+    let mut text = format!("colors 中共 {total} 个非法色值{suffix}：");
+    for (position, raw, reason) in invalid.iter().take(MAX_MATCH_HEX_ERRORS) {
+        text.push_str(&format!("\n- 第 {position} 项「{raw}」：{reason}"));
+    }
+    text
 }
 
 #[cfg(test)]
@@ -2860,6 +3037,217 @@ mod tests {
         assert_ne!(first.output_dir, second.output_dir);
     }
 
+    /// #55 / #73 (T1): before any canvas exists `match_colors` matches inside
+    /// the requested table (`palette: "24"`), normalizes each input color to an
+    /// uppercase `#RRGGBB` and answers one line per input color with the
+    /// closest MARD beads — Chinese name, 色号, real `#RRGGBB` and `Δ` —
+    /// nearest first. `top_k` picks the candidate count and defaults to 3.
+    #[tokio::test]
+    async fn match_colors_matches_in_the_requested_palette_before_a_canvas_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let matched = server
+            .match_colors(Parameters(MatchColorsRequest {
+                colors: vec!["#FEFFFF".into(), " #fF8800 ".into()],
+                palette: Some("24".into()),
+                top_k: Some(2),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(matched.is_error, Some(true));
+        assert_eq!(
+            tool_text(&matched),
+            "24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+             #FEFFFF -> 雪白 H2 #FEFFFF (Δ=0.000) | 米粉 E16 #FFF3EB (Δ=0.033)\n\
+             #FF8800 -> 橙黄 A7 #FE8B4C (Δ=0.035) | 橘黄 A6 #FEAC4C (Δ=0.079)"
+        );
+
+        let defaulted = server
+            .match_colors(Parameters(MatchColorsRequest {
+                colors: vec!["#FEFFFF".into()],
+                palette: None,
+                top_k: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            tool_text(&defaulted),
+            "221 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+             #FEFFFF -> 雪白 H2 #FEFFFF (Δ=0.000) | 纯白 H1 #FDFBFF (Δ=0.010) | 乳白 H18 #FFFDF0 (Δ=0.019)"
+        );
+    }
+
+    /// #55 / #73 (T1): with a canvas the answer matches inside the palette
+    /// locked at creation time — an explicit `palette` is ignored and the first
+    /// line says so in the `list_colors` wording — and the whole call is pure
+    /// reading: the cells, the locked table and the undo history are exactly
+    /// what they were before.
+    #[tokio::test]
+    async fn match_colors_locks_the_canvas_palette_and_stays_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        let painted = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: None,
+                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "0 0 H7".into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        assert!(
+            tool_text(&painted).contains("可撤回 1 步"),
+            "{}",
+            tool_text(&painted)
+        );
+        let before = {
+            let guard = server.canvas.lock().unwrap();
+            let canvas = guard.as_ref().unwrap();
+            (
+                canvas.encode_png_8x().unwrap(),
+                canvas.undo_len(),
+                canvas.codes(),
+            )
+        };
+
+        let matched = server
+            .match_colors(Parameters(MatchColorsRequest {
+                colors: vec!["#FDFBFF".into()],
+                palette: Some("221".into()),
+                top_k: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            tool_text(&matched),
+            "当前图纸已锁定 24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+             #FDFBFF -> 雪白 H2 #FEFFFF (Δ=0.010) | 米粉 E16 #FFF3EB (Δ=0.027) | 肉粉 E11 #FCDDD2 (Δ=0.080)"
+        );
+
+        let after = {
+            let guard = server.canvas.lock().unwrap();
+            let canvas = guard.as_ref().unwrap();
+            (
+                canvas.encode_png_8x().unwrap(),
+                canvas.undo_len(),
+                canvas.codes(),
+            )
+        };
+        assert_eq!(before, after, "match_colors must not touch the canvas");
+    }
+
+    /// #55 / #73 (T1): every illegal hex value is reported in one answer —
+    /// 1-based position, the raw value and the reason — and the answer lists at
+    /// most the first 10 items while always naming the total.
+    #[tokio::test]
+    async fn match_colors_aggregates_every_illegal_hex_value_with_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let rejected = server
+            .match_colors(Parameters(MatchColorsRequest {
+                colors: vec![
+                    "#FEFFFF".into(),
+                    "fff".into(),
+                    "#FF880011".into(),
+                    "red".into(),
+                    "".into(),
+                ],
+                palette: None,
+                top_k: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+        let text = tool_text(&rejected);
+        assert!(text.contains("共 4 个非法色值"), "{text}");
+        assert!(
+            text.contains("第 2 项「fff」") && text.contains("3 位简写"),
+            "{text}"
+        );
+        assert!(
+            text.contains("第 3 项「#FF880011」") && text.contains("8 位"),
+            "{text}"
+        );
+        assert!(
+            text.contains("第 4 项「red」") && text.contains("非法字符"),
+            "{text}"
+        );
+        assert!(
+            text.contains("第 5 项「」") && text.contains("空字符串"),
+            "{text}"
+        );
+
+        // More than ten illegal values list the first ten only and still name
+        // the total: the legal first item keeps its 1-based position.
+        let mut many = vec!["#FEFFFF".to_string()];
+        many.extend(std::iter::repeat_n("zzz".to_string(), 12));
+        let capped = server
+            .match_colors(Parameters(MatchColorsRequest {
+                colors: many,
+                palette: None,
+                top_k: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(capped.is_error, Some(true));
+        let text = tool_text(&capped);
+        assert!(text.contains("共 12 个非法色值"), "{text}");
+        assert!(text.contains("前 10"), "{text}");
+        assert!(text.contains("第 2 项"), "{text}");
+        assert!(text.contains("第 11 项"), "{text}");
+        assert!(!text.contains("第 12 项"), "{text}");
+    }
+
+    /// #55 / #73 (T1): `colors` outside 1..=64 and `top_k` outside 1..=10 reject
+    /// the whole call — no color answers at all — and each error names the
+    /// bound and the offending value.
+    #[tokio::test]
+    async fn match_colors_rejects_empty_oversized_and_out_of_range_top_k() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let call = |colors: Vec<String>, top_k: Option<u32>| {
+            let server = server.clone();
+            async move {
+                server
+                    .match_colors(Parameters(MatchColorsRequest {
+                        colors,
+                        palette: None,
+                        top_k,
+                    }))
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let empty = call(vec![], None).await;
+        assert_eq!(empty.is_error, Some(true));
+        let text = tool_text(&empty);
+        assert!(
+            text.contains("colors") && text.contains("不能为空"),
+            "{text}"
+        );
+
+        let oversized = call(vec!["#000000".to_string(); 65], None).await;
+        assert_eq!(oversized.is_error, Some(true));
+        let text = tool_text(&oversized);
+        assert!(text.contains("64") && text.contains("65"), "{text}");
+
+        for bad in [0, 11] {
+            let rejected = call(vec!["#000000".to_string()], Some(bad)).await;
+            assert_eq!(rejected.is_error, Some(true), "top_k={bad}");
+            let text = tool_text(&rejected);
+            assert!(
+                text.contains("top_k")
+                    && text.contains("1 到 10")
+                    && text.contains(&format!("{bad}")),
+                "top_k={bad}: {text}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn create_canvas_background_color_is_optional_and_rejects_conflicts() {
         let dir = tempfile::tempdir().unwrap();
@@ -3136,6 +3524,157 @@ mod tests {
         assert!(warned.contains("非阻塞警告"), "{warned}");
         assert!(warned.contains("第 3 步全裁空，未写入任何格子"), "{warned}");
         assert!(warned.contains("第 5 步全裁空，未写入任何格子"), "{warned}");
+    }
+
+    /// #55 / #74 (T2): the canvas summary embedded in a `create_canvas` (with
+    /// `ops`) or `draw_batch` answer ends with one gentle low-frequency bead
+    /// reference line listing the canonical codes holding 1..=3 beads (空格
+    /// never counts) in locked-palette order. The copy is advisory only —
+    /// "不强制合并", highlights and accents keep — never an isolated-bead or
+    /// connectivity warning, and no automatic recolor follows. Codes with four
+    /// beads stay off the list; when nothing is that rare (an all-empty 0-bead
+    /// canvas included) the line is omitted entirely.
+    #[test]
+    fn batch_summary_appends_the_low_frequency_bead_reference() {
+        let mut canvas = Canvas::new_empty(10, 1, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(
+                &[
+                    // H7: 2 beads, F2: 1 bead and B5: 3 beads are all listed;
+                    // G8: 4 beads is not.
+                    PixelUpdate {
+                        x: 0,
+                        y: 0,
+                        color: "纯黑".into(),
+                    },
+                    PixelUpdate {
+                        x: 1,
+                        y: 0,
+                        color: "纯黑".into(),
+                    },
+                    PixelUpdate {
+                        x: 2,
+                        y: 0,
+                        color: "正红".into(),
+                    },
+                    PixelUpdate {
+                        x: 3,
+                        y: 0,
+                        color: "碧绿".into(),
+                    },
+                    PixelUpdate {
+                        x: 4,
+                        y: 0,
+                        color: "碧绿".into(),
+                    },
+                    PixelUpdate {
+                        x: 5,
+                        y: 0,
+                        color: "碧绿".into(),
+                    },
+                    PixelUpdate {
+                        x: 6,
+                        y: 0,
+                        color: "暗棕".into(),
+                    },
+                    PixelUpdate {
+                        x: 7,
+                        y: 0,
+                        color: "暗棕".into(),
+                    },
+                    PixelUpdate {
+                        x: 8,
+                        y: 0,
+                        color: "暗棕".into(),
+                    },
+                    PixelUpdate {
+                        x: 9,
+                        y: 0,
+                        color: "暗棕".into(),
+                    },
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let text = summary_message(&canvas.inspect(None, None, None, None).unwrap(), &[]);
+        let line = "低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：H7(2)、F2(1)、B5(3)";
+        assert!(text.contains(line), "{text}");
+        assert!(
+            text.trim_end().ends_with(line),
+            "the reference belongs at the summary's end: {text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|row| row.starts_with("低频色号参考"))
+                .count(),
+            1,
+            "{text}"
+        );
+        let reference = text
+            .lines()
+            .find(|row| row.starts_with("低频色号参考"))
+            .unwrap();
+        assert!(!reference.contains("G8"), "four beads never list: {text}");
+        for word in ["孤立", "连通", "断连", "异常色块"] {
+            assert!(!text.contains(word), "{text}");
+        }
+
+        // A canvas whose every code holds four beads renders no line at all.
+        let mut busy = Canvas::new_empty(8, 1, PaletteMode::Colors24).unwrap();
+        busy.paint(
+            &[
+                PixelUpdate {
+                    x: 0,
+                    y: 0,
+                    color: "纯黑".into(),
+                },
+                PixelUpdate {
+                    x: 1,
+                    y: 0,
+                    color: "纯黑".into(),
+                },
+                PixelUpdate {
+                    x: 2,
+                    y: 0,
+                    color: "纯黑".into(),
+                },
+                PixelUpdate {
+                    x: 3,
+                    y: 0,
+                    color: "纯黑".into(),
+                },
+                PixelUpdate {
+                    x: 4,
+                    y: 0,
+                    color: "正红".into(),
+                },
+                PixelUpdate {
+                    x: 5,
+                    y: 0,
+                    color: "正红".into(),
+                },
+                PixelUpdate {
+                    x: 6,
+                    y: 0,
+                    color: "正红".into(),
+                },
+                PixelUpdate {
+                    x: 7,
+                    y: 0,
+                    color: "正红".into(),
+                },
+            ],
+            BrushSize::One,
+        )
+        .unwrap();
+        let text = summary_message(&busy.inspect(None, None, None, None).unwrap(), &[]);
+        assert!(!text.contains("低频色号参考"), "{text}");
+
+        // An all-empty canvas (0 beads) keeps the reply clean too.
+        let empty = Canvas::new_empty(4, 4, PaletteMode::Colors24).unwrap();
+        let text = summary_message(&empty.inspect(None, None, None, None).unwrap(), &[]);
+        assert!(text.contains("颜色计数（按色表顺序）：无"), "{text}");
+        assert!(!text.contains("低频色号参考"), "{text}");
     }
 
     #[tokio::test]

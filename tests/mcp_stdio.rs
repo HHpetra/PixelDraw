@@ -174,6 +174,7 @@ fn stdio_draws_and_saves_outside_the_working_directory() {
             "create_canvas",
             "draw_batch",
             "list_colors",
+            "match_colors",
             "save_image",
             "undo"
         ]
@@ -923,8 +924,143 @@ fn stdio_create_ops_and_draw_batch_embed_the_canvas_summary() {
     assert!(!text.contains("非阻塞警告"), "{text}");
 }
 
-/// #58 (T3): the `create_canvas` / `draw_batch` descriptions and the server
-/// instructions document the new `ops` / `preview` parameters minimally and
+/// #55 / #74 (T2): the `create_canvas` (with `ops`) and `draw_batch` success
+/// texts append the gentle low-frequency bead reference — the canonical codes
+/// holding 1..=3 beads (空格 excluded) in palette order, advisory only
+/// ("仅供参考、不强制合并", highlights and accents keep) and never an
+/// isolated-bead or connectivity warning. A code with four beads drops off the
+/// list, and once nothing is that rare the line disappears entirely.
+#[test]
+fn stdio_create_ops_and_draw_batch_append_the_low_frequency_reference() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    // One-call build on a 10x1 empty sheet: 中国红 F5 x1 and 碧绿 B5 x2 are
+    // low-frequency, 纯黑 H7 x4 is busy enough to stay off the list, and the
+    // three trailing 空格 never count as beads.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{
+            "width":10,"height":1,"palette":"24","background":"empty","preview":"none",
+            "ops":[{"type":"pixels","pixels":"0 0 中国红 1 0 碧绿 2 0 碧绿 3 0 纯黑 4 0 纯黑 5 0 纯黑 6 0 纯黑"}]
+        }}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：F5(1)、B5(2)"),
+        "{text}"
+    );
+    assert!(!text.contains("H7("), "four beads never list: {text}");
+    for word in ["孤立", "连通", "断连", "异常色块"] {
+        assert!(!text.contains(word), "{text}");
+    }
+
+    // One black bead over the white 8x8: only the fresh H7(1) is low-frequency,
+    // the 63 H2 beads are not.
+    process.request(
+        3,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"none"}}),
+    );
+    let drawn = process.request(
+        4,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 纯黑"})),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：H7(1)"),
+        "{text}"
+    );
+    assert!(!text.contains("H2("), "{text}");
+
+    // Three more black beads: H7 reaches 4 beads and the whole line is gone.
+    let busy = process.request(
+        5,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"1 0 纯黑 2 0 纯黑 3 0 纯黑"})),
+    );
+    assert_ne!(busy["isError"], true, "{busy}");
+    let text = busy["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("低频色号参考"), "{text}");
+}
+
+/// #55 / #74 (T2): the `save_image` success text answers with the same compact
+/// bead statistics as the last canvas summary — used colors and total beads,
+/// word for word, 空格 excluded — plus the compact low-frequency reference line
+/// when one is present. The reference stays text-only: the export still
+/// succeeds and the saved picture is pixel-identical to the preview of the very
+/// same state.
+#[test]
+fn stdio_save_image_reports_the_summary_stats_and_low_frequency_reference() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    // A 10x1 empty sheet holding 中国红 x1, 碧绿 x2 and 纯黑 x4 over three 空格:
+    // 3 used colors, 7 beads (the 空格 excluded) and F5(1)、B5(2) low-frequency.
+    let drawn = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{
+            "width":10,"height":1,"palette":"24","background":"empty","preview":"pixel",
+            "ops":[{"type":"pixels","pixels":"0 0 中国红 1 0 碧绿 2 0 碧绿 3 0 纯黑 4 0 纯黑 5 0 纯黑 6 0 纯黑"}]
+        }}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let summary = drawn["content"][0]["text"].as_str().unwrap().to_string();
+    let preview = tool_png(&drawn);
+    let stats = summary
+        .split_once("已用颜色")
+        .and_then(|(_, tail)| tail.split_once('。'))
+        .map(|(head, _)| format!("已用颜色{head}。"))
+        .expect("summary bead statistics");
+    assert_eq!(stats, "已用颜色 3 种、豆子共 7 颗。", "{summary}");
+    let entries = summary
+        .split_once("低频色号参考")
+        .and_then(|(_, tail)| tail.split_once('：'))
+        .map(|(_, entries)| entries)
+        .expect("summary low-frequency reference");
+    assert_eq!(entries, "F5(1)、B5(2)", "{summary}");
+
+    let saved = process.request(
+        3,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"lowfreq","output":"pixel","return_preview":"pixel"}}),
+    );
+    assert_ne!(saved["isError"], true, "{saved}");
+    let text = saved["content"][0]["text"].as_str().unwrap();
+    // The summary's compact statistics, word for word.
+    assert!(text.contains(&stats), "{text}");
+    // The compact low-frequency reference: the summary's codes and counts with
+    // the advisory wording kept, and still no warning words.
+    assert!(
+        text.contains("低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留）"),
+        "{text}"
+    );
+    assert!(text.contains(entries), "{text}");
+    assert!(text.contains("output=pixel"), "{text}");
+    for word in ["孤立", "连通", "断连", "异常色块"] {
+        assert!(!text.contains(word), "{text}");
+    }
+
+    // Text layer only: the saved export is pixel-identical to the preview of
+    // the same state.
+    let exported = image::open(output.path().join("lowfreq.png"))
+        .unwrap()
+        .to_rgba8();
+    let expected = image::load_from_memory(&preview).unwrap().to_rgba8();
+    assert_eq!(exported.dimensions(), expected.dimensions(), "export size");
+    assert!(
+        exported.pixels().eq(expected.pixels()),
+        "the reference line changed the exported picture"
+    );
+}
+
+/// #58 (T3) / #75 (T3): the `create_canvas` / `draw_batch` descriptions and the
+/// server instructions document the `ops` / `preview` parameters minimally and
 /// accurately — including the `pixel` / `grid` / `none` values — and the
 /// `create_canvas` description no longer promises a PNG in every case.
 #[test]
@@ -1364,7 +1500,9 @@ fn stdio_diamond_uses_the_bounding_box_with_odd_and_even_sizes() {
     assert!(desc.contains("格心"), "{desc}");
     assert!(desc.contains("奇数与偶数"), "{desc}");
     assert!(desc.contains("1 格轮廓"), "{desc}");
-    assert!(desc.contains("废弃"), "{desc}");
+    // The published schema prose carries the bounding-box contract only; the
+    // retired `cx`/`cy`/`rx`/`ry` names stay out of it while the runtime still
+    // rejects them by name (covered by the schema unit tests).
     let props = &diamond["properties"];
     for name in ["x", "y", "width", "height", "color", "fill", "brush"] {
         assert!(props[name].is_object(), "{name} missing from {props}");
@@ -1718,11 +1856,12 @@ fn stdio_fully_clipped_steps_warn_and_skip_undo() {
     assert!(tool_failed(&empty_undo), "{empty_undo}");
 }
 
-/// #59 (T4): the `draw_batch` description and the server instructions document
-/// the unified geometry contract — the diamond's top-left bounding box, the
-/// bounded signed coordinates with clipping and whole-call rejection, `-`
+/// #59 (T4) / #75 (T3): the `draw_batch` description and the server instructions
+/// document the unified geometry contract — the diamond's top-left bounding box,
+/// the bounded signed coordinates with clipping and whole-call rejection, `-`
 /// hollowing and the fully clipped warning — and no retired diamond wording
-/// survives.
+/// survives. The slim instructions defer the per-op geometry detail to the
+/// `draw_batch` description above and only keep the errata out.
 #[test]
 fn stdio_tool_descriptions_document_the_unified_geometry_contract() {
     let output = tempfile::tempdir().expect("output directory");
@@ -1756,12 +1895,9 @@ fn stdio_tool_descriptions_document_the_unified_geometry_contract() {
     }
 
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["外接矩形", "-128", "256", "格心", "空格"] {
-        assert!(
-            instructions.contains(phrase),
-            "{phrase} missing from: {instructions}"
-        );
-    }
+    // #75 (T3): the slim instructions point at the tool descriptions instead
+    // of repeating the geometry contract — the retired diamond wording must be
+    // gone from them either way.
     for retired in ["半轴", "中心格", "总是奇数"] {
         assert!(
             !instructions.contains(retired),
@@ -2438,15 +2574,15 @@ fn has_chinese(text: &str) -> bool {
     text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
 }
 
-/// #56 (T1): the tool surface collapses to the five foundation tools.
-/// `tools/list` returns exactly `list_colors` / `create_canvas` / `draw_batch` /
-/// `undo` / `save_image` with strict request bodies that carry only their
-/// documented fields (no retired single-stroke request shape is published as a
-/// top-level tool schema any more), and every removed tool name answers exactly
-/// like a tool that never existed — never a parameter error and never the old
-/// route's result, even when called with that tool's complete, legal arguments.
+/// #56 (T1) / #55 / #73 (T1): the tool surface is exactly the six tools —
+/// `list_colors` / `match_colors` / `create_canvas` / `draw_batch` / `undo` /
+/// `save_image` — with strict request bodies that carry only their documented
+/// fields (no retired single-stroke request shape is published as a top-level
+/// tool schema any more), and every removed tool name answers exactly like a
+/// tool that never existed — never a parameter error and never the old route's
+/// result, even when called with that tool's complete, legal arguments.
 #[test]
-fn stdio_tool_surface_is_exactly_the_five_foundation_tools() {
+fn stdio_tool_surface_is_exactly_the_six_tools() {
     let output = tempfile::tempdir().expect("output directory");
     let mut process = handshake(output.path());
     let listed = process.request(2, "tools/list", json!({}));
@@ -2464,15 +2600,16 @@ fn stdio_tool_surface_is_exactly_the_five_foundation_tools() {
             "create_canvas",
             "draw_batch",
             "list_colors",
+            "match_colors",
             "save_image",
             "undo"
         ],
         "{listed}"
     );
 
-    // The five request bodies stay strict and publish exactly their documented
+    // The six request bodies stay strict and publish exactly their documented
     // fields — the single-stroke shapes live only inside `draw_batch` ops.
-    let expected_fields: [(&str, &[&str]); 5] = [
+    let expected_fields: [(&str, &[&str]); 6] = [
         (
             "create_canvas",
             &[
@@ -2487,6 +2624,7 @@ fn stdio_tool_surface_is_exactly_the_five_foundation_tools() {
             ],
         ),
         ("list_colors", &["palette", "series"]),
+        ("match_colors", &["colors", "palette", "top_k"]),
         ("draw_batch", &["ops", "preview", "sprites"]),
         ("undo", &["steps"]),
         ("save_image", &["filename", "output", "return_preview"]),
@@ -2835,31 +2973,44 @@ fn stdio_mirror_and_outline_ops_run_end_to_end() {
 
     // The tool docs describe both ops: the mirror-copy wording keeps the source
     // (never an in-place flip), and the outline documents connectivity,
-    // background and the one-cell ring.
+    // background and the one-cell ring. #75 (T3): the slim `create_canvas`
+    // description names the ops and defers the contract to `draw_batch`.
     let listed = process.request(8, "tools/list", json!({}));
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "mirror",
+        "镜像复制",
+        "轴线另一侧",
+        "源区域保留",
+        "skip_empty",
+        "center",
+        "outline",
+        "connectivity",
+        "background",
+        "1 格宽",
+        "symmetry",
+    ] {
+        assert!(
+            batch.contains(phrase),
+            "{phrase} missing from draw_batch: {batch}"
+        );
+    }
+    let create = tool(&listed, "create_canvas")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in ["18 种操作", "mirror", "outline"] {
+        assert!(
+            create.contains(phrase),
+            "{phrase} missing from create_canvas: {create}"
+        );
+    }
     for name in ["create_canvas", "draw_batch"] {
         let description = tool(&listed, name)["description"]
             .as_str()
             .unwrap_or_default();
-        for phrase in [
-            "18 种操作",
-            "mirror",
-            "镜像复制",
-            "轴线另一侧",
-            "源区域保留",
-            "skip_empty",
-            "center",
-            "outline",
-            "connectivity",
-            "background",
-            "1 格宽",
-            "symmetry",
-        ] {
-            assert!(
-                description.contains(phrase),
-                "{phrase} missing from {name}: {description}"
-            );
-        }
         assert!(
             !description.contains("原地翻转"),
             "{name} must not describe mirror as an in-place flip: {description}"
@@ -2883,18 +3034,9 @@ fn stdio_mirror_and_outline_ops_run_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in [
-        "18 种操作",
-        "mirror",
-        "镜像复制",
-        "轴线另一侧",
-        "skip_empty",
-        "outline",
-        "connectivity",
-        "background",
-        "1 格宽",
-        "symmetry",
-    ] {
+    // #75 (T3): the slim instructions name both ops in the eighteen-op list and
+    // leave the contract detail to the `draw_batch` description asserted above.
+    for phrase in ["18 种操作", "mirror", "outline", "symmetry"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3053,15 +3195,10 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
             "clientInfo": {"name": "grid-doc-test", "version": "1"}
         }),
     );
+    // #75 (T3): the slim instructions keep the `grid` disambiguation and leave
+    // the budget numbers to the `draw_batch` description asserted above.
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in [
-        "18 种操作",
-        "字符点阵",
-        "legend",
-        "16384",
-        "互不相干",
-        "symmetry",
-    ] {
+    for phrase in ["18 种操作", "字符点阵", "legend", "互不相干", "symmetry"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3275,33 +3412,42 @@ fn stdio_sprite_templates_validate_at_request_level_and_never_cross_calls() {
     assert_eq!(tool_png(&still), initial_png);
 
     // The docs describe the request-scoped templates, the fixed transform
-    // order and the shared budget.
+    // order and the shared budget. #75 (T3): the slim `create_canvas`
+    // description names the template parameters and defers the transform
+    // contract to `draw_batch`.
     let listed = process.request(10, "tools/list", json!({}));
-    for name in ["create_canvas", "draw_batch"] {
-        let description = tool(&listed, name)["description"]
-            .as_str()
-            .unwrap_or_default();
-        for phrase in [
-            "18 种操作",
-            "sprite",
-            "sprites",
-            "模板",
-            "64",
-            "rotate",
-            "顺时针",
-            "flip_x",
-            "scale",
-            "legend",
-            "不跨调用",
-            "- 清为空格",
-            "不是 H2 白豆",
-            "65536",
-        ] {
-            assert!(
-                description.contains(phrase),
-                "{phrase} missing from {name}: {description}"
-            );
-        }
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "sprite",
+        "sprites",
+        "模板",
+        "64",
+        "rotate",
+        "顺时针",
+        "flip_x",
+        "scale",
+        "legend",
+        "不跨调用",
+        "- 清为空格",
+        "不是 H2 白豆",
+        "65536",
+    ] {
+        assert!(
+            batch.contains(phrase),
+            "{phrase} missing from draw_batch: {batch}"
+        );
+    }
+    let create = tool(&listed, "create_canvas")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in ["18 种操作", "sprite", "sprites", "模板"] {
+        assert!(
+            create.contains(phrase),
+            "{phrase} missing from create_canvas: {create}"
+        );
     }
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
@@ -3321,15 +3467,9 @@ fn stdio_sprite_templates_validate_at_request_level_and_never_cross_calls() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in [
-        "18 种操作",
-        "sprite",
-        "sprites",
-        "rotate",
-        "顺时针",
-        "不跨调用",
-        "64",
-    ] {
+    // #75 (T3): the slim instructions name the templates in the workflow and
+    // leave the transform order to the `draw_batch` description asserted above.
+    for phrase in ["18 种操作", "sprite", "sprites", "模板"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3531,14 +3671,9 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in [
-        "18 种操作",
-        "polygon",
-        "3 到 1024",
-        "奇偶",
-        "闭合",
-        "symmetry",
-    ] {
+    // #75 (T3): the slim instructions steer the flat-fill use of `polygon` and
+    // leave the vertex rules to the `draw_batch` description asserted above.
+    for phrase in ["18 种操作", "polygon", "闭合", "symmetry"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3713,13 +3848,10 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in [
-        "18 种操作",
-        "rounded_rect",
-        "钳位",
-        "radius 为 0",
-        "symmetry",
-    ] {
+    // #75 (T3): the slim instructions steer the flat-fill use of
+    // `rounded_rect` and leave the radius rules to the `draw_batch` description
+    // asserted above.
+    for phrase in ["18 种操作", "rounded_rect", "symmetry"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3727,11 +3859,11 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
     }
 }
 
-/// #56 (T1): the server instructions, the five tool descriptions and the
-/// create_canvas guidance text describe only the kept capabilities — no
-/// retired tool, no retired op type and no single-stroke tool is named any
-/// more — and the `draw_batch` description still steers one call per multiple
-/// strokes.
+/// #56 (T1) / #55 / #73 (T1): the server instructions, the six tool
+/// descriptions and the `create_canvas` guidance text describe only the kept
+/// capabilities — no retired tool, no retired op type and no single-stroke
+/// tool is named any more — and the `draw_batch` description still steers one
+/// call per multiple strokes.
 #[test]
 fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
     let output = tempfile::tempdir().expect("output directory");
@@ -3761,6 +3893,7 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
     for name in [
         "create_canvas",
         "list_colors",
+        "match_colors",
         "draw_batch",
         "undo",
         "save_image",
@@ -3802,16 +3935,27 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
         assert!(!copy.contains(name), "{name} still mentioned in: {copy}");
     }
 
-    // #70 (T7): the kept surface stays documented — the symmetric scope and
-    // its sub-operation rules are named, and no out-of-scope drawing ability
-    // (gradient / dither / pixel text) is ever promised.
+    // #70 (T7) / #75 (T3): the kept surface stays documented — the symmetric
+    // scope and its sub-operation rules are named, and no out-of-scope drawing
+    // ability (gradient / dithering / pixel text) is ever promised. Dithering
+    // may only appear as the flat-shading prohibition 「避免抖动」.
     for phrase in ["symmetry", "axis", "center_x", "嵌套不超过 2 层"] {
         assert!(copy.contains(phrase), "{phrase} missing from: {copy}");
     }
-    for out_of_scope in ["gradient", "dither", "渐变", "抖动", "像素文字"] {
+    for out_of_scope in ["gradient", "dither", "渐变", "像素文字"] {
         assert!(
             !copy.contains(out_of_scope),
             "{out_of_scope} promised in: {copy}"
+        );
+    }
+    assert!(
+        copy.contains("避免抖动"),
+        "flat-shading prohibition missing from: {copy}"
+    );
+    for (start, _) in copy.match_indices("抖动") {
+        assert!(
+            copy[..start].ends_with("避免"),
+            "dithering promised instead of avoided in: {copy}"
         );
     }
 
@@ -3914,10 +4058,11 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     assert_eq!(seen, expected);
 }
 
-/// #41 / #56: the JSON Schemas on the wire carry machine-readable bounds — the
-/// `palette` enum, the 1..=128 canvas sides, the >= 1 diameter and ellipse
-/// sides (without the wrong 128 bound), the `brush` enum, `points` / `ops`
-/// length bounds and `steps >= 1` — on the five tools and inside the
+/// #41 / #56 / #55 / #73 (T1): the JSON Schemas on the wire carry
+/// machine-readable bounds — the `palette` enum, the 1..=128 canvas sides, the
+/// diameter and ellipse sides of at least 1 (without the wrong 128 bound), the
+/// `brush` enum, `points` / `ops` length bounds, `steps >= 1` and `match_colors`'
+/// `colors` 1..=64 / `top_k` 1..=10 — on the six tools and inside the
 /// `draw_batch` op payloads alike, `additionalProperties: false` survives, and
 /// the constraints stay declarations only: the runtime still accepts exactly
 /// the inputs `PaletteMode::parse` has always accepted.
@@ -3927,7 +4072,7 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     let mut process = handshake(output.path());
     let listed = process.request(2, "tools/list", json!({}));
 
-    for name in ["create_canvas", "list_colors"] {
+    for name in ["create_canvas", "list_colors", "match_colors"] {
         let input = &tool(&listed, name)["inputSchema"];
         let palette = resolve(input, &input["properties"]["palette"]);
         assert_eq!(
@@ -3953,6 +4098,30 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
         "{series}"
     );
     assert_eq!(list_colors["additionalProperties"], false, "{list_colors}");
+
+    // #55 / #73 (T1): `match_colors` publishes the machine-readable bounds of
+    // the perceptual match — `colors` 1..=64 items, `top_k` 1..=10 — with a
+    // Chinese description on every field and a strict request body.
+    let match_colors = &tool(&listed, "match_colors")["inputSchema"];
+    let colors = resolve(match_colors, &match_colors["properties"]["colors"]);
+    assert_eq!(colors["type"], "array", "{colors}");
+    assert_eq!(colors["minItems"], 1, "{colors}");
+    assert_eq!(colors["maxItems"], 64, "{colors}");
+    let top_k = resolve(match_colors, &match_colors["properties"]["top_k"]);
+    assert_eq!(top_k["type"], "integer", "{top_k}");
+    assert_eq!(top_k["minimum"], 1, "{top_k}");
+    assert_eq!(top_k["maximum"], 10, "{top_k}");
+    for field in ["colors", "palette", "top_k"] {
+        let schema = &match_colors["properties"][field];
+        assert!(
+            has_chinese(schema["description"].as_str().unwrap_or_default()),
+            "{field}: {schema}"
+        );
+    }
+    assert_eq!(
+        match_colors["additionalProperties"], false,
+        "{match_colors}"
+    );
 
     let create = &tool(&listed, "create_canvas")["inputSchema"];
     for name in ["width", "height"] {
@@ -4344,10 +4513,10 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert!(text.contains("色表参数无效"), "{text}");
 }
 
-/// #41 / #56: the five foundation tools carry standard MCP Tool Annotations:
-/// `list_colors` is the read-only tool, `create_canvas` / `undo` are
-/// destructive, `draw_batch` is non-idempotent, and only `save_image` reaches
-/// outside the canvas.
+/// #41 / #56 / #55 / #73 (T1): the six tools carry standard MCP Tool
+/// Annotations — `list_colors` / `match_colors` are the read-only tools,
+/// `create_canvas` / `undo` are destructive, `draw_batch` is non-idempotent,
+/// and only `save_image` reaches outside the canvas.
 #[test]
 fn stdio_every_tool_declares_standard_mcp_annotations() {
     let output = tempfile::tempdir().expect("output directory");
@@ -4355,9 +4524,10 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
     let listed = process.request(2, "tools/list", json!({}));
 
     // name, title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint
-    let expected: [(&str, &str, bool, bool, bool, bool); 5] = [
+    let expected: [(&str, &str, bool, bool, bool, bool); 6] = [
         ("create_canvas", "新建像素图纸", false, true, false, false),
         ("list_colors", "查询色表", true, false, true, false),
+        ("match_colors", "感知色差匹配", true, false, true, false),
         ("draw_batch", "批量有序绘制", false, false, false, false),
         ("undo", "撤回绘制步骤", false, true, false, false),
         ("save_image", "导出 PNG 图像", false, false, false, true),
@@ -4384,7 +4554,7 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
     read_only.sort_unstable();
-    assert_eq!(read_only, ["list_colors"], "{read_only:?}");
+    assert_eq!(read_only, ["list_colors", "match_colors"], "{read_only:?}");
     let open_world: Vec<_> = tools
         .iter()
         .filter(|tool| tool["annotations"]["openWorldHint"] == true)
@@ -4404,7 +4574,11 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
     idempotent.sort_unstable();
-    assert_eq!(idempotent, ["list_colors"], "{idempotent:?}");
+    assert_eq!(
+        idempotent,
+        ["list_colors", "match_colors"],
+        "{idempotent:?}"
+    );
 }
 
 /// A typo'd or retired parameter must fail the whole five-tool call with an
@@ -4442,6 +4616,11 @@ fn stdio_tool_requests_reject_unknown_fields_without_touching_the_canvas() {
             "bg_color",
         ),
         ("list_colors", json!({"format":"hex"}), "format"),
+        (
+            "match_colors",
+            json!({"colors":["#FF8800"],"tolerance":1}),
+            "tolerance",
+        ),
         ("draw_batch", json!({"ops":[],"format":"png"}), "format"),
         ("undo", json!({"count":1}), "count"),
         (
@@ -5740,11 +5919,11 @@ fn stdio_replace_color_map_replaces_in_one_pass_and_rejects_conflicts() {
     assert_eq!(tool_png(&still), replaced_png);
 }
 
-/// #60 (T5): the `draw_batch` description and the server instructions document
-/// the unified pixels/copy/replace contract — the down-right clipped brush
-/// footprint with no grid alignment, `skip_empty`'s two behaviours and the
-/// mutually exclusive `from`/`to` vs `map` forms — and the retired
-/// grid-alignment wording is gone.
+/// #60 (T5) / #75 (T3): the `draw_batch` description documents the unified
+/// pixels/copy/replace contract — the down-right clipped brush footprint with
+/// no grid alignment, `skip_empty`'s two behaviours and the mutually exclusive
+/// `from`/`to` vs `map` forms — and the retired grid-alignment wording is gone
+/// from the descriptions and the slim instructions alike.
 #[test]
 fn stdio_tool_descriptions_document_skip_empty_map_and_the_pixels_contract() {
     let output = tempfile::tempdir().expect("output directory");
@@ -5773,13 +5952,9 @@ fn stdio_tool_descriptions_document_skip_empty_map_and_the_pixels_contract() {
     for phrase in ["skip_empty", "map", "互斥", "不串色", "向右下", "透明叠加"] {
         assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
     }
+    // #75 (T3): the slim instructions defer the pixels/copy/replace contract to
+    // the `draw_batch` description asserted above.
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["skip_empty", "map", "互斥", "不串色"] {
-        assert!(
-            instructions.contains(phrase),
-            "{phrase} missing from: {instructions}"
-        );
-    }
     // The retired thick-brush alignment rule and the retired destination
     // rejection are gone from both documents.
     for retired in ["必须是 N 的倍数", "或目标越界整次拒绝"] {
@@ -5831,13 +6006,13 @@ fn stdio_undo_description_and_instructions_document_the_16_step_limit() {
     }
 }
 
-/// #62 (T7): the `save_image` description and the server instructions document
-/// the `return_preview` rules — `pixel` (the default) attaches only the light
-/// 8x pixel-art PNG and never the pattern sheet, `none` attaches no PNG at
-/// all, `all` attaches every exported PNG — and the `draw_batch` description
-/// and instructions keep documenting the aggregated pre-validation (at most
-/// the first 10 step-numbered errors) and the closest-candidate suggestions
-/// next to the embedded canvas summary.
+/// #62 (T7) / #75 (T3): the `save_image` description documents the
+/// `return_preview` rules — `pixel` (the default) attaches only the light 8x
+/// pixel-art PNG and never the pattern sheet, `none` attaches no PNG at all,
+/// `all` attaches every exported PNG — and the `draw_batch` description keeps
+/// documenting the aggregated pre-validation (at most the first 10
+/// step-numbered errors) and the closest-candidate suggestions next to the
+/// embedded canvas summary; the slim instructions only keep the export step.
 #[test]
 fn stdio_tool_descriptions_document_the_export_preview_and_batch_diagnostics() {
     let output = tempfile::tempdir().expect("output directory");
@@ -5872,7 +6047,9 @@ fn stdio_tool_descriptions_document_the_export_preview_and_batch_diagnostics() {
     ] {
         assert!(save.contains(phrase), "{phrase} missing from: {save}");
     }
-    for phrase in ["return_preview", "只附带 1 张 8 倍像素画", "不附带任何 PNG"] {
+    // #75 (T3): the slim instructions keep the export step in the workflow and
+    // leave the `return_preview` matrix to the `save_image` description.
+    for phrase in ["save_image", "导出"] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -5882,12 +6059,10 @@ fn stdio_tool_descriptions_document_the_export_preview_and_batch_diagnostics() {
     let batch = tool(&listed, "draw_batch")["description"]
         .as_str()
         .unwrap_or_default();
+    // #75 (T3): the aggregated pre-validation stays documented on `draw_batch`
+    // and is no longer repeated in the instructions.
     for phrase in ["预校验", "前 10 条", "最接近的候选", "画布摘要"] {
         assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
-        assert!(
-            instructions.contains(phrase),
-            "{phrase} missing from: {instructions}"
-        );
     }
 }
 
@@ -6327,12 +6502,13 @@ fn stdio_symmetry_and_every_new_primitive_compose_end_to_end() {
     );
 }
 
-/// #70 (T7): the documentation closing pass — the `create_canvas` /
+/// #70 (T7) / #75 (T3): the documentation closing pass — the `create_canvas` /
 /// `draw_batch` descriptions and the server instructions all document the
 /// complete kept op surface: the eight new primitives and the request-scoped
 /// `sprites` templates, with the `symmetry` scope's axis, half-integer
 /// centers, nesting cap and expanded step counting spelled out next to the
-/// honest 18-op count, and no out-of-scope drawing ability ever promised.
+/// honest 18-op count (on `draw_batch`, the op contract reference), and no
+/// out-of-scope drawing ability ever promised.
 #[test]
 fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive() {
     let output = tempfile::tempdir().expect("output directory");
@@ -6359,7 +6535,9 @@ fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive()
         let description = tool(&listed, name)["description"]
             .as_str()
             .unwrap_or_default();
-        // The eight new primitives and the request-scoped templates.
+        // The eight new primitives and the request-scoped templates — the
+        // #75 (T3) slim `create_canvas` description names them and defers the
+        // per-op contracts to `draw_batch`.
         for phrase in [
             "grid",
             "sprite",
@@ -6376,23 +6554,35 @@ fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive()
                 "{phrase} missing from {name}: {description}"
             );
         }
-        // The `symmetry` scope contract: axis, half-integer centers, nesting
-        // cap and expanded step counting.
-        for phrase in [
-            "18 种操作",
-            "axis",
-            "center_x",
-            "center_y",
-            "0.5",
-            "嵌套不超过 2 层",
-            "1024 步",
-            "- 清为空格（不是 H2 白豆）",
-        ] {
-            assert!(
-                description.contains(phrase),
-                "{phrase} missing from {name}: {description}"
-            );
-        }
+    }
+    // The `symmetry` scope contract: axis, half-integer centers, nesting
+    // cap and expanded step counting — kept on the batch op reference.
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "18 种操作",
+        "axis",
+        "center_x",
+        "center_y",
+        "0.5",
+        "嵌套不超过 2 层",
+        "1024 步",
+        "- 清为空格（不是 H2 白豆）",
+    ] {
+        assert!(
+            batch.contains(phrase),
+            "{phrase} missing from draw_batch: {batch}"
+        );
+    }
+    for name in ["create_canvas", "draw_batch"] {
+        let description = tool(&listed, name)["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            description.contains("18 种操作"),
+            "18 种操作 missing from {name}: {description}"
+        );
     }
 
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
@@ -6418,7 +6608,8 @@ fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive()
         );
     }
 
-    // The spec's out-of-scope abilities are never promised anywhere.
+    // The spec's out-of-scope abilities are never promised anywhere; #75 (T3):
+    // dithering may only appear as the flat-shading prohibition 「避免抖动」.
     let mut copy = instructions.to_string();
     for name in ["create_canvas", "draw_batch"] {
         copy.push('\n');
@@ -6428,10 +6619,504 @@ fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive()
                 .unwrap_or_default(),
         );
     }
-    for out_of_scope in ["gradient", "dither", "渐变", "抖动", "像素文字"] {
+    for out_of_scope in ["gradient", "dither", "渐变", "像素文字"] {
         assert!(
             !copy.contains(out_of_scope),
             "{out_of_scope} promised in: {copy}"
         );
+    }
+    for (start, _) in copy.match_indices("抖动") {
+        assert!(
+            copy[..start].ends_with("避免"),
+            "dithering promised instead of avoided in: {copy}"
+        );
+    }
+}
+
+/// #55 / #73 (T1), highest seam: `match_colors` runs end to end over the
+/// protocol layer — before any canvas it matches inside the requested `palette`
+/// and normalizes each input color to an uppercase `#RRGGBB`, a created canvas
+/// locks the answer to its palette (an explicit `palette` is ignored and the
+/// first line says so), `top_k` picks the candidate count, and a repeated call
+/// answers byte-identically.
+#[test]
+fn stdio_match_colors_matches_the_locked_palette_end_to_end() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    let matched = process.request(
+        2,
+        "tools/call",
+        json!({"name":"match_colors","arguments":{
+            "colors":["#FEFFFF"," #fF8800 "],
+            "palette":"24",
+            "top_k":2
+        }}),
+    );
+    assert!(!tool_failed(&matched), "{matched}");
+    assert_eq!(
+        matched["content"][0]["text"].as_str().unwrap(),
+        "24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+         #FEFFFF -> 雪白 H2 #FEFFFF (Δ=0.000) | 米粉 E16 #FFF3EB (Δ=0.033)\n\
+         #FF8800 -> 橙黄 A7 #FE8B4C (Δ=0.035) | 橘黄 A6 #FEAC4C (Δ=0.079)"
+    );
+    let again = process.request(
+        3,
+        "tools/call",
+        json!({"name":"match_colors","arguments":{
+            "colors":["#FEFFFF"," #fF8800 "],
+            "palette":"24",
+            "top_k":2
+        }}),
+    );
+    assert_eq!(
+        serde_json::to_string(&again["result"]).unwrap(),
+        serde_json::to_string(&matched["result"]).unwrap(),
+        "a repeated call must answer byte-identically"
+    );
+
+    // With a canvas the answer is locked to its palette — 纯白 H1 is 221-only,
+    // so it can never appear inside the locked 24 table.
+    let created = process.request(
+        4,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24","preview":"pixel"}}),
+    );
+    assert!(!tool_failed(&created), "{created}");
+    let locked = process.request(
+        5,
+        "tools/call",
+        json!({"name":"match_colors","arguments":{"colors":["#FDFBFF"],"palette":"221","top_k":3}}),
+    );
+    assert!(!tool_failed(&locked), "{locked}");
+    let text = locked["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        text,
+        "当前图纸已锁定 24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+         #FDFBFF -> 雪白 H2 #FEFFFF (Δ=0.010) | 米粉 E16 #FFF3EB (Δ=0.027) | 肉粉 E11 #FCDDD2 (Δ=0.080)"
+    );
+    assert!(!text.contains("纯白 H1"), "{text}");
+
+    let short = process.request(
+        6,
+        "tools/call",
+        json!({"name":"match_colors","arguments":{"colors":["#FDFBFF"],"top_k":1}}),
+    );
+    assert_eq!(
+        short["content"][0]["text"].as_str().unwrap(),
+        "当前图纸已锁定 24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+         #FDFBFF -> 雪白 H2 #FEFFFF (Δ=0.010)"
+    );
+}
+
+/// #55 / #73 (T1), highest seam: every bad `match_colors` input rejects the
+/// whole call — `colors` outside 1..=64, `top_k` outside 1..=10 and the
+/// aggregated illegal-hex list with 1-based positions and raw values (capped at
+/// ten items) — while the call stays pure reading: the canvas, its locked
+/// palette and the undo history are exactly what they were.
+#[test]
+fn stdio_match_colors_rejects_bad_input_and_never_touches_the_canvas() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24","preview":"pixel"}}),
+    );
+    let blank = tool_png(&created);
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[{"type":"pixels","pixels":"0 0 纯黑"}]}}),
+    );
+    let painted = tool_png(&drawn);
+
+    let mut id = 4u64;
+    let mut call = |arguments: Value| {
+        let response = process.exchange(
+            id,
+            "tools/call",
+            json!({"name":"match_colors","arguments":arguments}),
+        );
+        id += 1;
+        assert!(tool_failed(&response), "{response}");
+        failure_text(&response)
+    };
+
+    let empty = call(json!({"colors":[]}));
+    assert!(
+        empty.contains("colors") && empty.contains("不能为空"),
+        "{empty}"
+    );
+
+    let mut oversized = Vec::new();
+    oversized.extend(std::iter::repeat_n("#000000", 65));
+    let oversized = call(json!({"colors":oversized}));
+    assert!(
+        oversized.contains("64") && oversized.contains("65"),
+        "{oversized}"
+    );
+
+    for bad in [0, 11] {
+        let text = call(json!({"colors":["#000000"],"top_k":bad}));
+        assert!(
+            text.contains("top_k") && text.contains("1 到 10") && text.contains(&format!("{bad}")),
+            "top_k={bad}: {text}"
+        );
+    }
+
+    let aggregated = call(json!({"colors":["#FEFFFF","fff","#FF880011","red",""]}));
+    assert!(aggregated.contains("共 4 个非法色值"), "{aggregated}");
+    assert!(
+        aggregated.contains("第 2 项「fff」") && aggregated.contains("3 位简写"),
+        "{aggregated}"
+    );
+    assert!(
+        aggregated.contains("第 3 项「#FF880011」") && aggregated.contains("8 位"),
+        "{aggregated}"
+    );
+    assert!(
+        aggregated.contains("第 4 项「red」") && aggregated.contains("非法字符"),
+        "{aggregated}"
+    );
+    assert!(
+        aggregated.contains("第 5 项「」") && aggregated.contains("空字符串"),
+        "{aggregated}"
+    );
+
+    let mut many = vec!["#FEFFFF"];
+    many.extend(std::iter::repeat_n("zzz", 12));
+    let capped = call(json!({"colors":many}));
+    assert!(
+        capped.contains("共 12 个非法色值") && capped.contains("前 10"),
+        "{capped}"
+    );
+    assert!(capped.contains("第 2 项"), "{capped}");
+    assert!(capped.contains("第 11 项"), "{capped}");
+    assert!(!capped.contains("第 12 项"), "{capped}");
+
+    // Pure reading, on the success path and every rejection alike: the canvas
+    // is still the painted one and the history still holds exactly the one
+    // draw_batch step.
+    let matched = process.request(
+        id,
+        "tools/call",
+        json!({"name":"match_colors","arguments":{"colors":["#FEFFFF"],"top_k":1}}),
+    );
+    id += 1;
+    assert!(!tool_failed(&matched), "{matched}");
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"after-match","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(tool_png(&still), painted);
+    let undone = process.request(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(tool_png(&undone), blank);
+    let empty_undo = process.exchange(id + 1, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty_undo), "{empty_undo}");
+}
+
+/// Whether the copy names a retired geometry parameter (`cx` / `cy` / `rx` /
+/// `ry`) as a bare token — historical-errata noise the slim instructions and
+/// tool descriptions must not carry. Letters around a match (the `ry` inside
+/// `symmetry`, say) do not count as naming the parameter.
+fn mentions_retired_param(text: &str) -> bool {
+    for token in ["cx", "cy", "rx", "ry"] {
+        for (start, _) in text.match_indices(token) {
+            let before = text[..start].chars().next_back();
+            let after = text[start + token.len()..].chars().next();
+            let edge = |c: Option<char>| c.is_none_or(|c| !c.is_ascii_alphabetic());
+            if edge(before) && edge(after) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// #55 / #75 (T3): the server instructions read like one compact perler-bead
+/// workflow note instead of a historical errata list — exactly the six kept
+/// tools, the complete eighteen-op list, the recommended single-round workflow
+/// (palette → canvas → batch → export), the flat-shading style guide and the
+/// merge-your-strokes etiquette, with no retired-parameter noise and well
+/// under the pre-slim 2,945-character budget.
+#[test]
+fn stdio_instructions_slim_to_a_flat_shading_single_round_workflow() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    let initialized = process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "slim-instructions-test", "version": "1"}
+        }),
+    );
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+
+    // Exactly the six kept tools, each named.
+    assert!(instructions.contains("6 个工具"), "{instructions}");
+    for name in [
+        "create_canvas",
+        "draw_batch",
+        "list_colors",
+        "match_colors",
+        "undo",
+        "save_image",
+    ] {
+        assert!(
+            instructions.contains(name),
+            "{name} missing from: {instructions}"
+        );
+    }
+
+    // The complete eighteen-op list, count and names together.
+    assert!(instructions.contains("18 种操作"), "{instructions}");
+    for op in [
+        "pixels",
+        "line",
+        "rect",
+        "triangle",
+        "circle",
+        "ellipse",
+        "diamond",
+        "curve",
+        "grid",
+        "polygon",
+        "rounded_rect",
+        "flood_fill",
+        "replace_color",
+        "copy_region",
+        "mirror",
+        "outline",
+        "sprite",
+        "symmetry",
+    ] {
+        assert!(
+            instructions.contains(op),
+            "op {op} missing from: {instructions}"
+        );
+    }
+
+    // The recommended single-round workflow, in order.
+    for phrase in ["定精简色盘", "铺底", "补色块", "自查", "导出"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+    let workflow = instructions
+        .split("推荐单轮工作流")
+        .nth(1)
+        .unwrap_or_default();
+    let steps: Vec<usize> = ["match_colors", "create_canvas", "draw_batch", "save_image"]
+        .iter()
+        .map(|step| {
+            workflow
+                .find(step)
+                .unwrap_or_else(|| panic!("{step} missing from the workflow: {instructions}"))
+        })
+        .collect();
+    assert!(
+        steps.windows(2).all(|pair| pair[0] < pair[1]),
+        "single-round workflow out of order: {instructions}"
+    );
+
+    // One submission per multiple strokes, never parallel drawing calls.
+    for phrase in ["合并", "禁止并行"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+
+    // The perler-bead style guide: clean flat shading, a restrained palette,
+    // no dithering and no stray single beads — plus which op family to reach
+    // for in each situation.
+    for phrase in [
+        "扁平色块",
+        "flat shading",
+        "克制",
+        "避免抖动",
+        "零散",
+        "精细局部",
+        "大块面",
+        "对称结构",
+        "包边",
+    ] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+
+    // No historical noise: no redo guidance, no retired parameters, no
+    // internal names, no errata talk.
+    for noise in [
+        "redo",
+        "重做",
+        "已废弃",
+        "已废止",
+        "旧参数",
+        "勘误",
+        "内部函数",
+    ] {
+        assert!(
+            !instructions.contains(noise),
+            "{noise} still in: {instructions}"
+        );
+    }
+    assert!(
+        !mentions_retired_param(instructions),
+        "retired parameter named in: {instructions}"
+    );
+
+    // The slim budget: clearly below the pre-slim 2,945 characters.
+    let length = instructions.chars().count();
+    assert!(
+        length <= 1_200,
+        "instructions grew to {length} chars: {instructions}"
+    );
+}
+
+/// #55 / #75 (T3): the six tool descriptions drop the historical errata —
+/// retired diamond parameters, internal names, `redo` steering and duplicated
+/// op-by-op explanations — while every key contract stays discoverable (size
+/// and step caps, whole-batch rejection on an illegal color, clipping and
+/// out-of-range rules, export modes and filename rules), and the six together
+/// stay well under the pre-slim 6,859-character budget.
+#[test]
+fn stdio_tool_descriptions_stay_slim_and_keep_the_key_contracts() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+
+    let mut total = 0usize;
+    for name in [
+        "create_canvas",
+        "list_colors",
+        "match_colors",
+        "draw_batch",
+        "undo",
+        "save_image",
+    ] {
+        let description = tool(&listed, name)["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(!description.is_empty(), "{name} lost its description");
+        total += description.chars().count();
+        for noise in [
+            "redo",
+            "重做",
+            "已废弃",
+            "已废止",
+            "旧参数",
+            "勘误",
+            "内部函数",
+        ] {
+            assert!(
+                !description.contains(noise),
+                "{noise} still in {name}: {description}"
+            );
+        }
+        assert!(
+            !mentions_retired_param(description),
+            "retired parameter named in {name}: {description}"
+        );
+    }
+    assert!(total <= 5_200, "the six descriptions grew to {total} chars");
+
+    // Key contracts stay discoverable next to the schema constraints.
+    let description = |name: &str| {
+        tool(&listed, name)["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let create = description("create_canvas");
+    for phrase in [
+        "1 到 128",
+        "色表",
+        "锁定",
+        "不覆盖已有图纸",
+        "background_color",
+        "互斥",
+    ] {
+        assert!(create.contains(phrase), "{phrase} missing from: {create}");
+    }
+    let batch = description("draw_batch");
+    for phrase in [
+        "1024 步",
+        "2 MiB（2097152 字节）",
+        "65536",
+        "16384",
+        "整批拒绝",
+        "裁剪",
+        "-128",
+        "256",
+        "颜色非法",
+    ] {
+        assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
+    }
+    let save = description("save_image");
+    for phrase in [
+        "pixel",
+        "pattern",
+        "both",
+        "不覆盖",
+        "-pattern",
+        "200 字节",
+        "Windows 设备名",
+        "return_preview",
+    ] {
+        assert!(save.contains(phrase), "{phrase} missing from: {save}");
+    }
+    let undo = description("undo");
+    for phrase in ["16 步", "大于等于 1", "撤回后无法再恢复"] {
+        assert!(undo.contains(phrase), "{phrase} missing from: {undo}");
+    }
+    let matched = description("match_colors");
+    for phrase in ["Oklab", "top_k", "1 到 10", "聚合报错", "只读"] {
+        assert!(matched.contains(phrase), "{phrase} missing from: {matched}");
+    }
+    let list = description("list_colors");
+    for phrase in ["#RRGGBB", "series", "A、B、C、D、E、F、G、H、M"] {
+        assert!(list.contains(phrase), "{phrase} missing from: {list}");
+    }
+}
+
+/// #55 / #76 (T4): the repo docs name every tool `tools/list` publishes, so a
+/// reader never meets a stale surface. Lightweight on purpose — the tool-name
+/// sets must agree, the prose is free to differ.
+#[test]
+fn stdio_repo_docs_name_every_published_tool() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+    let names: Vec<&str> = listed["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("tool name"))
+        .collect();
+    assert_eq!(names.len(), 6, "{listed}");
+
+    for (path, doc) in [
+        ("AGENTS.md", include_str!("../AGENTS.md")),
+        ("README.md", include_str!("../README.md")),
+        ("README.zh-CN.md", include_str!("../README.zh-CN.md")),
+    ] {
+        for name in &names {
+            assert!(doc.contains(*name), "{path} does not name {name}");
+        }
     }
 }
