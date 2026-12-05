@@ -3730,6 +3730,55 @@ fn stdio_replace_color_keeps_history_and_composes_inside_batches() {
     assert_eq!(response_png(&undone), blank);
 }
 
+/// #60 (T5): `copy_region`'s `skip_empty` over the wire — `false` covers the
+/// destination block cell for cell (source 空格 included), `true` overlays
+/// only the source's beads and keeps the destination cells under source 空格.
+#[test]
+fn stdio_copy_region_skip_empty_overlays_only_beads() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":6,"height":1,"palette":"24"}}),
+    );
+    // Row: [正红, 空格, 纯黑, 纯黑, 纯黑, 纯黑].
+    process.request(
+        3,
+        "tools/call",
+        one_op(
+            "pixels",
+            json!({"pixels":"0 0 正红 1 0 - 2 0 纯黑 3 0 纯黑 4 0 纯黑 5 0 纯黑"}),
+        ),
+    );
+    // Source [正红, 空格] onto (2, 0) with skip_empty, onto (4, 0) without.
+    let copied = process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":0,"tx":2,"ty":0,"skip_empty":true},
+            {"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":0,"tx":4,"ty":0,"skip_empty":false}
+        ]}}),
+    );
+    assert!(!tool_failed(&copied), "{copied}");
+    let text = copied["content"][0]["text"].as_str().unwrap();
+    // 1 changed cell in the overlay + 2 in the covered block.
+    assert!(text.contains("共绘制 3 个格"), "{text}");
+    let img = image::load_from_memory(&tool_png(&copied)).unwrap();
+    let rgb = img.to_rgb8();
+    let red = [0xFC, 0x3D, 0x46];
+    let black = [0, 0, 0];
+    // The overlay copy keeps 纯黑 under the source's 空格 …
+    assert_eq!(cell(&rgb, 2, 0), red, "overlay bead");
+    assert_eq!(cell(&rgb, 3, 0), black, "overlay keeps the bead");
+    // … the covered block gets the 空格 too.
+    assert_eq!(cell(&rgb, 4, 0), red, "covered bead");
+    assert_eq!(img.to_rgba8().get_pixel(40, 0).0[3], 0, "covered 空格");
+    // The source stays put.
+    assert_eq!(cell(&rgb, 0, 0), red, "source bead");
+    assert_eq!(img.to_rgba8().get_pixel(8, 0).0[3], 0, "source 空格");
+}
+
 #[test]
 fn stdio_save_image_rejects_empty_stems_and_dot_dash_prefixed_names() {
     let output = tempfile::tempdir().unwrap();

@@ -655,8 +655,9 @@ fn apply_draw_op(
             dy,
             tx,
             ty,
+            skip_empty,
         }) => canvas
-            .copy_region(*x0, *y0, *x1, *y1, *dx, *dy, *tx, *ty)
+            .copy_region(*x0, *y0, *x1, *y1, *dx, *dy, *tx, *ty, *skip_empty)
             .map(|outcome| StepOutcome::quiet(outcome.written)),
         DrawOp::Pixels(DrawPixelsRequest { brush, .. }) => {
             // `draw_batch` parses every payload once before the first op runs

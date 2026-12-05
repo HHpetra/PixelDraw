@@ -1253,10 +1253,13 @@ impl Canvas {
     /// Pass exactly one address pair: relative `(dx, dy)`, or absolute
     /// destination top-left `(tx, ty)`. A source endpoint or a destination
     /// rectangle outside the canvas is rejected and the canvas is left
-    /// unchanged. The source stays; empty cells in the block overwrite the
-    /// destination. When the copy would not change any cell — a `(0, 0)`
-    /// offset, a uniform block copied onto matching beads — nothing is written
-    /// and no undo step is recorded.
+    /// unchanged. The source stays. `skip_empty` decides what the source's
+    /// empty cells (空格) do at the destination: `false` covers the destination
+    /// block cell for cell (empty cells included), `true` overlays only beads
+    /// and leaves the destination cells under source empty cells untouched.
+    /// When the copy would not change any cell — a `(0, 0)` offset, a uniform
+    /// block copied onto matching beads — nothing is written and no undo step
+    /// is recorded.
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn copy_region(
         &mut self,
@@ -1268,8 +1271,9 @@ impl Canvas {
         dy: Option<i32>,
         tx: Option<i32>,
         ty: Option<i32>,
+        skip_empty: bool,
     ) -> Result<RegionOutcome, CanvasError> {
-        self.transplant_region(x0, y0, x1, y1, dx, dy, tx, ty)
+        self.transplant_region(x0, y0, x1, y1, dx, dy, tx, ty, skip_empty)
     }
 
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
@@ -1283,6 +1287,7 @@ impl Canvas {
         dy: Option<i32>,
         tx: Option<i32>,
         ty: Option<i32>,
+        skip_empty: bool,
     ) -> Result<RegionOutcome, CanvasError> {
         let address = match (dx, dy, tx, ty) {
             (Some(dx), Some(dy), None, None) => RegionAddress::Delta(dx, dy),
@@ -1346,7 +1351,14 @@ impl Canvas {
         let mut next = self.cells.clone();
         // One scan over the affected cells yields `written`; `changed` is just
         // its `> 0` form, so no second whole-grid comparison is needed.
-        let written = blit_region(&mut next, &self.cells, self.width, &buffer, &place);
+        let written = blit_region(
+            &mut next,
+            &self.cells,
+            self.width,
+            &buffer,
+            &place,
+            skip_empty,
+        );
         let outcome = RegionOutcome {
             changed: written > 0,
             written,
@@ -1430,19 +1442,25 @@ struct PlacedRegion {
 ///
 /// Returns how many distinct cells end up with a different bead code: each
 /// destination cell is compared exactly once against `before`, the untouched
-/// grid.
+/// grid. With `skip_empty` the buffer's empty cells (空格) are not stamped at
+/// all — the destination keeps whatever it held under them.
 fn blit_region(
     cells: &mut [Cell],
     before: &[Cell],
     width: u32,
     buffer: &[Cell],
     place: &PlacedRegion,
+    skip_empty: bool,
 ) -> usize {
     let mut written = 0;
     for row in 0..place.h {
         for col in 0..place.w {
+            let source = buffer[(row * place.w + col) as usize];
+            if skip_empty && source.is_none() {
+                continue;
+            }
             let index = ((place.ty + row) * width + (place.tx + col)) as usize;
-            cells[index] = buffer[(row * place.w + col) as usize];
+            cells[index] = source;
             if before[index] != cells[index] {
                 written += 1;
             }
@@ -2218,7 +2236,7 @@ mod tests {
         assert_eq!(canvas.flood_fill(0, 0, "正红").unwrap(), 0);
         assert_eq!(
             canvas
-                .copy_region(0, 0, 1, 1, Some(0), Some(0), None, None)
+                .copy_region(0, 0, 1, 1, Some(0), Some(0), None, None, false)
                 .unwrap()
                 .written,
             0
@@ -2543,7 +2561,7 @@ mod tests {
         // A uniform block copied onto matching beads changes no cell: nothing
         // is written and no undo step is recorded.
         let copied = canvas
-            .copy_region(0, 0, 2, 2, Some(2), Some(2), None, None)
+            .copy_region(0, 0, 2, 2, Some(2), Some(2), None, None, false)
             .unwrap();
         assert!(!copied.changed);
         assert_eq!(copied.written, 0);
@@ -2555,7 +2573,7 @@ mod tests {
         let before = canvas.codes().to_vec();
         let undo = canvas.undo_len();
         let copied = canvas
-            .copy_region(1, 1, 2, 1, Some(0), Some(2), None, None)
+            .copy_region(1, 1, 2, 1, Some(0), Some(2), None, None, false)
             .unwrap();
         // Independent oracle: count the cells that differ between the public
         // before/after grid views.
@@ -2586,7 +2604,7 @@ mod tests {
             .unwrap();
         let before_overlap = overlap.codes().to_vec();
         let copied = overlap
-            .copy_region(1, 1, 2, 2, Some(1), Some(0), None, None)
+            .copy_region(1, 1, 2, 2, Some(1), Some(0), None, None, false)
             .unwrap();
         // The source stays and the shared column (2, 1)/(2, 2) already holds
         // red, so only the new right column turns red: two changes.
@@ -2884,6 +2902,57 @@ mod tests {
             0
         );
         assert_eq!(canvas.undo_len(), 0);
+    }
+
+    /// #60 (T5): `skip_empty` decides what the source's 空格 cells do at the
+    /// destination — `false` covers the destination block cell for cell
+    /// (empty cells included), `true` overlays only the source's beads and
+    /// leaves each destination cell under a source 空格 untouched. Expected
+    /// rows come from the ticket: 「false 目标整块覆盖（空格也覆盖）；
+    /// true 时源区域空格不覆盖目标格子」.
+    #[test]
+    fn copy_region_skip_empty_false_covers_empty_cells_and_true_keeps_them() {
+        // Source row [正红, 空格] onto destination beads [纯黑, 纯黑].
+        let mut covered = Canvas::new_empty(4, 1, PaletteMode::Colors24).unwrap();
+        covered
+            .paint(
+                &[
+                    stamp(0, 0, "正红"),
+                    stamp(2, 0, "纯黑"),
+                    stamp(3, 0, "纯黑"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let outcome = covered
+            .copy_region(0, 0, 1, 0, None, None, Some(2), Some(0), false)
+            .unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.written, 2);
+        assert_eq!(covered.codes(), &[Some("F2"), None, Some("F2"), None][..]);
+
+        // The same copy with skip_empty keeps the destination bead under the
+        // source's empty cell: only one cell changes.
+        let mut overlay = Canvas::new_empty(4, 1, PaletteMode::Colors24).unwrap();
+        overlay
+            .paint(
+                &[
+                    stamp(0, 0, "正红"),
+                    stamp(2, 0, "纯黑"),
+                    stamp(3, 0, "纯黑"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let outcome = overlay
+            .copy_region(0, 0, 1, 0, None, None, Some(2), Some(0), true)
+            .unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.written, 1);
+        assert_eq!(
+            overlay.codes(),
+            &[Some("F2"), None, Some("F2"), Some("H7")][..]
+        );
     }
 
     #[test]
@@ -4215,19 +4284,19 @@ mod tests {
         let undo = canvas.undo_len();
 
         let err = canvas
-            .copy_region(0, 0, 4, 0, Some(0), Some(0), None, None)
+            .copy_region(0, 0, 4, 0, Some(0), Some(0), None, None, false)
             .unwrap_err();
         assert_eq!(err.to_string(), "坐标越界：(4, 0) 不在 0..4 x 0..3 范围内");
 
         let err = canvas
-            .copy_region(0, 0, 1, 0, Some(3), Some(0), None, None)
+            .copy_region(0, 0, 1, 0, Some(3), Some(0), None, None, false)
             .unwrap_err();
         assert_eq!(
             err.to_string(),
             "目标区域越界：起点 (3, 0) 加尺寸 2x1 超出 0..4 x 0..3。请调整 dx/dy 或 tx/ty。"
         );
         let err = canvas
-            .copy_region(0, 0, 0, 0, None, None, Some(-1), Some(0))
+            .copy_region(0, 0, 0, 0, None, None, Some(-1), Some(0), false)
             .unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -4235,19 +4304,39 @@ mod tests {
         );
         assert!(
             canvas
-                .copy_region(0, 0, 0, 0, Some(i32::MIN), Some(i32::MAX), None, None)
+                .copy_region(
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(i32::MIN),
+                    Some(i32::MAX),
+                    None,
+                    None,
+                    false
+                )
                 .is_err()
         );
         assert!(
             canvas
-                .copy_region(0, 0, 0, 0, None, None, Some(i32::MAX), Some(i32::MIN))
+                .copy_region(
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(i32::MAX),
+                    Some(i32::MIN),
+                    false
+                )
                 .is_err()
         );
 
         canvas.begin_batch();
         assert!(
             canvas
-                .copy_region(0, 0, 9, 0, Some(1), Some(0), None, None)
+                .copy_region(0, 0, 9, 0, Some(1), Some(0), None, None, false)
                 .is_err()
         );
         canvas.end_batch();
@@ -4261,13 +4350,13 @@ mod tests {
         let mut canvas = Canvas::new(4, 2, PaletteMode::Colors24).unwrap();
         let codes = canvas.codes().to_vec();
         let same_place = canvas
-            .copy_region(0, 0, 1, 1, Some(0), Some(0), None, None)
+            .copy_region(0, 0, 1, 1, Some(0), Some(0), None, None, false)
             .unwrap();
         assert!(!same_place.changed);
         assert_eq!(same_place.written, 0);
         assert_eq!(canvas.undo_len(), 0);
         let onto_matching = canvas
-            .copy_region(0, 0, 1, 0, Some(2), Some(0), None, None)
+            .copy_region(0, 0, 1, 0, Some(2), Some(0), None, None, false)
             .unwrap();
         assert!(!onto_matching.changed);
         assert_eq!(canvas.codes(), &codes[..]);
@@ -4276,7 +4365,7 @@ mod tests {
         let mut empty = Canvas::new_empty(4, 2, PaletteMode::Colors221).unwrap();
         assert!(
             !empty
-                .copy_region(0, 0, 1, 0, Some(2), Some(1), None, None)
+                .copy_region(0, 0, 1, 0, Some(2), Some(1), None, None, false)
                 .unwrap()
                 .changed
         );
@@ -4285,7 +4374,7 @@ mod tests {
 
         let mut red = Canvas::new_with_color(4, 2, PaletteMode::Colors24, "正红").unwrap();
         assert!(
-            !red.copy_region(0, 0, 1, 0, None, None, Some(2), Some(0))
+            !red.copy_region(0, 0, 1, 0, None, None, Some(2), Some(0), false)
                 .unwrap()
                 .changed
         );
@@ -4298,7 +4387,7 @@ mod tests {
         let undo = canvas.undo_len();
         assert!(
             !canvas
-                .copy_region(0, 0, 0, 0, Some(0), Some(0), None, None)
+                .copy_region(0, 0, 0, 0, Some(0), Some(0), None, None, false)
                 .unwrap()
                 .changed
         );
@@ -4308,7 +4397,7 @@ mod tests {
         canvas.begin_batch();
         assert!(
             !canvas
-                .copy_region(1, 0, 1, 0, Some(0), Some(0), None, None)
+                .copy_region(1, 0, 1, 0, Some(0), Some(0), None, None, false)
                 .unwrap()
                 .changed
         );
@@ -4323,7 +4412,7 @@ mod tests {
             .paint(&[stamp(0, 0, "正红"), stamp(1, 0, "纯黑")], BrushSize::One)
             .unwrap();
         let outcome = canvas
-            .copy_region(0, 0, 1, 0, Some(2), Some(0), None, None)
+            .copy_region(0, 0, 1, 0, Some(2), Some(0), None, None, false)
             .unwrap();
         assert!(outcome.changed);
         assert_eq!(
@@ -4342,7 +4431,7 @@ mod tests {
             .paint(&[stamp(2, 0, "正红"), stamp(3, 0, "纯黑")], BrushSize::One)
             .unwrap();
         empty_source
-            .copy_region(0, 0, 1, 0, None, None, Some(2), Some(0))
+            .copy_region(0, 0, 1, 0, None, None, Some(2), Some(0), false)
             .unwrap();
         assert_eq!(empty_source.codes(), &[None, None, None, None]);
         assert_eq!(empty_source.undo_len(), 2);

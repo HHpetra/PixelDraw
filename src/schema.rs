@@ -481,6 +481,9 @@ pub(crate) struct RegionRequest {
     /// 目标区域左上角绝对 Y。与 dx/dy 互斥。
     #[serde(default)]
     pub(crate) ty: Option<i32>,
+    /// 可选，true 时源区域的空格不覆盖目标格子（透明叠加，只复制非空豆子）；默认 false，目标整块覆盖（空格也覆盖）
+    #[serde(default)]
+    pub(crate) skip_empty: bool,
 }
 
 /// One drawing step inside `draw_batch`. Discriminated by `type`.
