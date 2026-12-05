@@ -341,6 +341,9 @@ pub fn resolve_index(mode: PaletteMode, input: &str) -> Option<(usize, &'static 
         .find(|(_, color)| color.name == input || color.code.eq_ignore_ascii_case(input))
 }
 
+/// Lower bound on one [`suggest_colors`] answer: a thin match list is padded
+/// with the closest edit-distance colors.
+pub(crate) const MIN_SUGGESTIONS: usize = 3;
 /// Upper bound on one [`suggest_colors`] answer.
 pub(crate) const MAX_SUGGESTIONS: usize = 5;
 
@@ -353,8 +356,14 @@ pub(crate) const MAX_SUGGESTIONS: usize = 5;
 /// a substring of the Chinese name, then a simple edit distance against the
 /// name and the code — and the matches of the first tier that hit keep palette
 /// order (the distance tier keeps it on ties), so the suggestion list is
-/// stable across calls and carries at most [`MAX_SUGGESTIONS`] entries.
+/// stable across calls and carries between [`MIN_SUGGESTIONS`] and
+/// [`MAX_SUGGESTIONS`] entries. A blank input carries no signal at all and
+/// answers with no candidates.
 pub fn suggest_colors(mode: PaletteMode, input: &str) -> Vec<String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Vec::new();
+    }
     let upper = input.to_ascii_uppercase();
     let prefix: Vec<&Color> = mode
         .colors()
@@ -385,8 +394,19 @@ pub fn suggest_colors(mode: PaletteMode, input: &str) -> Vec<String> {
     } else {
         distant.iter().map(|&(_, color)| color).collect()
     };
-    tier.iter()
-        .take(MAX_SUGGESTIONS)
+    let mut picked: Vec<&Color> = tier.iter().copied().take(MAX_SUGGESTIONS).collect();
+    // A thin tier is padded from the distance ranking so an answer always
+    // carries between [`MIN_SUGGESTIONS`] and [`MAX_SUGGESTIONS`] candidates.
+    for &(_, color) in &distant {
+        if picked.len() >= MIN_SUGGESTIONS {
+            break;
+        }
+        if !picked.iter().any(|kept| kept.code == color.code) {
+            picked.push(color);
+        }
+    }
+    picked
+        .iter()
         .map(|color| format!("{}({})", color.name, color.code))
         .collect()
 }
@@ -830,6 +850,61 @@ mod tests {
             (3..=MAX_SUGGESTIONS).contains(&suggestions.len()),
             "{suggestions:?}"
         );
+    }
+
+    /// #61 (T6): suggestions never leave the palette locked at canvas creation
+    /// time. 「莫兰迪」 is a name substring of six 221 colors (M1、M2、M4、M9、
+    /// M10、M15), but the 144 palette only carries four of them and the answer
+    /// is exactly those four in `COLORS_144` order; the 24 palette's F prefix
+    /// answer carries no 221/144-only code such as F1 珊瑚红 or F3 火红.
+    #[test]
+    fn suggest_colors_stays_inside_the_locked_palette() {
+        assert_eq!(
+            suggest_colors(PaletteMode::Colors144, "莫兰迪").join("、"),
+            "莫兰迪绿(M1)、莫兰迪灰绿(M2)、莫兰迪米(M4)、莫兰迪灰棕(M9)"
+        );
+        let in_24 = suggest_colors(PaletteMode::Colors24, "f").join("、");
+        assert!(!in_24.contains("珊瑚红(F1)"), "{in_24}");
+        assert!(!in_24.contains("火红(F3)"), "{in_24}");
+    }
+
+    /// #61 (T6): a tier that only finds one or two colors is padded with the
+    /// closest edit-distance colors up to three candidates, so an unknown-color
+    /// error always carries 3~5 suggestions. 「正」 is a name substring of
+    /// exactly one 24-palette color (正红 F2), and that match keeps the front
+    /// of the list.
+    #[test]
+    fn suggest_colors_pads_a_short_match_list_up_to_three() {
+        let suggestions = suggest_colors(PaletteMode::Colors24, "正");
+        assert_eq!(suggestions.first().map(String::as_str), Some("正红(F2)"));
+        assert!(
+            (3..=MAX_SUGGESTIONS).contains(&suggestions.len()),
+            "{suggestions:?}"
+        );
+    }
+
+    /// #61 (T6): pure noise input still answers with a stable suggestion list —
+    /// the same candidates on every call, 3~5 of them, each a `中文名(色号)` of
+    /// the locked palette — while an empty input reports no candidates at all
+    /// instead of padding half the palette in.
+    #[test]
+    fn suggest_colors_is_stable_for_pure_noise_and_empty_for_no_input() {
+        for mode in [PaletteMode::Colors24, PaletteMode::Colors221] {
+            let first = suggest_colors(mode, "！！！");
+            assert_eq!(first, suggest_colors(mode, "！！！"));
+            assert!((3..=MAX_SUGGESTIONS).contains(&first.len()), "{first:?}");
+            for entry in &first {
+                let (name, code) = entry.split_once('(').unwrap_or_else(|| panic!("{entry}"));
+                let code = code.strip_suffix(')').unwrap_or_else(|| panic!("{entry}"));
+                assert!(
+                    mode.colors().iter().any(|c| c.name == name && c.code == code),
+                    "{entry} is not a {} palette entry",
+                    mode.as_str()
+                );
+            }
+        }
+        assert!(suggest_colors(PaletteMode::Colors221, "").is_empty());
+        assert!(suggest_colors(PaletteMode::Colors221, "   ").is_empty());
     }
 
     #[test]
