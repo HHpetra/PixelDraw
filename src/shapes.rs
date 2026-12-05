@@ -640,22 +640,76 @@ fn diamond_stroke_points_inner(
     outline_spans(raster.rows(), clip, |py| raster.span(py))
 }
 
+/// Manhattan distance between two integer points, in a width that cannot
+/// overflow when the endpoints sit at opposite `i32` extremes.
+fn manhattan(a: (i32, i32), b: (i32, i32)) -> i64 {
+    (i64::from(b.0) - i64::from(a.0)).abs() + (i64::from(b.1) - i64::from(a.1)).abs()
+}
+
 /// Connect sampled curve positions with Bresenham lines so short segments stay gap-free.
+///
+/// Consecutive samples that round to the same cell collapse, and each
+/// connection skips its first point because the previous connection (or the
+/// very first sample) already emitted it. The result therefore has no
+/// consecutive duplicate coordinates while keeping the first and last samples
+/// (the curve endpoints) and an 8-connected, gap-free path.
 fn chain_samples(samples: &[(f64, f64)]) -> Vec<(i32, i32)> {
     let mut points = Vec::new();
-    if samples.is_empty() {
+    let Some(&(fx, fy)) = samples.first() else {
         return points;
-    }
-    let mut prev = (samples[0].0.round() as i32, samples[0].1.round() as i32);
+    };
+    let mut prev = (fx.round() as i32, fy.round() as i32);
     points.push(prev);
     for &(fx, fy) in &samples[1..] {
         let next = (fx.round() as i32, fy.round() as i32);
         if next != prev {
-            points.extend(line_points(prev.0, prev.1, next.0, next.1));
+            points.extend(
+                line_points(prev.0, prev.1, next.0, next.1)
+                    .into_iter()
+                    .skip(1),
+            );
             prev = next;
         }
     }
     points
+}
+
+/// Sampling steps for a quadratic Bezier over the symmetric control polygon.
+///
+/// The span is `|c - p0| + |p1 - c|` (Manhattan), so reversing the path swaps
+/// the two legs and yields exactly the same count and cell trajectory.
+fn quadratic_bezier_steps(p0: (i32, i32), c: (i32, i32), p1: (i32, i32)) -> usize {
+    let span = manhattan(p0, c) + manhattan(c, p1);
+    (span * 4).clamp(8, 4096) as usize
+}
+
+/// Sampling steps for a cubic Bezier over the control polygon
+/// `p0 -> c1 -> c2 -> p1`.
+///
+/// The span is `|c1 - p0| + |c2 - c1| + |p1 - c2|` (Manhattan); reversing the
+/// path (`p1, c2, c1, p0`) walks the same three legs in the opposite order, so
+/// the count is direction independent.
+fn cubic_bezier_steps(p0: (i32, i32), c1: (i32, i32), c2: (i32, i32), p1: (i32, i32)) -> usize {
+    let span = manhattan(p0, c1) + manhattan(c1, c2) + manhattan(c2, p1);
+    (span * 4).clamp(8, 4096) as usize
+}
+
+/// Sampling steps for one uniform Catmull-Rom segment `p1 -> p2`.
+///
+/// The chord `p1..p2` alone is blind to the tangents, so two coincident
+/// waypoints with distant neighbors used to collapse to the floor. Uniform
+/// Catmull-Rom has tangent `(p2 - p0) / 2` at `p1` and `(p3 - p1) / 2` at
+/// `p2`; adding half of each tangent's Manhattan length keeps the segment
+/// smooth, while the 512 cap bounds what one segment may allocate.
+fn catmull_rom_segment_steps(
+    p0: (i32, i32),
+    p1: (i32, i32),
+    p2: (i32, i32),
+    p3: (i32, i32),
+) -> usize {
+    let chord = manhattan(p1, p2);
+    let tangents = (manhattan(p0, p2) + manhattan(p1, p3)) / 2;
+    ((chord + tangents) * 4).clamp(4, 512) as usize
 }
 
 /// Quadratic Bezier (P0, control, P1). Always includes both endpoints.
@@ -667,11 +721,10 @@ pub fn quadratic_bezier_points(
     x1: i32,
     y1: i32,
 ) -> Vec<(i32, i32)> {
+    let steps = quadratic_bezier_steps((x0, y0), (cx, cy), (x1, y1));
     let (x0, y0, cx, cy, x1, y1) = (
         x0 as f64, y0 as f64, cx as f64, cy as f64, x1 as f64, y1 as f64,
     );
-    let span = ((x1 - x0).abs() + (y1 - y0).abs() + (cx - x0).abs() + (cy - y0).abs()) as i32;
-    let steps = (span * 4).clamp(8, 4096) as usize;
     let mut samples = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         let t = i as f64 / steps as f64;
@@ -690,6 +743,7 @@ pub fn cubic_bezier_points(
     c2: (i32, i32),
     p1: (i32, i32),
 ) -> Vec<(i32, i32)> {
+    let steps = cubic_bezier_steps(p0, c1, c2, p1);
     let (x0, y0, cx1, cy1, cx2, cy2, x1, y1) = (
         p0.0 as f64,
         p0.1 as f64,
@@ -700,13 +754,6 @@ pub fn cubic_bezier_points(
         p1.0 as f64,
         p1.1 as f64,
     );
-    let span = (x1 - x0).abs()
-        + (y1 - y0).abs()
-        + (cx1 - x0).abs()
-        + (cy1 - y0).abs()
-        + (cx2 - x0).abs()
-        + (cy2 - y0).abs();
-    let steps = (span as i32 * 4).clamp(8, 4096) as usize;
     let mut samples = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         let t = i as f64 / steps as f64;
@@ -738,8 +785,7 @@ pub fn catmull_rom_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
                 let (x1, y1) = (p1.0 as f64, p1.1 as f64);
                 let (x2, y2) = (p2.0 as f64, p2.1 as f64);
                 let (x3, y3) = (p3.0 as f64, p3.1 as f64);
-                let span = ((x2 - x1).abs() + (y2 - y1).abs()) as i32;
-                let steps = (span * 4).clamp(4, 512) as usize;
+                let steps = catmull_rom_segment_steps(p0, p1, p2, p3);
                 for step in 0..steps {
                     let t = step as f64 / steps as f64;
                     let t2 = t * t;
@@ -778,6 +824,18 @@ mod tests {
 
     fn unique(points: &[(i32, i32)]) -> HashSet<(i32, i32)> {
         points.iter().copied().collect()
+    }
+
+    /// Cells covered by exactly one of the two trajectories.
+    ///
+    /// Reversing a Bezier is the same curve walked backward, but the
+    /// floating-point terms are summed in the opposite order, so a sample
+    /// sitting exactly on a half-cell can round differently. The two rasters
+    /// may therefore differ by a cell or two even when sampling is symmetric.
+    fn cell_difference(a: &[(i32, i32)], b: &[(i32, i32)]) -> usize {
+        let a = unique(a);
+        let b = unique(b);
+        a.symmetric_difference(&b).count()
     }
 
     /// Cells whose centers lie inside the top-left-anchored ellipse.
@@ -1941,5 +1999,121 @@ mod tests {
         assert!(unique(&quad).len() * 2 < area);
         assert!(unique(&cubic).len() * 2 < area);
         assert!(unique(&spline).len() * 2 < area);
+    }
+
+    // --- Curve sampling: symmetric step counts and tangent-aware splines ---
+
+    #[test]
+    fn bezier_step_estimates_do_not_depend_on_path_direction() {
+        let quadratics = [
+            (0, 0, 8, 0, 8, 8),
+            (0, 12, 8, 0, 16, 12),
+            (2, 9, 14, 3, 5, 17),
+            (-3, 4, 7, -2, 11, 6),
+        ];
+        for &(x0, y0, cx, cy, x1, y1) in &quadratics {
+            let forward = quadratic_bezier_steps((x0, y0), (cx, cy), (x1, y1));
+            let reversed = quadratic_bezier_steps((x1, y1), (cx, cy), (x0, y0));
+            assert_eq!(
+                forward, reversed,
+                "quadratic steps differ for ({x0},{y0}) ({cx},{cy}) ({x1},{y1})"
+            );
+            let a = quadratic_bezier_points(x0, y0, cx, cy, x1, y1);
+            let b = quadratic_bezier_points(x1, y1, cx, cy, x0, y0);
+            assert!(
+                a.len().abs_diff(b.len()) <= 2,
+                "quadratic sample count {} vs {} for ({x0},{y0}) ({cx},{cy}) ({x1},{y1})",
+                a.len(),
+                b.len()
+            );
+            let diff = cell_difference(&a, &b);
+            assert!(
+                diff <= 2,
+                "quadratic trajectories differ by {diff} cells for \
+                 ({x0},{y0}) ({cx},{cy}) ({x1},{y1})"
+            );
+        }
+
+        let cubics = [
+            ((0, 8), (0, 0), (8, 0), (8, 8)),
+            ((1, 14), (3, 2), (13, 2), (15, 14)),
+            ((-2, 5), (4, -3), (10, 13), (16, 4)),
+        ];
+        for &(p0, c1, c2, p1) in &cubics {
+            let forward = cubic_bezier_steps(p0, c1, c2, p1);
+            let reversed = cubic_bezier_steps(p1, c2, c1, p0);
+            assert_eq!(
+                forward, reversed,
+                "cubic steps differ for {p0:?} {c1:?} {c2:?} {p1:?}"
+            );
+            let a = cubic_bezier_points(p0, c1, c2, p1);
+            let b = cubic_bezier_points(p1, c2, c1, p0);
+            assert!(
+                a.len().abs_diff(b.len()) <= 2,
+                "cubic sample count {} vs {} for {p0:?} {p1:?}",
+                a.len(),
+                b.len()
+            );
+            let diff = cell_difference(&a, &b);
+            assert!(
+                diff <= 2,
+                "cubic trajectories differ by {diff} cells for {p0:?} {c1:?} {c2:?} {p1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn catmull_rom_keeps_sampling_when_adjacent_waypoints_coincide() {
+        // p1 == p2, while both neighbors are far away: the old chord-only
+        // span collapsed this segment to the 4-step floor.
+        let waypoints = [(0, 16), (16, 0), (16, 0), (32, 16)];
+        let steps =
+            catmull_rom_segment_steps(waypoints[0], waypoints[1], waypoints[2], waypoints[3]);
+        assert!(steps >= 16, "coincident segment collapsed to {steps} steps");
+        let path = catmull_rom_points(&waypoints);
+        assert!(path.len() >= 16, "collapsed to {} samples", path.len());
+        assert!(is_8_connected_path(&path), "coincident segment has gaps");
+        for waypoint in waypoints {
+            assert!(path.contains(&waypoint), "missing waypoint {waypoint:?}");
+        }
+        // The segment must bow off its (degenerate) chord instead of
+        // collapsing onto the coincident endpoint.
+        assert!(
+            path.iter().any(|&(x, y)| (x - 16).abs() <= 2 && y < -1),
+            "coincident segment stayed on the chord: {path:?}"
+        );
+
+        // Nearly coincident waypoints: still far more than the 4-step floor.
+        let nearly = [(0, 16), (16, 0), (17, 0), (32, 16)];
+        let steps = catmull_rom_segment_steps(nearly[0], nearly[1], nearly[2], nearly[3]);
+        assert!(steps >= 16, "nearly coincident segment has {steps} steps");
+        let path = catmull_rom_points(&nearly);
+        assert!(path.len() >= 16);
+        assert!(is_8_connected_path(&path));
+        for waypoint in nearly {
+            assert!(path.contains(&waypoint), "missing waypoint {waypoint:?}");
+        }
+
+        // The per-segment cap still bounds the allocation.
+        assert!(catmull_rom_segment_steps((0, 100_000), (0, 0), (1, 0), (100_000, 100_000)) <= 512);
+    }
+
+    #[test]
+    fn curve_samples_never_repeat_a_consecutive_cell() {
+        let curves = [
+            quadratic_bezier_points(0, 12, 8, 0, 16, 12),
+            cubic_bezier_points((0, 16), (0, 0), (16, 0), (16, 16)),
+            catmull_rom_points(&[(0, 16), (4, 0), (12, 16), (16, 4)]),
+            catmull_rom_points(&[(2, 2), (2, 2), (10, 10), (10, 10), (18, 2)]),
+            catmull_rom_points(&[(0, 0), (0, 0), (8, 8)]),
+        ];
+        for curve in curves {
+            assert!(!curve.is_empty());
+            assert!(is_8_connected_path(&curve), "gap in {curve:?}");
+            assert!(
+                curve.windows(2).all(|w| w[0] != w[1]),
+                "consecutive duplicate cell in {curve:?}"
+            );
+        }
     }
 }
