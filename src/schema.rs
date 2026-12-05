@@ -271,6 +271,15 @@ pub(crate) struct UndoRequest {
     pub(crate) steps: Option<u32>,
 }
 
+#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RedoRequest {
+    /// 重做步数，必须是大于等于 1 的整数，默认 1。重做最近被 undo 撤回的步骤，一并恢复格子与记住的背景色；超出可用步数时重做全部可用步骤。
+    #[serde(default)]
+    #[schemars(with = "u32", range(min = 1))]
+    pub(crate) steps: Option<u32>,
+}
+
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FloodFillRequest {
@@ -1191,6 +1200,11 @@ mod tests {
             r#"{"steps":1}"#,
             &[r#"{"count":1}"#, r#"{"format":"png"}"#],
         );
+        assert_strict::<RedoRequest>(
+            "redo",
+            r#"{"steps":1}"#,
+            &[r#"{"count":1}"#, r#"{"format":"png"}"#],
+        );
         assert_strict::<FloodFillRequest>(
             "flood_fill",
             r#"{"x":0,"y":0,"color":"纯黑"}"#,
@@ -1274,6 +1288,38 @@ mod tests {
         );
         let description = series["description"].as_str().unwrap_or_default();
         assert!(!description.is_empty(), "{series}");
+        assert!(
+            description
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "{description}"
+        );
+    }
+
+    /// #47: `RedoRequest` mirrors `UndoRequest`: optional `steps` declared as an
+    /// integer `>= 1` with a Chinese field description, `deny_unknown_fields`
+    /// kept, and a typo such as `count` rejected.
+    #[test]
+    fn redo_declares_the_steps_bound() {
+        let request: RedoRequest = serde_json::from_str(r#"{"steps":2}"#).unwrap();
+        assert_eq!(request.steps, Some(2));
+        let request: RedoRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(request.steps, None);
+        for json in [r#"{"steps":1,"count":1}"#, r#"{"steps":1,"format":"png"}"#] {
+            let err = serde_json::from_str::<RedoRequest>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unknown field"), "{json}: {err}");
+        }
+
+        let schema = serde_json::to_value(schemars::schema_for!(RedoRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let steps = &schema["properties"]["steps"];
+        assert_eq!(steps["type"], "integer", "{steps}");
+        assert_eq!(steps["minimum"], 1, "{steps}");
+        assert!(steps.get("maximum").is_none(), "{steps}");
+        let description = steps["description"].as_str().unwrap_or_default();
+        assert!(!description.is_empty(), "{steps}");
         assert!(
             description
                 .chars()
@@ -1566,6 +1612,11 @@ mod tests {
 
         let undo = serde_json::to_value(schemars::schema_for!(UndoRequest)).unwrap();
         let steps = &undo["properties"]["steps"];
+        assert_eq!(steps["type"], "integer", "{steps}");
+        assert_eq!(steps["minimum"], 1, "{steps}");
+        assert!(steps.get("maximum").is_none(), "{steps}");
+        let redo = serde_json::to_value(schemars::schema_for!(RedoRequest)).unwrap();
+        let steps = &redo["properties"]["steps"];
         assert_eq!(steps["type"], "integer", "{steps}");
         assert_eq!(steps["minimum"], 1, "{steps}");
         assert!(steps.get("maximum").is_none(), "{steps}");

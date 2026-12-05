@@ -20,7 +20,7 @@ use crate::schema::{
     DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawMotifRequest, DrawOp,
     DrawPixelsRequest, DrawRectRequest, DrawTriangleRequest, ExportOutput, FillBackgroundRequest,
     FloodFillRequest, ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, ParsedPixels,
-    RegionRequest, SaveImageRequest, UndoRequest, parse_batch_pixels, parse_pixels,
+    RedoRequest, RegionRequest, SaveImageRequest, UndoRequest, parse_batch_pixels, parse_pixels,
 };
 
 #[derive(Clone)]
@@ -481,6 +481,68 @@ impl PixelDraw {
                 image_result(
                     format!(
                         "已撤回 {available} 步，剩余可撤回 {remaining} 步，当前图纸 {width}x{height}。"
+                    ),
+                    png,
+                )
+            }
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        }
+    }
+
+    #[tool(
+        description = "重做最近被 undo 撤回的绘制步骤，一并恢复格子与记住的背景色。可选 steps 指定一次重做几步，必须是大于等于 1 的整数，默认 1；超出可用步数时重做全部可用步骤。没有可重做的步骤时返回工具错误。每步重做前把当前帧压回 undo 历史，undo 与 redo 各自最多保留 64 步。仅在真正记入 undo 的新绘制（含 draw_batch 有变更的整批提交）或 create_canvas 创建新图纸后清空可重做历史；报错、0 变更的调用与失败批（abort_batch）不清空。返回 8 倍放大 PNG 与剩余可重做、可撤回步数。",
+        annotations(
+            title = "重做绘制步骤",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn redo(
+        &self,
+        Parameters(RedoRequest { steps }): Parameters<RedoRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let steps = match steps {
+            None => 1usize,
+            Some(0) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "steps 必须是大于等于 1 的整数，当前为 0。",
+                )]));
+            }
+            Some(steps) => steps as usize,
+        };
+        let outcome = {
+            let mut guard = self.lock_canvas();
+            let Some(canvas) = guard.as_mut() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            if canvas.redo_len() == 0 {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "没有可重做的绘制步骤。",
+                )]));
+            }
+            let available = canvas.redo_len().min(steps);
+            match canvas.redo(steps) {
+                Ok(remaining) => Ok((
+                    available,
+                    remaining,
+                    canvas.undo_len(),
+                    canvas.frame(),
+                    canvas.width(),
+                    canvas.height(),
+                )),
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match outcome {
+            Ok((available, remaining_redo, remaining_undo, frame, width, height)) => {
+                let png = encode_preview(frame).await?;
+                image_result(
+                    format!(
+                        "已重做 {available} 步，剩余可重做 {remaining_redo} 步，剩余可撤回 {remaining_undo} 步，当前图纸 {width}x{height}。"
                     ),
                     png,
                 )
@@ -2353,6 +2415,231 @@ mod tests {
             server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
             0
         );
+    }
+
+    /// #47: `redo` replays undone steps (default 1, over-asked clamps to the
+    /// available count) and its text reports both remaining counts; `steps: 0`
+    /// is a tool error demanding `>= 1`, and an empty redo stack is a tool
+    /// error that changes nothing.
+    #[tokio::test]
+    async fn redo_replays_undone_steps_and_reports_both_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let uncreated = server
+            .redo(Parameters(RedoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(uncreated.is_error, Some(true));
+
+        let blank = response_png(&create(&server).await);
+        let first = response_png(
+            &server
+                .draw_pixels(Parameters(DrawPixelsRequest {
+                    pixels: "0 0 纯黑".into(),
+                    brush: None,
+                }))
+                .await
+                .unwrap(),
+        );
+        let second = response_png(
+            &server
+                .draw_pixels(Parameters(DrawPixelsRequest {
+                    pixels: "1 1 正红".into(),
+                    brush: None,
+                }))
+                .await
+                .unwrap(),
+        );
+
+        // `steps: 0` is rejected before anything is replayed.
+        let bad = server
+            .redo(Parameters(RedoRequest { steps: Some(0) }))
+            .await
+            .unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        assert!(
+            tool_text(&bad).contains("大于等于 1"),
+            "{}",
+            tool_text(&bad)
+        );
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            0
+        );
+
+        let undone = server
+            .undo(Parameters(UndoRequest { steps: Some(2) }))
+            .await
+            .unwrap();
+        assert_eq!(response_png(&undone), blank);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            2
+        );
+
+        // `steps: 0` keeps the two replayable steps.
+        let bad = server
+            .redo(Parameters(RedoRequest { steps: Some(0) }))
+            .await
+            .unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            2
+        );
+
+        // The default replays exactly one step and reports both counts.
+        let one = server
+            .redo(Parameters(RedoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_ne!(one.is_error, Some(true), "{one:?}");
+        assert_eq!(response_png(&one), first);
+        let text = tool_text(&one).to_string();
+        assert!(text.contains("已重做 1 步"), "{text}");
+        assert!(text.contains("剩余可重做 1 步"), "{text}");
+        assert!(text.contains("剩余可撤回 1 步"), "{text}");
+
+        // Over-asking replays every remaining step and reports zero redo left.
+        let rest = server
+            .redo(Parameters(RedoRequest { steps: Some(5) }))
+            .await
+            .unwrap();
+        assert_eq!(response_png(&rest), second);
+        let text = tool_text(&rest).to_string();
+        assert!(text.contains("已重做 1 步"), "{text}");
+        assert!(text.contains("剩余可重做 0 步"), "{text}");
+        assert!(text.contains("剩余可撤回 2 步"), "{text}");
+
+        // Nothing replayable is a tool error, not a silent no-op.
+        let empty = server
+            .redo(Parameters(RedoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(empty.is_error, Some(true));
+        assert!(
+            tool_text(&empty).contains("没有可重做"),
+            "{}",
+            tool_text(&empty)
+        );
+    }
+
+    /// #47: only a real undo commit (a single effective draw or a `draw_batch`
+    /// that writes) and `create_canvas` drop the redo stack; zero-change calls
+    /// and a rejected batch (the `abort_batch` path) keep it.
+    #[tokio::test]
+    async fn effective_draws_and_create_canvas_clear_redo_while_failures_keep_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let blank = response_png(&create(&server).await);
+        let painted = response_png(
+            &server
+                .draw_pixels(Parameters(DrawPixelsRequest {
+                    pixels: "0 0 纯黑".into(),
+                    brush: None,
+                }))
+                .await
+                .unwrap(),
+        );
+        let undone = server
+            .undo(Parameters(UndoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(response_png(&undone), blank);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            1
+        );
+
+        // A zero-change call records no undo step and keeps the redo step.
+        let noop = server
+            .flood_fill(Parameters(FloodFillRequest {
+                x: 0,
+                y: 0,
+                color: "H2".into(),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(noop.is_error, Some(true), "{noop:?}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            1
+        );
+
+        // A rejected batch rolls back through abort_batch and keeps it too.
+        let bad = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                ops: vec![DrawOp::Line(DrawLineRequest {
+                    x0: 0,
+                    y0: 0,
+                    x1: 1,
+                    y1: 0,
+                    color: "彩虹".into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bad.is_error, Some(true));
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            1
+        );
+
+        // The step survived both failures and is still replayable.
+        let replayed = server
+            .redo(Parameters(RedoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(response_png(&replayed), painted);
+
+        // A batch that writes commits one undo step and drops the redo stack.
+        server
+            .undo(Parameters(UndoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            1
+        );
+        let batch = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                ops: vec![DrawOp::Line(DrawLineRequest {
+                    x0: 0,
+                    y0: 0,
+                    x1: 2,
+                    y1: 0,
+                    color: "纯黑".into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(batch.is_error, Some(true), "{batch:?}");
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            0
+        );
+
+        // And a fresh canvas starts a new timeline with no redo history.
+        server
+            .undo(Parameters(UndoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            1
+        );
+        create(&server).await;
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().redo_len(),
+            0
+        );
+        let empty = server
+            .redo(Parameters(RedoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert_eq!(empty.is_error, Some(true));
     }
 
     #[tokio::test]

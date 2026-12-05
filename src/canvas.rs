@@ -88,6 +88,7 @@ pub enum CanvasError {
         message: String,
     },
     EmptyUndo,
+    EmptyRedo,
 }
 
 impl std::fmt::Display for CanvasError {
@@ -146,6 +147,9 @@ impl std::fmt::Display for CanvasError {
             }
             Self::EmptyUndo => {
                 write!(f, "没有可撤回的绘制步骤。")
+            }
+            Self::EmptyRedo => {
+                write!(f, "没有可重做的绘制步骤。")
             }
         }
     }
@@ -215,6 +219,13 @@ pub struct Canvas {
     /// Capped at [`MAX_UNDO`]: pushing past the cap evicts the oldest step from
     /// the front, and [`Canvas::undo`] pops the newest one from the back.
     undo: VecDeque<Snapshot>,
+    /// One snapshot per redo step — the frames [`Canvas::undo`] left behind —
+    /// oldest at the front.
+    ///
+    /// Symmetric with `undo` and capped at the same [`MAX_UNDO`]: pushing past
+    /// the cap evicts the oldest step from the front, and [`Canvas::redo`] pops
+    /// the newest one from the back.
+    redo: VecDeque<Snapshot>,
     /// Pre-batch state, held while [`Canvas::begin_batch`] is active so the
     /// whole batch collapses into one undo step on [`Canvas::end_batch`].
     pending_batch: Option<Snapshot>,
@@ -309,6 +320,7 @@ impl Canvas {
             cells: vec![background; len],
             background,
             undo: VecDeque::new(),
+            redo: VecDeque::new(),
             pending_batch: None,
             batch_wrote: false,
         })
@@ -347,6 +359,7 @@ impl Canvas {
             cells: vec![background; len],
             background,
             undo: VecDeque::new(),
+            redo: VecDeque::new(),
             pending_batch: None,
             batch_wrote: false,
         })
@@ -483,8 +496,25 @@ impl Canvas {
     /// no "push, then pop" pair to keep in sync.
     fn commit_undo(&mut self, snapshot: Option<Snapshot>) {
         if let Some(snapshot) = snapshot {
-            self.push_snapshot(snapshot);
+            self.push_undo_step(snapshot);
         }
+    }
+
+    /// Commit one new undo step and clear the redo stack.
+    ///
+    /// The single entry point for a drawing commit: every tool that records an
+    /// undo step goes through here (directly or through [`Canvas::end_batch`]),
+    /// so every future drawing tool inherits the rule that a new effective
+    /// draw drops the redo history and keeps one linear timeline. Error paths,
+    /// zero-change calls and [`Canvas::abort_batch`] never reach it, so they
+    /// leave the redo stack alone, and [`Canvas::redo`] pushes back through
+    /// [`Self::push_snapshot`] instead — replaying history must not destroy it.
+    ///
+    /// [`Canvas::end_batch`]: Self::end_batch
+    /// [`Canvas::redo`]: Self::redo
+    fn push_undo_step(&mut self, snapshot: Snapshot) {
+        self.push_snapshot(snapshot);
+        self.redo.clear();
     }
 
     fn push_snapshot(&mut self, snapshot: Snapshot) {
@@ -494,9 +524,26 @@ impl Canvas {
         }
     }
 
+    /// Record one frame the canvas is leaving behind as a redo step.
+    ///
+    /// Same cap and eviction as the undo history: pushing past [`MAX_UNDO`]
+    /// drops the oldest redo step from the front and [`Canvas::redo`] pops the
+    /// newest from the back.
+    fn push_redo_step(&mut self, snapshot: Snapshot) {
+        self.redo.push_back(snapshot);
+        if self.redo.len() > MAX_UNDO {
+            self.redo.pop_front();
+        }
+    }
+
     /// Number of undo steps currently available.
     pub fn undo_len(&self) -> usize {
         self.undo.len()
+    }
+
+    /// Number of redo steps currently available.
+    pub fn redo_len(&self) -> usize {
+        self.redo.len()
     }
 
     /// Begin an atomic multi-op drawing step.
@@ -515,7 +562,7 @@ impl Canvas {
 
     /// End an atomic multi-op drawing step started by [`Canvas::begin_batch`].
     /// Commits one undo step only when the batch changed cells or the remembered
-    /// background color.
+    /// background color — and, like every drawing commit, drops the redo stack.
     ///
     /// [`Canvas::begin_batch`]: Self::begin_batch
     pub fn end_batch(&mut self) {
@@ -523,7 +570,7 @@ impl Canvas {
             return;
         };
         if self.batch_wrote {
-            self.push_snapshot(snapshot);
+            self.push_undo_step(snapshot);
         }
         self.batch_wrote = false;
     }
@@ -535,7 +582,8 @@ impl Canvas {
     /// path counterpart of [`Canvas::end_batch`]: it discards every write made
     /// since the batch began instead of committing them as one step. The undo
     /// history is left untouched — no step is pushed for the aborted batch and
-    /// no existing step is evicted. Safe no-op when no batch is active.
+    /// no existing step is evicted — and the redo stack is kept. Safe no-op when
+    /// no batch is active.
     ///
     /// [`Canvas::begin_batch`]: Self::begin_batch
     pub fn abort_batch(&mut self) {
@@ -548,19 +596,51 @@ impl Canvas {
     }
 
     /// Restore the previous canvas state. Returns remaining undo steps.
+    ///
+    /// Before each popped step is applied, the frame being left behind is
+    /// pushed onto the redo stack, so [`Canvas::redo`] can replay it — cells
+    /// and remembered background color together.
     pub fn undo(&mut self, steps: usize) -> Result<usize, CanvasError> {
         if self.undo.is_empty() {
             return Err(CanvasError::EmptyUndo);
         }
         let steps = steps.min(self.undo.len());
         for _ in 0..steps {
+            let current = self.snapshot();
             let Some(snap) = self.undo.pop_back() else {
                 break;
             };
+            self.push_redo_step(current);
             self.cells = snap.cells;
             self.background = snap.background;
         }
         Ok(self.undo.len())
+    }
+
+    /// Re-apply the steps [`Canvas::undo`] most recently reverted. Returns
+    /// remaining redo steps.
+    ///
+    /// Before each popped step is applied, the frame being left behind is
+    /// pushed back onto the undo stack (same cap and oldest-first eviction),
+    /// then the popped frame's cells and remembered background color are
+    /// restored. `steps` above the available count re-applies every available
+    /// step. An empty redo stack reports [`CanvasError::EmptyRedo`] and changes
+    /// nothing.
+    pub fn redo(&mut self, steps: usize) -> Result<usize, CanvasError> {
+        if self.redo.is_empty() {
+            return Err(CanvasError::EmptyRedo);
+        }
+        let steps = steps.min(self.redo.len());
+        for _ in 0..steps {
+            let current = self.snapshot();
+            let Some(snap) = self.redo.pop_back() else {
+                break;
+            };
+            self.push_snapshot(current);
+            self.cells = snap.cells;
+            self.background = snap.background;
+        }
+        Ok(self.redo.len())
     }
 
     /// Validate the whole batch, then paint. Any invalid stamp rejects everything.
@@ -1850,6 +1930,160 @@ mod tests {
         canvas.undo(1).unwrap();
         assert_eq!(canvas.codes()[0], Some("H2"));
         assert!(matches!(canvas.undo(1), Err(CanvasError::EmptyUndo)));
+    }
+
+    #[test]
+    fn redo_restores_the_undone_step_and_remembered_background() {
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors221).unwrap();
+        assert_eq!(canvas.redo_len(), 0);
+        assert!(matches!(canvas.redo(1), Err(CanvasError::EmptyRedo)));
+
+        // One metadata-plus-cells step and one plain stamp: undoing both must
+        // remember both frames, and redo must bring back the cells and the
+        // remembered background color together.
+        canvas.fill_background("正红").unwrap();
+        canvas
+            .paint(&[stamp(1, 1, "纯黑")], BrushSize::One)
+            .unwrap();
+        let painted = canvas.codes().to_vec();
+        assert_eq!(canvas.background_code(), Some("F2"));
+
+        assert_eq!(canvas.undo(1).unwrap(), 1);
+        assert_eq!(canvas.redo_len(), 1);
+        assert_eq!(canvas.background_code(), Some("F2"));
+
+        assert_eq!(canvas.undo(1).unwrap(), 0);
+        assert_eq!(canvas.redo_len(), 2);
+        assert_eq!(canvas.background_code(), Some("H2"));
+        assert_eq!(canvas.codes()[5], Some("H2"));
+
+        let remaining = canvas.redo(1).unwrap();
+        assert_eq!(remaining, 1);
+        assert_eq!(canvas.background_code(), Some("F2"));
+        // The first redo lands on the fill_background frame again: the whole
+        // grid is F2 before the black stamp is replayed.
+        assert_eq!(canvas.codes(), &vec![Some("F2"); 16][..]);
+        assert_eq!(canvas.undo_len(), 1);
+
+        assert_eq!(canvas.redo(1).unwrap(), 0);
+        assert_eq!(canvas.codes(), &painted[..]);
+        assert_eq!(canvas.background_code(), Some("F2"));
+        assert_eq!(canvas.undo_len(), 2);
+        assert!(matches!(canvas.redo(1), Err(CanvasError::EmptyRedo)));
+    }
+
+    #[test]
+    fn redo_replays_many_steps_and_clamps_to_the_available_count() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
+        for i in 0..3 {
+            canvas
+                .paint(&[stamp(i, 0, "正红")], BrushSize::One)
+                .unwrap();
+        }
+        let full = canvas.codes().to_vec();
+
+        assert_eq!(canvas.undo(2).unwrap(), 1);
+        assert_eq!(canvas.redo_len(), 2);
+
+        // Asking for more than is available replays every available step.
+        assert_eq!(canvas.redo(5).unwrap(), 0);
+        assert_eq!(canvas.codes(), &full[..]);
+        assert_eq!(canvas.undo_len(), 3);
+    }
+
+    #[test]
+    fn undo_redo_round_trips_every_cell_and_the_background() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(1, 2, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.fill_background("明黄").unwrap();
+        canvas
+            .paint(&[stamp(7, 7, "湖蓝")], BrushSize::One)
+            .unwrap();
+        let painted = canvas.codes().to_vec();
+        let painted_background = canvas.background_code();
+
+        assert_eq!(canvas.undo(3).unwrap(), 0);
+        assert_eq!(canvas.redo_len(), 3);
+        assert_eq!(canvas.redo(3).unwrap(), 0);
+        assert_eq!(canvas.codes(), &painted[..]);
+        assert_eq!(canvas.background_code(), painted_background);
+        assert_eq!(canvas.undo_len(), 3);
+        assert_eq!(canvas.redo_len(), 0);
+    }
+
+    #[test]
+    fn new_draws_clear_the_redo_stack_while_no_ops_and_aborted_batches_keep_it() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.redo_len(), 1);
+
+        // Zero-change calls record no undo step and keep the redo stack.
+        assert_eq!(canvas.flood_fill(0, 0, "H2").unwrap(), 0);
+        assert_eq!(canvas.redo_len(), 1);
+        canvas
+            .move_region(0, 0, 1, 1, Some(0), Some(0), None, None)
+            .unwrap();
+        assert_eq!(canvas.redo_len(), 1);
+
+        // An aborted batch rolls back its writes and keeps the redo stack.
+        canvas.begin_batch();
+        canvas
+            .paint(&[stamp(3, 3, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.abort_batch();
+        assert_eq!(canvas.redo_len(), 1);
+
+        // A batch that writes nothing commits no undo step and keeps it too.
+        canvas.begin_batch();
+        canvas.flood_fill(0, 0, "H2").unwrap();
+        canvas.end_batch();
+        assert_eq!(canvas.redo_len(), 1);
+
+        // The redo step is still replayable after all of those calls.
+        assert_eq!(canvas.redo(1).unwrap(), 0);
+        assert_eq!(canvas.codes()[0], Some("F2"));
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.redo_len(), 1);
+
+        // A batch that writes commits one undo step and clears the redo stack.
+        canvas.begin_batch();
+        canvas
+            .paint(&[stamp(4, 4, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.end_batch();
+        assert_eq!(canvas.redo_len(), 0);
+
+        // And so does a single effective draw.
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.redo_len(), 1);
+        canvas
+            .paint(&[stamp(5, 5, "明黄")], BrushSize::One)
+            .unwrap();
+        assert_eq!(canvas.redo_len(), 0);
+    }
+
+    #[test]
+    fn redo_stack_is_capped_at_the_same_limit_as_undo() {
+        let mut canvas = Canvas::new(16, 16, PaletteMode::Colors221).unwrap();
+        paint_full_undo_history(&mut canvas);
+        canvas.undo(MAX_UNDO).unwrap();
+        assert_eq!(canvas.undo_len(), 0);
+        assert_eq!(canvas.redo_len(), MAX_UNDO);
+
+        // Replaying the whole history refills undo to the same cap and empties
+        // redo; undoing it again grows redo back to exactly the cap, never past
+        // it (a push over the cap drops the oldest redo step from the front).
+        canvas.redo(MAX_UNDO).unwrap();
+        assert_eq!(canvas.undo_len(), MAX_UNDO);
+        assert_eq!(canvas.redo_len(), 0);
+        canvas.undo(MAX_UNDO).unwrap();
+        assert_eq!(canvas.undo_len(), 0);
+        assert_eq!(canvas.redo_len(), MAX_UNDO);
     }
 
     #[test]

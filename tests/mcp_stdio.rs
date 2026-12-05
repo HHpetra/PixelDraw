@@ -187,6 +187,7 @@ fn stdio_draws_and_saves_outside_the_working_directory() {
             "flood_fill",
             "list_colors",
             "move_region",
+            "redo",
             "save_image",
             "undo"
         ]
@@ -717,7 +718,7 @@ fn stdio_move_region_changes_preview_and_pattern_codes() {
 
     let listed = process.request(2, "tools/list", json!({}));
     let tools = listed["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     let move_tool = tools
         .iter()
         .find(|tool| tool["name"] == "move_region")
@@ -2256,6 +2257,11 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
 
     let steps = &tool(&listed, "undo")["inputSchema"]["properties"]["steps"];
     assert_eq!(steps["minimum"], 1, "{steps}");
+    // #47: `redo` publishes the same `steps >= 1` bound and strict fields.
+    let redo = &tool(&listed, "redo")["inputSchema"];
+    let steps = &redo["properties"]["steps"];
+    assert_eq!(steps["minimum"], 1, "{steps}");
+    assert_eq!(redo["additionalProperties"], false, "{redo}");
 
     // `DrawOp` reuses the single-tool request structs, so the batch payloads
     // publish the same bounds and `draw_motif` keeps its untouched ranges.
@@ -2327,11 +2333,12 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert!(text.contains("色表参数无效"), "{text}");
 }
 
-/// #41: all 17 tools (18 on the wire — `move_region` and `copy_region` share
+/// #41: all 18 tools (19 on the wire — `move_region` and `copy_region` share
 /// one request struct but are separate tools) carry standard MCP Tool
 /// Annotations: `list_colors` is the single read-only tool, `create_canvas` /
-/// `fill_background` / `undo` are destructive, every drawing and transplant
-/// tool is non-idempotent, and only `save_image` reaches outside the canvas.
+/// `fill_background` / `undo` / `redo` are destructive, every drawing and
+/// transplant tool is non-idempotent, and only `save_image` reaches outside
+/// the canvas.
 #[test]
 fn stdio_every_tool_declares_standard_mcp_annotations() {
     let output = tempfile::tempdir().expect("output directory");
@@ -2339,7 +2346,7 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
     let listed = process.request(2, "tools/list", json!({}));
 
     // name, title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint
-    let expected: [(&str, &str, bool, bool, bool, bool); 18] = [
+    let expected: [(&str, &str, bool, bool, bool, bool); 19] = [
         ("create_canvas", "新建像素图纸", false, true, false, false),
         ("list_colors", "查询色表", true, false, true, false),
         ("draw_pixels", "像素落点绘制", false, false, false, false),
@@ -2357,6 +2364,7 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         ("copy_region", "复制矩形区域", false, false, false, false),
         ("draw_batch", "批量有序绘制", false, false, false, false),
         ("undo", "撤回绘制步骤", false, true, false, false),
+        ("redo", "重做绘制步骤", false, true, false, false),
         ("save_image", "导出 PNG 图像", false, false, false, true),
     ];
     let tools = listed["tools"].as_array().expect("tools array");
@@ -2395,7 +2403,7 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
     destructive.sort_unstable();
     assert_eq!(
         destructive,
-        ["create_canvas", "fill_background", "undo"],
+        ["create_canvas", "fill_background", "redo", "undo"],
         "{destructive:?}"
     );
     let mut idempotent: Vec<_> = tools
@@ -2488,6 +2496,7 @@ fn stdio_single_tools_reject_unknown_fields_without_touching_the_canvas() {
             "width",
         ),
         ("undo", json!({"count":1}), "count"),
+        ("redo", json!({"count":1}), "count"),
         (
             "flood_fill",
             json!({"x":0,"y":0,"color":"正红","tolerance":2}),
@@ -3043,6 +3052,127 @@ fn stdio_undo_rejects_zero_steps_without_reverting_anything() {
     );
     assert_eq!(response_png(&rest), blank);
     let empty = process.exchange(9, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #47: `undo` → `redo` over the wire closes the loop — every replayed frame is
+/// the byte-identical preview (cells and the background-derived source fill
+/// included), the text reports both remaining counts, `steps: 0` and an empty
+/// redo stack are tool errors, zero-change calls and a rejected batch keep the
+/// redo history, and a new effective draw drops it.
+#[test]
+fn stdio_undo_redo_round_trip_restores_the_painted_frame() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let blank = response_png(&process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    ));
+    let filled = response_png(&process.request(
+        3,
+        "tools/call",
+        json!({"name":"fill_background","arguments":{"color":"正红"}}),
+    ));
+    let drawn = response_png(&process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 纯黑"}}),
+    ));
+    // Moving the black bead off (0,0) fills the source with the remembered
+    // background bead, so this preview also locks the restored background.
+    let moved = response_png(&process.request(
+        5,
+        "tools/call",
+        json!({"name":"move_region","arguments":{"x0":0,"y0":0,"x1":0,"y1":0,"tx":2,"ty":2}}),
+    ));
+    assert_ne!(moved, drawn);
+    let moved_img = image::load_from_memory(&moved).unwrap().to_rgb8();
+    assert_eq!(cell(&moved_img, 0, 0), [0xFC, 0x3D, 0x46]);
+    assert_eq!(cell(&moved_img, 2, 2), [0, 0, 0]);
+
+    let undone = process.request(
+        6,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":3}}),
+    );
+    assert_eq!(response_png(&undone), blank);
+
+    // The default replays exactly one step in chronological order.
+    let one = process.request(7, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert_eq!(response_png(&one), filled);
+    let text = one["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("已重做 1 步"), "{text}");
+    assert!(text.contains("剩余可重做 2 步"), "{text}");
+    assert!(text.contains("剩余可撤回 1 步"), "{text}");
+
+    // Over-asking replays every remaining step and reports zero redo left.
+    let rest = process.request(
+        8,
+        "tools/call",
+        json!({"name":"redo","arguments":{"steps":5}}),
+    );
+    assert_eq!(response_png(&rest), moved);
+    let text = rest["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("已重做 2 步"), "{text}");
+    assert!(text.contains("剩余可重做 0 步"), "{text}");
+    assert!(text.contains("剩余可撤回 3 步"), "{text}");
+
+    let empty = process.exchange(9, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+    assert!(failure_text(&empty).contains("没有可重做"));
+    let zero = process.exchange(
+        10,
+        "tools/call",
+        json!({"name":"redo","arguments":{"steps":0}}),
+    );
+    assert!(tool_failed(&zero), "{zero}");
+    assert!(failure_text(&zero).contains("大于等于 1"));
+
+    // A zero-change call records no step and keeps the redo step replayable.
+    process.request(11, "tools/call", json!({"name":"undo","arguments":{}}));
+    let noop = process.request(
+        12,
+        "tools/call",
+        json!({"name":"flood_fill","arguments":{"x":5,"y":5,"color":"正红"}}),
+    );
+    assert_ne!(noop["isError"], true, "{noop}");
+    let replay = process.request(13, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert_eq!(response_png(&replay), moved);
+
+    // A rejected batch rolls back through abort_batch and keeps it too ...
+    process.request(14, "tools/call", json!({"name":"undo","arguments":{}}));
+    let bad = process.exchange(
+        15,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[{"type":"line","x0":0,"y0":0,"x1":1,"y1":0,"color":"彩虹"}]}}),
+    );
+    assert!(tool_failed(&bad), "{bad}");
+    let replay = process.request(16, "tools/call", json!({"name":"redo","arguments":{}}));
+    assert_eq!(response_png(&replay), moved);
+
+    // The replayed frames carry the remembered background color: moving the
+    // black bead again refills its source with the F2 background bead.
+    let shifted = process.request(
+        17,
+        "tools/call",
+        json!({"name":"move_region","arguments":{"x0":2,"y0":2,"x1":2,"y1":2,"tx":4,"ty":4}}),
+    );
+    let shifted_img = image::load_from_memory(&response_png(&shifted))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(cell(&shifted_img, 2, 2), [0xFC, 0x3D, 0x46]);
+    assert_eq!(cell(&shifted_img, 4, 4), [0, 0, 0]);
+
+    // ... while a batch that writes commits one step and drops the history.
+    process.request(18, "tools/call", json!({"name":"undo","arguments":{}}));
+    let batch = process.request(
+        19,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[{"type":"pixels","pixels":"7 7 纯黑"}]}}),
+    );
+    assert_ne!(batch["isError"], true, "{batch}");
+    let empty = process.exchange(20, "tools/call", json!({"name":"redo","arguments":{}}));
     assert!(tool_failed(&empty), "{empty}");
 }
 
