@@ -3233,12 +3233,17 @@ mod tests {
         assert_eq!(canvas.undo_len(), undo + 1);
     }
 
-    /// #60 (T5): `replace_color` accepts exactly two parameter forms — `from`
-    /// + `to` together, or a non-empty `map` alone (ticket: 合法组合仅两种).
+    /// #60 (T5): `replace_color` accepts exactly two parameter forms: `from`
+    /// and `to` together, or a non-empty `map` alone (ticket: 合法组合仅两种).
     /// Both forms at once, half a pair, an empty map and no parameters at all
     /// are all rejected whole, leaving cells and undo untouched.
     #[test]
     fn replace_color_rejects_every_ambiguous_parameter_combination() {
+        type Combo<'a> = (
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a BTreeMap<String, String>>,
+        );
         let mut canvas = Canvas::new(3, 1, PaletteMode::Colors24).unwrap();
         canvas
             .paint(&[stamp(0, 0, "正红")], BrushSize::One)
@@ -3248,11 +3253,7 @@ mod tests {
 
         let map = BTreeMap::from([("正红".to_string(), "纯黑".to_string())]);
         let empty: BTreeMap<String, String> = BTreeMap::new();
-        let cases: [(
-            Option<&str>,
-            Option<&str>,
-            Option<&BTreeMap<String, String>>,
-        ); 7] = [
+        let cases: [Combo<'_>; 7] = [
             (Some("正红"), Some("纯黑"), Some(&map)),
             (Some("正红"), None, Some(&map)),
             (None, Some("纯黑"), Some(&map)),
