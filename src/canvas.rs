@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Cursor;
 use std::num::NonZeroU8;
 
@@ -1183,16 +1183,19 @@ impl Canvas {
         Ok(written)
     }
 
-    /// Replace every `from` cell with `to`, over the whole canvas or one
-    /// inclusive region.
-    ///
-    /// `from` and `to` each take a canonical bead code (the locked palette's
-    /// Chinese name or MARD code) or `-` for an empty cell, and both resolve
-    /// before any cell is written — an unknown color rejects the whole call
-    /// even when the pair would be a no-op. The four region coordinates must be
+    /// Replace beads over the whole canvas or one inclusive region, in one of
+    /// two forms: `from` → `to` (a single pair), or `map` (批量映射: source →
+    /// new value). Keys and values take a canonical bead code (the locked
+    /// palette's Chinese name or MARD code) or `-` for an empty cell, and all
+    /// resolve before any cell is written — an unknown color rejects the whole
+    /// call even when nothing would match. The four region coordinates must be
     /// given together or omitted together; reversed endpoints are normalized
     /// like the transplant tools, and an endpoint outside the canvas rejects
-    /// the call. Cells already holding `to` are left alone, so a pair
+    /// the call.
+    ///
+    /// The replacement is single-pass and atomic: every scanned cell is looked
+    /// up exactly once against its original value, so `A→B, B→C` never chains.
+    /// A mapping that resolves to its own target rewrites nothing, so a pair
     /// resolving to one target or an area with zero matches writes nothing and
     /// records no undo step; an effective replace records one undo step through
     /// the shared commit entry. Inside a batch the writes join the batch step
@@ -1200,15 +1203,75 @@ impl Canvas {
     #[allow(clippy::too_many_arguments)] // Parameters mirror the drawing tool parameters.
     pub fn replace_color(
         &mut self,
-        from: &str,
-        to: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        map: Option<&BTreeMap<String, String>>,
         x0: Option<u32>,
         y0: Option<u32>,
         x1: Option<u32>,
         y1: Option<u32>,
     ) -> Result<ReplaceOutcome, CanvasError> {
-        let from_cell = self.resolve_optional_cell(from)?;
-        let to_cell = self.resolve_optional_cell(to)?;
+        // Exactly two legal forms: `from` + `to` together (no map), or a
+        // non-empty `map` alone. Everything else is ambiguous and rejected as
+        // a whole call before any color resolves.
+        if map.is_some() && (from.is_some() || to.is_some()) {
+            return Err(CanvasError::InvalidOp {
+                message: "「from, to」与「map」互斥：要么同时给 from 与 to 做单组换色，要么只给非空 map 做批量换色，不能混用。"
+                    .into(),
+            });
+        }
+        // Resolve the source → target mapping before anything is written.
+        let mut mapping: BTreeMap<Cell, Cell> = BTreeMap::new();
+        match (from, to, map) {
+            (Some(from), Some(to), None) => {
+                let source = self.resolve_optional_cell(from)?;
+                let target = self.resolve_optional_cell(to)?;
+                mapping.insert(source, target);
+            }
+            (None, None, Some(map)) if !map.is_empty() => {
+                // Conflicts run on the resolved keys: two spellings of one
+                // source must agree on their new value, or the whole call is
+                // rejected before a single cell is examined.
+                let mut resolved: BTreeMap<Cell, (Cell, &str, &str)> = BTreeMap::new();
+                for (key, value) in map {
+                    let source = self.resolve_optional_cell(key)?;
+                    let target = self.resolve_optional_cell(value)?;
+                    if let Some(&(held, held_key, held_value)) = resolved.get(&source) {
+                        if held != target {
+                            return Err(CanvasError::InvalidOp {
+                                message: format!(
+                                    "map 冲突：「{held_key}→{held_value}」与「{key}→{value}」解析为同一个源色，却映射到不同新值。同一个源只能映射一个新值。"
+                                ),
+                            });
+                        }
+                    } else {
+                        resolved.insert(source, (target, key.as_str(), value.as_str()));
+                    }
+                }
+                mapping.extend(
+                    resolved
+                        .into_iter()
+                        .map(|(source, (target, _, _))| (source, target)),
+                );
+            }
+            (None, None, Some(_)) => {
+                return Err(CanvasError::InvalidOp {
+                    message: "map 不能为空：批量换色至少给一组「源→新值」映射；单组换色请改用 from 与 to。"
+                        .into(),
+                });
+            }
+            (Some(_), None, None) | (None, Some(_), None) => {
+                return Err(CanvasError::InvalidOp {
+                    message: "from 与 to 必须同时给出；批量换色请改用非空 map。".into(),
+                });
+            }
+            (None, None, None) => {
+                return Err(CanvasError::InvalidOp {
+                    message: "必须提供 from 与 to（同时给出），或提供非空 map。".into(),
+                });
+            }
+            _ => unreachable!("map is mutually exclusive with from/to"),
+        }
         let (sx0, sy0, sx1, sy1) = match (x0, y0, x1, y1) {
             (None, None, None, None) => (0, 0, self.width - 1, self.height - 1),
             (Some(x0), Some(y0), Some(x1), Some(y1)) => {
@@ -1232,21 +1295,27 @@ impl Canvas {
             x1: sx1,
             y1: sy1,
         };
-        if from_cell == to_cell {
-            return Ok(outcome);
-        }
         let width = self.width;
-        let matches: Vec<usize> = (sy0..=sy1)
+        // Single pass: each scanned cell is looked up exactly once against its
+        // original value, so chained targets (`A→B, B→C`) can never cascade.
+        let matches: Vec<(usize, Cell)> = (sy0..=sy1)
             .flat_map(|y| (sx0..=sx1).map(move |x| (y * width + x) as usize))
-            .filter(|&index| self.cells[index] == from_cell)
+            .filter_map(|index| {
+                let cell = self.cells[index];
+                mapping
+                    .get(&cell)
+                    .copied()
+                    .filter(|&target| target != cell)
+                    .map(|target| (index, target))
+            })
             .collect();
         if matches.is_empty() {
             return Ok(outcome);
         }
         let written = matches.len();
         let snapshot = self.undo_snapshot();
-        for index in matches {
-            self.write_cell(index, to_cell);
+        for (index, target) in matches {
+            self.write_cell(index, target);
         }
         self.commit_undo(snapshot);
         Ok(ReplaceOutcome { written, ..outcome })
@@ -2250,7 +2319,7 @@ mod tests {
         let mut filled = Canvas::new_with_color(2, 2, PaletteMode::Colors24, "正红").unwrap();
         assert_eq!(
             filled
-                .replace_color("F2", "纯黑", None, None, None, None)
+                .replace_color(Some("F2"), Some("纯黑"), None, None, None, None, None)
                 .unwrap()
                 .written,
             4
@@ -2687,7 +2756,7 @@ mod tests {
         let mut uniform = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
         assert_eq!(
             uniform
-                .replace_color("H2", "雪白", None, None, None, None)
+                .replace_color(Some("H2"), Some("雪白"), None, None, None, None, None)
                 .unwrap()
                 .written,
             0
@@ -3056,6 +3125,172 @@ mod tests {
         assert_eq!(canvas.undo_len(), undo);
     }
 
+    /// #60 (T5): the `map` form replaces in ONE pass — every cell is looked up
+    /// exactly once against the original grid, so `A→B, B→C` never chains: an
+    /// A cell ends at B while a B cell ends at C. Identity entries rewrite
+    /// nothing, and an all-identity or zero-match map is a zero-change call
+    /// that records no undo step. Expected rows follow the spec example
+    /// 「{"A": "B", "B": "C"} 不得链式串色」.
+    #[test]
+    fn replace_color_map_replaces_in_one_pass_without_chaining() {
+        // [正红, 纯黑] with 正红→纯黑 and 纯黑→明黄: (0, 0) must end at 纯黑,
+        // not chain on to 明黄.
+        let mut canvas = Canvas::new(2, 1, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(1, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let undo = canvas.undo_len();
+        let map = BTreeMap::from([
+            ("正红".to_string(), "纯黑".to_string()),
+            ("纯黑".to_string(), "明黄".to_string()),
+        ]);
+        let outcome = canvas
+            .replace_color(None, None, Some(&map), None, None, None, None)
+            .unwrap();
+        assert_eq!(outcome.written, 2);
+        assert_eq!(canvas.codes(), &[Some("H7"), Some("A4")][..]);
+        assert_eq!(canvas.undo_len(), undo + 1);
+
+        // A mixed identity entry rewrites nothing on its own side.
+        canvas.undo(1).unwrap();
+        let map = BTreeMap::from([
+            ("正红".to_string(), "F2".to_string()),
+            ("纯黑".to_string(), "明黄".to_string()),
+        ]);
+        let outcome = canvas
+            .replace_color(None, None, Some(&map), None, None, None, None)
+            .unwrap();
+        assert_eq!(outcome.written, 1);
+        assert_eq!(canvas.codes(), &[Some("F2"), Some("A4")][..]);
+        assert_eq!(canvas.undo_len(), undo + 1);
+
+        // All-identity and zero-match maps are zero-change: no undo step.
+        let undo = canvas.undo_len();
+        for map in [
+            BTreeMap::from([("正红".to_string(), "F2".to_string())]),
+            BTreeMap::from([("纯黑".to_string(), "明黄".to_string())]),
+        ] {
+            let outcome = canvas
+                .replace_color(None, None, Some(&map), None, None, None, None)
+                .unwrap();
+            assert_eq!(outcome.written, 0, "{map:?}");
+        }
+        assert_eq!(canvas.undo_len(), undo);
+    }
+
+    /// #60 (T5): two map keys that resolve to one canonical source but map to
+    /// different new values are a conflict and reject the whole call (spec:
+    /// 「多个键解析为同一个规范化目标但映射到不同新值，视为冲突并报错拒绝」) —
+    /// while duplicate keys with one shared target collapse to a single
+    /// mapping.
+    #[test]
+    fn replace_color_map_rejects_conflicting_sources_and_keeps_the_canvas() {
+        let mut canvas = Canvas::new(2, 1, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(1, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes().to_vec();
+        let undo = canvas.undo_len();
+
+        // 正红 and F2 are one bead (different spellings); 纯黑 and H7 too.
+        for map in [
+            BTreeMap::from([
+                ("正红".to_string(), "纯黑".to_string()),
+                ("F2".to_string(), "明黄".to_string()),
+            ]),
+            BTreeMap::from([
+                ("F2".to_string(), "明黄".to_string()),
+                ("正红".to_string(), "纯黑".to_string()),
+            ]),
+            BTreeMap::from([
+                ("纯黑".to_string(), "-".to_string()),
+                ("H7".to_string(), "明黄".to_string()),
+            ]),
+        ] {
+            let err = canvas
+                .replace_color(None, None, Some(&map), None, None, None, None)
+                .unwrap_err();
+            assert!(
+                matches!(err, CanvasError::InvalidOp { .. }),
+                "{map:?}: {err}"
+            );
+            assert!(err.to_string().contains("冲突"), "{map:?}: {err}");
+        }
+        assert_eq!(canvas.codes(), &before[..]);
+        assert_eq!(canvas.undo_len(), undo);
+
+        // Two spellings of one source with one shared target are not a
+        // conflict: a single 正红 → 纯黑 rewrite happens.
+        let map = BTreeMap::from([
+            ("正红".to_string(), "纯黑".to_string()),
+            ("F2".to_string(), "H7".to_string()),
+        ]);
+        let outcome = canvas
+            .replace_color(None, None, Some(&map), None, None, None, None)
+            .unwrap();
+        assert_eq!(outcome.written, 1);
+        assert_eq!(canvas.codes(), &[Some("H7"), Some("H7")][..]);
+        assert_eq!(canvas.undo_len(), undo + 1);
+    }
+
+    /// #60 (T5): `replace_color` accepts exactly two parameter forms — `from`
+    /// + `to` together, or a non-empty `map` alone (ticket: 合法组合仅两种).
+    /// Both forms at once, half a pair, an empty map and no parameters at all
+    /// are all rejected whole, leaving cells and undo untouched.
+    #[test]
+    fn replace_color_rejects_every_ambiguous_parameter_combination() {
+        let mut canvas = Canvas::new(3, 1, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes().to_vec();
+        let undo = canvas.undo_len();
+
+        let map = BTreeMap::from([("正红".to_string(), "纯黑".to_string())]);
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        let cases: [(
+            Option<&str>,
+            Option<&str>,
+            Option<&BTreeMap<String, String>>,
+        ); 7] = [
+            (Some("正红"), Some("纯黑"), Some(&map)),
+            (Some("正红"), None, Some(&map)),
+            (None, Some("纯黑"), Some(&map)),
+            (Some("正红"), None, None),
+            (None, Some("纯黑"), None),
+            (None, None, Some(&empty)),
+            (None, None, None),
+        ];
+        for (from, to, map) in cases {
+            let err = canvas
+                .replace_color(from, to, map, None, None, None, None)
+                .unwrap_err();
+            assert!(
+                matches!(err, CanvasError::InvalidOp { .. }),
+                "{from:?},{to:?},{map:?}: {err}"
+            );
+        }
+        assert_eq!(canvas.codes(), &before[..]);
+        assert_eq!(canvas.undo_len(), undo);
+
+        // The two legal forms still work.
+        assert_eq!(
+            canvas
+                .replace_color(Some("正红"), Some("纯黑"), None, None, None, None, None)
+                .unwrap()
+                .written,
+            1
+        );
+        assert_eq!(
+            canvas
+                .replace_color(None, None, Some(&map), None, None, None, None)
+                .unwrap()
+                .written,
+            0
+        );
+        assert_eq!(canvas.undo_len(), undo + 1);
+    }
+
     #[test]
     fn huge_diameter_is_capped_without_hanging() {
         let mut canvas = Canvas::new(128, 128, PaletteMode::Colors24).unwrap();
@@ -3155,7 +3390,7 @@ mod tests {
         let undo_before = canvas.undo_len();
 
         let outcome = canvas
-            .replace_color("正红", "明黄", None, None, None, None)
+            .replace_color(Some("正红"), Some("明黄"), None, None, None, None, None)
             .unwrap();
         assert_eq!(outcome.written, 2);
         assert_eq!(
@@ -3172,7 +3407,7 @@ mod tests {
 
         // MARD codes work as `from` too, matching the same stored bead.
         let outcome = canvas
-            .replace_color("a4", "纯黑", None, None, None, None)
+            .replace_color(Some("a4"), Some("纯黑"), None, None, None, None, None)
             .unwrap();
         assert_eq!(outcome.written, 2);
         assert_eq!(canvas.codes()[0], Some("H7"));
@@ -3208,7 +3443,15 @@ mod tests {
             .unwrap();
 
         let outcome = canvas
-            .replace_color("F2", "纯黑", Some(3), Some(1), Some(0), Some(0))
+            .replace_color(
+                Some("F2"),
+                Some("纯黑"),
+                None,
+                Some(3),
+                Some(1),
+                Some(0),
+                Some(0),
+            )
             .unwrap();
         assert_eq!(outcome.written, 3);
         assert_eq!(
@@ -3219,7 +3462,15 @@ mod tests {
         // A one-cell region touches only that cell; the other red bead at
         // (3,2) survives.
         let outcome = canvas
-            .replace_color("正红", "明黄", Some(0), Some(2), Some(1), Some(2))
+            .replace_color(
+                Some("正红"),
+                Some("明黄"),
+                None,
+                Some(0),
+                Some(2),
+                Some(1),
+                Some(2),
+            )
             .unwrap();
         assert_eq!(outcome.written, 1);
         assert_eq!(
@@ -3244,7 +3495,7 @@ mod tests {
 
         // `-` matches the two empty cells only; the white bead is untouched.
         let outcome = canvas
-            .replace_color("-", "纯黑", None, None, None, None)
+            .replace_color(Some("-"), Some("纯黑"), None, None, None, None, None)
             .unwrap();
         assert_eq!(outcome.written, 2);
         let codes = canvas.codes();
@@ -3254,7 +3505,7 @@ mod tests {
 
         // Clearing with `-` empties cells instead of writing white beads.
         let outcome = canvas
-            .replace_color("H7", " - ", None, None, None, None)
+            .replace_color(Some("H7"), Some(" - "), None, None, None, None, None)
             .unwrap();
         assert_eq!(outcome.written, 2);
         let codes = canvas.codes();
@@ -3281,21 +3532,21 @@ mod tests {
         // Same target through two spellings of one bead and `-` to `-` ...
         assert_eq!(
             canvas
-                .replace_color("正红", "F2", None, None, None, None)
+                .replace_color(Some("正红"), Some("F2"), None, None, None, None, None)
                 .unwrap()
                 .written,
             0
         );
         assert_eq!(
             canvas
-                .replace_color("H2", "雪白", None, None, None, None)
+                .replace_color(Some("H2"), Some("雪白"), None, None, None, None, None)
                 .unwrap()
                 .written,
             0
         );
         assert_eq!(
             canvas
-                .replace_color("-", "-", None, None, None, None)
+                .replace_color(Some("-"), Some("-"), None, None, None, None, None)
                 .unwrap()
                 .written,
             0
@@ -3303,14 +3554,22 @@ mod tests {
         // ... and a target with zero matching cells in the scanned area.
         assert_eq!(
             canvas
-                .replace_color("明黄", "纯黑", None, None, None, None)
+                .replace_color(Some("明黄"), Some("纯黑"), None, None, None, None, None)
                 .unwrap()
                 .written,
             0
         );
         assert_eq!(
             canvas
-                .replace_color("正红", "明黄", Some(2), Some(0), Some(3), Some(0))
+                .replace_color(
+                    Some("正红"),
+                    Some("明黄"),
+                    None,
+                    Some(2),
+                    Some(0),
+                    Some(3),
+                    Some(0)
+                )
                 .unwrap()
                 .written,
             0
@@ -3321,7 +3580,7 @@ mod tests {
         // An effective replace records exactly one step.
         assert_eq!(
             canvas
-                .replace_color("H2", "纯黑", None, None, None, None)
+                .replace_color(Some("H2"), Some("纯黑"), None, None, None, None, None)
                 .unwrap()
                 .written,
             2
@@ -3349,7 +3608,7 @@ mod tests {
         canvas.begin_batch();
         assert_eq!(
             canvas
-                .replace_color("正红", "纯黑", None, None, None, None)
+                .replace_color(Some("正红"), Some("纯黑"), None, None, None, None, None)
                 .unwrap()
                 .written,
             1
@@ -3359,7 +3618,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             canvas
-                .replace_color("明黄", "湖蓝", None, None, None, None)
+                .replace_color(Some("明黄"), Some("湖蓝"), None, None, None, None, None)
                 .unwrap()
                 .written,
             1
@@ -3377,7 +3636,7 @@ mod tests {
         canvas.begin_batch();
         assert_eq!(
             canvas
-                .replace_color("正红", "F2", None, None, None, None)
+                .replace_color(Some("正红"), Some("F2"), None, None, None, None, None)
                 .unwrap()
                 .written,
             0
@@ -3389,7 +3648,7 @@ mod tests {
         canvas.begin_batch();
         assert_eq!(
             canvas
-                .replace_color("正红", "纯黑", None, None, None, None)
+                .replace_color(Some("正红"), Some("纯黑"), None, None, None, None, None)
                 .unwrap()
                 .written,
             1
@@ -3424,7 +3683,7 @@ mod tests {
             ("纯黑", "  "),
         ] {
             let err = canvas
-                .replace_color(from, to, None, None, None, None)
+                .replace_color(Some(from), Some(to), None, None, None, None, None)
                 .unwrap_err();
             assert!(
                 matches!(err, CanvasError::UnknownColor { .. }),
@@ -3442,14 +3701,30 @@ mod tests {
             (None, None, Some(1), Some(1)),
         ] {
             let err = canvas
-                .replace_color("正红", "纯黑", region.0, region.1, region.2, region.3)
+                .replace_color(
+                    Some("正红"),
+                    Some("纯黑"),
+                    None,
+                    region.0,
+                    region.1,
+                    region.2,
+                    region.3,
+                )
                 .unwrap_err();
             assert!(matches!(err, CanvasError::InvalidOp { .. }), "{err}");
         }
         // Every endpoint must lie on the canvas, reversed or not.
         for (x0, y0, x1, y1) in [(3, 0, 0, 0), (0, 2, 1, 1), (0, 0, 9, 9), (0, 0, 3, 1)] {
             let err = canvas
-                .replace_color("正红", "纯黑", Some(x0), Some(y0), Some(x1), Some(y1))
+                .replace_color(
+                    Some("正红"),
+                    Some("纯黑"),
+                    None,
+                    Some(x0),
+                    Some(y0),
+                    Some(x1),
+                    Some(y1),
+                )
                 .unwrap_err();
             assert!(matches!(err, CanvasError::OutOfBounds { .. }), "{err}");
         }
@@ -3463,7 +3738,7 @@ mod tests {
             .unwrap();
         assert!(
             canvas
-                .replace_color("正红", "彩虹", None, None, None, None)
+                .replace_color(Some("正红"), Some("彩虹"), None, None, None, None, None)
                 .is_err()
         );
         canvas.abort_batch();

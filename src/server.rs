@@ -640,12 +640,21 @@ fn apply_draw_op(
         DrawOp::ReplaceColor(ReplaceColorRequest {
             from,
             to,
+            map,
             x0,
             y0,
             x1,
             y1,
         }) => canvas
-            .replace_color(from, to, *x0, *y0, *x1, *y1)
+            .replace_color(
+                from.as_deref(),
+                to.as_deref(),
+                map.as_ref(),
+                *x0,
+                *y0,
+                *x1,
+                *y1,
+            )
             .map(|outcome| StepOutcome::quiet(outcome.written)),
         DrawOp::CopyRegion(RegionRequest {
             x0,

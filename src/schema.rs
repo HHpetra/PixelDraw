@@ -1,5 +1,6 @@
 use rmcp::schemars;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 use crate::canvas::{COORD_MAX, COORD_MIN, MAX_SIZE, PixelUpdate};
 
@@ -440,10 +441,16 @@ pub(crate) struct FloodFillRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReplaceColorRequest {
-    /// 要替换的源颜色：当前色表的中文名、MARD 色号，或 -（空格，不是 H2 白豆）。只替换该目标的格子，空格与 H2 白豆分开处理
-    pub(crate) from: String,
-    /// 替换成的目标颜色：当前色表的中文名、MARD 色号，或 -（清为空格，不是 H2 白豆）
-    pub(crate) to: String,
+    /// 要替换的源颜色：当前色表的中文名、MARD 色号，或 -（空格，不是 H2 白豆）。与 to 成对给出，二者与 map 互斥
+    #[serde(default)]
+    pub(crate) from: Option<String>,
+    /// 替换成的目标颜色：当前色表的中文名、MARD 色号，或 -（清为空格，不是 H2 白豆）。与 from 成对给出，二者与 map 互斥
+    #[serde(default)]
+    pub(crate) to: Option<String>,
+    /// 批量映射（换色表）：源色→新色的键值对，键和值都接受当前色表的中文名、MARD 色号或 -。与 from/to 互斥：要么同时给 from 与 to，要么只给非空 map。多个键解析为同一源色却映射到不同新值时按冲突拒绝；单遍原子替换，A→B、B→C 不串色
+    #[serde(default)]
+    #[schemars(extend("minProperties" = 1))]
+    pub(crate) map: Option<BTreeMap<String, String>>,
     /// 可选区域起点 X，含端点，可大于 x1，自动归一化。x0/y0/x1/y1 必须 4 个全给或全省略，省略时替换整张图纸
     #[serde(default)]
     pub(crate) x0: Option<u32>,
@@ -1281,18 +1288,22 @@ mod tests {
         );
     }
 
-    /// #48: `ReplaceColorRequest` takes required `from` / `to` color strings —
-    /// a Chinese name, a MARD code or `-` — plus the optional inclusive region
-    /// whose four coordinates are all-or-none at runtime. It keeps
-    /// `deny_unknown_fields`, and the JSON Schema publishes Chinese field
-    /// descriptions with `from` / `to` required and every coordinate optional.
+    /// #60 (T5): `ReplaceColorRequest` takes the two mutually exclusive forms
+    /// as optional fields — `from` / `to` together (a Chinese name, a MARD code
+    /// or `-`), or a non-empty `map` of source → new value — plus the optional
+    /// inclusive region whose four coordinates are all-or-none at runtime. The
+    /// JSON Schema publishes Chinese field descriptions with the exclusivity
+    /// spelled out, `map` as a non-empty string-valued object (`minProperties`
+    /// 1), and every field optional: which combinations are legal is a runtime
+    /// rule (locked in `canvas::tests`).
     #[test]
-    fn replace_color_declares_from_to_and_the_optional_region() {
+    fn replace_color_declares_the_optional_pair_map_and_region() {
         let request: ReplaceColorRequest =
             serde_json::from_str(r#"{"from":"正红","to":"-","x0":0,"y0":1,"x1":2,"y1":3}"#)
                 .unwrap();
-        assert_eq!(request.from, "正红");
-        assert_eq!(request.to, "-");
+        assert_eq!(request.from.as_deref(), Some("正红"));
+        assert_eq!(request.to.as_deref(), Some("-"));
+        assert!(request.map.is_none());
         assert_eq!(
             (request.x0, request.y0, request.x1, request.y1),
             (Some(0), Some(1), Some(2), Some(3))
@@ -1303,14 +1314,24 @@ mod tests {
             (request.x0, request.y0, request.x1, request.y1),
             (None, None, None, None)
         );
+        let request: ReplaceColorRequest =
+            serde_json::from_str(r#"{"map":{"正红":"纯黑","F2":"-"}}"#).unwrap();
+        let map = request.map.unwrap();
+        assert_eq!(map.get("正红").map(String::as_str), Some("纯黑"));
+        assert_eq!(map.get("F2").map(String::as_str), Some("-"));
+        assert!(request.from.is_none() && request.to.is_none());
+        // The pair, the map and the region stay individually parseable; the
+        // ambiguous combinations are rejected at runtime by the canvas rule.
+        let request: ReplaceColorRequest = serde_json::from_str("{}").unwrap();
+        assert!(request.from.is_none() && request.to.is_none() && request.map.is_none());
         for json in [
-            r#"{"from":"正红"}"#,
-            r#"{"to":"纯黑"}"#,
-            r#"{}"#,
             r#"{"from":"正红","to":"纯黑","x0":-1}"#,
             r#"{"from":"正红","to":"纯黑","x0":1.5}"#,
             r#"{"from":"正红","to":"纯黑","y1":"2"}"#,
             r#"{"from":1,"to":"纯黑"}"#,
+            r#"{"map":{"正红":1}}"#,
+            r#"{"map":[]}"#,
+            r#"{"map":"正红"}"#,
         ] {
             assert!(
                 serde_json::from_str::<ReplaceColorRequest>(json).is_err(),
@@ -1320,8 +1341,7 @@ mod tests {
 
         let schema = serde_json::to_value(schemars::schema_for!(ReplaceColorRequest)).unwrap();
         assert_eq!(schema["additionalProperties"], false, "{schema}");
-        let required = schema["required"].as_array().expect("required");
-        for name in ["from", "to", "x0", "y0", "x1", "y1"] {
+        for name in ["from", "to", "x0", "y0", "x1", "y1", "map"] {
             let field = &schema["properties"][name];
             let description = field["description"].as_str().unwrap_or_default();
             assert!(!description.is_empty(), "{name}: {field}");
@@ -1331,23 +1351,26 @@ mod tests {
                     .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
                 "{name}: {description}"
             );
-            if name == "from" || name == "to" {
-                assert_eq!(field["type"], "string", "{name}: {field}");
-                assert!(required.iter().any(|item| item == name), "{required:?}");
-            } else {
-                assert!(
-                    required.iter().all(|item| item != name),
-                    "{name} must stay optional: {required:?}"
-                );
-                // Plain `Option<u32>`, the same shape as the transplant
-                // addressing fields: an optional JSON integer coordinate.
-                assert_eq!(
-                    field["type"],
-                    serde_json::json!(["integer", "null"]),
-                    "{name}: {field}"
-                );
-            }
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .map(|required| required.iter().all(|item| item != name))
+                    .unwrap_or(true),
+                "{name} must stay optional: {schema}"
+            );
         }
+        // The map is machine-readably a non-empty string-valued object, and
+        // its description names the exclusivity with from/to.
+        let map = &schema["properties"]["map"];
+        assert_eq!(map["minProperties"], 1, "{map}");
+        assert_eq!(map["additionalProperties"]["type"], "string", "{map}");
+        assert!(
+            map["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("互斥"),
+            "{map}"
+        );
     }
 
     /// #48: the `draw_batch` `replace_color` op wraps the single-tool request
@@ -1365,11 +1388,12 @@ mod tests {
             DrawOp::ReplaceColor(ReplaceColorRequest {
                 ref from,
                 ref to,
+                map: None,
                 x0: Some(1),
                 y0: Some(0),
                 x1: Some(0),
                 y1: Some(2),
-            }) if from == "正红" && to == "-"
+            }) if from.as_deref() == Some("正红") && to.as_deref() == Some("-")
         ));
 
         let single = serde_json::from_value::<ReplaceColorRequest>(serde_json::json!({
@@ -1392,7 +1416,7 @@ mod tests {
             owner["properties"]["type"]["const"], "replace_color",
             "{owner}"
         );
-        for name in ["from", "to", "x0", "y0", "x1", "y1"] {
+        for name in ["from", "to", "map", "x0", "y0", "x1", "y1"] {
             assert_eq!(
                 owner["properties"][name]["description"],
                 request["properties"][name]["description"],

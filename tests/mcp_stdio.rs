@@ -2676,12 +2676,18 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     let steps = &tool(&listed, "undo")["inputSchema"]["properties"]["steps"];
     assert_eq!(steps["minimum"], 1, "{steps}");
 
-    // #48: `replace_color` publishes required `from` / `to` color strings, the
-    // four optional region coordinates and strict fields in its batch payload.
+    // #48 / #60 (T5): `replace_color` publishes the two mutually exclusive
+    // forms as optional fields — `from` / `to` (nullable color strings) and a
+    // non-empty `map` — plus the four optional region coordinates, and strict
+    // fields in its batch payload.
     let replace = op_variant(&variants, "replace_color");
     for name in ["from", "to"] {
         let field = resolve(replace, &replace["properties"][name]);
-        assert_eq!(field["type"], "string", "{name}: {field}");
+        assert_eq!(
+            field["type"],
+            serde_json::json!(["string", "null"]),
+            "{name}: {field}"
+        );
         assert!(
             has_chinese(field["description"].as_str().unwrap_or_default()),
             "{name}: {field}"
@@ -2691,10 +2697,16 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|item| item == name),
-            "{name} must be required: {replace}"
+                .all(|item| item != name),
+            "{name} must stay optional: {replace}"
         );
     }
+    let map = resolve(replace, &replace["properties"]["map"]);
+    assert_eq!(map["minProperties"], 1, "{map}");
+    assert_eq!(map["additionalProperties"]["type"], "string", "{map}");
+    let map_description = map["description"].as_str().unwrap_or_default();
+    assert!(has_chinese(map_description), "{map}");
+    assert!(map_description.contains("互斥"), "{map}");
     for name in ["x0", "y0", "x1", "y1"] {
         let field = resolve(replace, &replace["properties"][name]);
         assert!(
@@ -2711,6 +2723,24 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
         );
     }
     assert_eq!(replace["additionalProperties"], false, "{replace}");
+
+    // #60 (T5): `copy_region` publishes the optional `skip_empty` boolean whose
+    // description spells out both behaviours (整块覆盖 vs 透明叠加).
+    let copy = op_variant(&variants, "copy_region");
+    let skip_empty = resolve(copy, &copy["properties"]["skip_empty"]);
+    assert_eq!(skip_empty["type"], "boolean", "{skip_empty}");
+    let skip_description = skip_empty["description"].as_str().unwrap_or_default();
+    assert!(has_chinese(skip_description), "{skip_empty}");
+    assert!(skip_description.contains("空格"), "{skip_empty}");
+    assert!(
+        copy["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item != "skip_empty"),
+        "skip_empty must stay optional: {copy}"
+    );
+    assert_eq!(copy["additionalProperties"], false, "{copy}");
 
     // #56: `DrawOp` reuses the kept request structs, so the batch payloads
     // publish the same bounds and the eleven frozen op names — the four
@@ -3876,6 +3906,124 @@ fn stdio_copy_region_clips_the_destination_and_warns_when_fully_clipped() {
         json!({"name":"save_image","arguments":{"filename":"rejects-kept","output":"pixel"}}),
     );
     assert_eq!(tool_png(&final_png), copied_png);
+}
+
+/// #60 (T5): `replace_color` accepts exactly two parameter forms over the
+/// wire — `from` + `to` together, or a non-empty `map` alone. Both forms at
+/// once (互斥), half a pair, an empty map and no parameters at all are whole
+/// call errors that leave the sheet untouched.
+#[test]
+fn stdio_replace_color_rejects_ambiguous_parameter_combinations() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":2,"height":1,"palette":"24"}}),
+    );
+    let drawn = process.request(
+        3,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 正红"})),
+    );
+    let painted = tool_png(&drawn);
+
+    let bad = [
+        (
+            r#"{"from":"正红","to":"纯黑","map":{"正红":"纯黑"}}"#,
+            "互斥",
+        ),
+        (r#"{"from":"正红","map":{"正红":"纯黑"}}"#, "互斥"),
+        (r#"{"to":"纯黑","map":{"正红":"纯黑"}}"#, "互斥"),
+        (r#"{"from":"正红"}"#, "to"),
+        (r#"{"to":"纯黑"}"#, "from"),
+        (r#"{"map":{}}"#, "map"),
+        (r#"{}"#, "from"),
+    ];
+    let mut id = 4u64;
+    for (arguments, expected) in bad {
+        let payload: Value = serde_json::from_str(arguments).unwrap();
+        let response = process.exchange(id, "tools/call", one_op("replace_color", payload));
+        id += 1;
+        assert!(tool_failed(&response), "{arguments} -> {response}");
+        let text = failure_text(&response);
+        assert!(text.contains(expected), "{arguments} -> {text}");
+    }
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"combo-kept","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), painted);
+}
+
+/// #60 (T5): the `map` form replaces in one pass over the wire — `A→B, B→C`
+/// never chains — conflicting sources are rejected whole, and identity or
+/// zero-match maps report zero written cells without recording an undo step.
+#[test]
+fn stdio_replace_color_map_replaces_in_one_pass_and_rejects_conflicts() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":3,"height":1,"palette":"24"}}),
+    );
+    process.request(
+        3,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 正红 1 0 纯黑 2 0 正红"})),
+    );
+
+    // 正红→纯黑 and 纯黑→明黄 in one pass: the 正红 cells end at 纯黑, only
+    // the original 纯黑 cell becomes 明黄.
+    let replaced = process.request(
+        4,
+        "tools/call",
+        one_op(
+            "replace_color",
+            json!({"map":{"正红":"纯黑","纯黑":"明黄"}}),
+        ),
+    );
+    assert!(!tool_failed(&replaced), "{replaced}");
+    let text = replaced["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("共绘制 3 个格"), "{text}");
+    let img = image::load_from_memory(&tool_png(&replaced))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(cell(&img, 0, 0), [0, 0, 0], "no chaining on (0, 0)");
+    assert_eq!(cell(&img, 1, 0), [0xFB, 0xED, 0x56], "the original 纯黑");
+    assert_eq!(cell(&img, 2, 0), [0, 0, 0], "no chaining on (2, 0)");
+    let replaced_png = tool_png(&replaced);
+
+    // Two spellings of 正红 (F2) with different targets conflict and reject
+    // the whole call without touching the sheet.
+    let conflict = process.exchange(
+        5,
+        "tools/call",
+        one_op("replace_color", json!({"map":{"正红":"纯黑","F2":"明黄"}})),
+    );
+    assert!(tool_failed(&conflict), "{conflict}");
+    assert!(failure_text(&conflict).contains("冲突"), "{conflict}");
+
+    // Identity and zero-match maps write nothing and record no undo step: the
+    // summary keeps reporting two undo steps (pixels + the map replace).
+    for (id, arguments) in [
+        (6u64, json!({"map":{"明黄":"A4"}})),
+        (7u64, json!({"map":{"中国红":"纯黑"}})),
+    ] {
+        let noop = process.request(id, "tools/call", one_op("replace_color", arguments));
+        assert_ne!(noop["isError"], true, "{noop}");
+        let text = noop["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("共绘制 0 个格"), "{text}");
+        assert!(text.contains("可撤回 2 步"), "{text}");
+    }
+    let still = process.request(
+        8,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"map-kept","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), replaced_png);
 }
 
 #[test]
