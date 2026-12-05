@@ -65,6 +65,16 @@ pub enum CanvasError {
         width: u32,
         height: u32,
     },
+    /// `draw_pixels` with a thick brush whose top-left corner is on the canvas
+    /// and aligned, but whose `brush`×`brush` footprint runs past the right or
+    /// bottom edge.
+    BrushFootprintOutOfCanvas {
+        x: u32,
+        y: u32,
+        brush: u32,
+        width: u32,
+        height: u32,
+    },
     Unaligned {
         x: u32,
         y: u32,
@@ -101,6 +111,20 @@ impl std::fmt::Display for CanvasError {
                 write!(
                     f,
                     "坐标越界：({x}, {y}) 不在 0..{width} x 0..{height} 范围内"
+                )
+            }
+            Self::BrushFootprintOutOfCanvas {
+                x,
+                y,
+                brush,
+                width,
+                height,
+            } => {
+                write!(
+                    f,
+                    "笔刷 {brush}×{brush} 足迹 ({x}..{}, {y}..{}) 超出画布 0..{width} x 0..{height}。请把落点移到能被完整覆盖的网格交点上，或改用更小的笔刷。",
+                    x.saturating_add(*brush),
+                    y.saturating_add(*brush)
                 )
             }
             Self::Unaligned { x, y, brush } => {
@@ -536,6 +560,12 @@ impl Canvas {
     /// Validate the whole batch, then paint. Any invalid stamp rejects everything.
     /// Returns how many distinct canvas cells were written.
     ///
+    /// Unaligned landing points are rejected first. A thick brush whose landing
+    /// point is on the canvas but whose footprint runs past the right or bottom
+    /// edge reports [`CanvasError::BrushFootprintOutOfCanvas`] with the brush
+    /// size and footprint range; brush 1 keeps the short
+    /// [`CanvasError::OutOfBounds`] wording.
+    ///
     /// A cell that already holds the same bead code still counts as written, so
     /// any call that stamps at least one cell records one undo step even when
     /// the picture does not change. This matches the other shape painters and
@@ -555,6 +585,23 @@ impl Canvas {
                     x: update.x,
                     y: update.y,
                     brush: n,
+                });
+            }
+            // A landing point inside the canvas with a footprint that only
+            // overflows right/bottom is a thick-brush problem, not a landing
+            // point problem: name the brush and the footprint range.
+            if n > 1
+                && update.x < self.width
+                && update.y < self.height
+                && (update.x.saturating_add(n) > self.width
+                    || update.y.saturating_add(n) > self.height)
+            {
+                return Err(CanvasError::BrushFootprintOutOfCanvas {
+                    x: update.x,
+                    y: update.y,
+                    brush: n,
+                    width: self.width,
+                    height: self.height,
                 });
             }
             if update.x.saturating_add(n) > self.width || update.y.saturating_add(n) > self.height {
@@ -633,11 +680,21 @@ impl Canvas {
     /// Coordinates may fall outside the canvas; those stamps are clipped.
     /// `-` is not a shape color; motif placement accepts it in [`Self::paint_motif`].
     ///
+    /// Resolves the color before stamping anything, so an unknown color rejects
+    /// the call before any cell is written. The shape painters resolve the color
+    /// even earlier, before rasterizing their points, and then stamp through the
+    /// same internal seam.
+    ///
     /// Records one undo step when at least one cell is stamped, even if every
     /// stamped cell already holds the same bead code (the contract shared with
     /// [`Self::paint`]). A shape whose stamps miss the canvas entirely records
     /// no step. That differs from the no-change rule of [`Self::flood_fill`],
     /// [`Self::fill_background`] and the transplant tools.
+    ///
+    /// Kept as the color-taking seam for callers that already have points; the
+    /// shape painters stamp the resolved cell directly, so no production path
+    /// calls it.
+    #[allow(dead_code)]
     pub fn paint_shape_points(
         &mut self,
         points: &[(i32, i32)],
@@ -776,8 +833,9 @@ impl Canvas {
     ) -> Result<usize, CanvasError> {
         self.require_point(x0, y0)?;
         self.require_point(x1, y1)?;
+        let cell = self.resolve_cell(color)?;
         let points = shapes::line_points(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
-        self.paint_shape_points(&points, color, brush)
+        Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
@@ -793,6 +851,7 @@ impl Canvas {
     ) -> Result<usize, CanvasError> {
         self.require_point(x0, y0)?;
         self.require_point(x1, y1)?;
+        let cell = self.resolve_cell(color)?;
         let points = if fill {
             shapes::rect_fill_points(x0 as i32, y0 as i32, x1 as i32, y1 as i32)
         } else {
@@ -800,7 +859,7 @@ impl Canvas {
         };
         // Fills paint the exact region; brush thickness only applies to strokes.
         let brush = if fill { BrushSize::One } else { brush };
-        self.paint_shape_points(&points, color, brush)
+        Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
@@ -819,6 +878,7 @@ impl Canvas {
         self.require_point(x0, y0)?;
         self.require_point(x1, y1)?;
         self.require_point(x2, y2)?;
+        let cell = self.resolve_cell(color)?;
         let points = if fill {
             shapes::triangle_fill_points(
                 x0 as i32, y0 as i32, x1 as i32, y1 as i32, x2 as i32, y2 as i32,
@@ -829,7 +889,7 @@ impl Canvas {
             )
         };
         let brush = if fill { BrushSize::One } else { brush };
-        self.paint_shape_points(&points, color, brush)
+        Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
     /// Pixel circle anchored at the top-left `(x, y)` of a `diameter`×`diameter` box.
@@ -850,6 +910,7 @@ impl Canvas {
                 message: "直径必须是大于等于 1 的整数。".into(),
             });
         }
+        let cell = self.resolve_cell(color)?;
         let diameter = diameter.min(MAX_AXIS) as i32;
         let points = if fill {
             shapes::circle_fill_points_clipped(x as i32, y as i32, diameter, self.fill_clip())
@@ -862,7 +923,7 @@ impl Canvas {
             )
         };
         let brush = if fill { BrushSize::One } else { brush };
-        self.paint_shape_points(&points, color, brush)
+        Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
     /// Pixel ellipse anchored at the top-left `(x, y)` of a `width`×`height` box.
@@ -884,6 +945,7 @@ impl Canvas {
                 message: "椭圆的宽和高必须是大于等于 1 的整数。".into(),
             });
         }
+        let cell = self.resolve_cell(color)?;
         let width = width.min(MAX_AXIS) as i32;
         let height = height.min(MAX_AXIS) as i32;
         let points = if fill {
@@ -898,7 +960,7 @@ impl Canvas {
             )
         };
         let brush = if fill { BrushSize::One } else { brush };
-        self.paint_shape_points(&points, color, brush)
+        Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
     /// Pixel diamond centered on cell `(cx, cy)`.
@@ -918,6 +980,7 @@ impl Canvas {
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
         self.require_point(cx, cy)?;
+        let cell = self.resolve_cell(color)?;
         let rx = rx.min(MAX_DIAMOND_HALF_AXIS) as i32;
         let ry = ry.min(MAX_DIAMOND_HALF_AXIS) as i32;
         let points = if fill {
@@ -932,7 +995,7 @@ impl Canvas {
             )
         };
         let brush = if fill { BrushSize::One } else { brush };
-        self.paint_shape_points(&points, color, brush)
+        Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
     /// Smooth curve through waypoints:
@@ -952,6 +1015,7 @@ impl Canvas {
         for &(x, y) in points {
             self.require_point(x, y)?;
         }
+        let cell = self.resolve_cell(color)?;
         let raster: Vec<(i32, i32)> = match points.len() {
             2 => shapes::line_points(
                 points[0].0 as i32,
@@ -980,7 +1044,7 @@ impl Canvas {
                     .collect::<Vec<_>>(),
             ),
         };
-        self.paint_shape_points(&raster, color, brush)
+        Ok(self.stamp_points(&raster, cell, brush.size()))
     }
 
     /// 4-connected flood fill replacing the seed bead code (or empty cells).
@@ -2602,6 +2666,113 @@ mod tests {
     }
 
     #[test]
+    fn shapes_resolve_color_before_rasterizing_huge_geometry() {
+        // The color is resolved and rejected before any shape points are
+        // generated, so a huge circle/ellipse/diamond (or any other primitive)
+        // cannot allocate a large rasterization only to fail on the color.
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let before_codes = canvas.codes().to_vec();
+        let before_undo = canvas.undo_len();
+        let is_unknown_color = |err: CanvasError| matches!(err, CanvasError::UnknownColor { .. });
+
+        assert!(is_unknown_color(
+            canvas
+                .paint_line(0, 0, 3, 3, "彩虹", BrushSize::One)
+                .unwrap_err()
+        ));
+        assert!(is_unknown_color(
+            canvas
+                .paint_rect(0, 0, 3, 3, "彩虹", true, BrushSize::One)
+                .unwrap_err()
+        ));
+        assert!(is_unknown_color(
+            canvas
+                .paint_triangle(0, 0, 3, 0, 0, 3, "彩虹", true, BrushSize::One)
+                .unwrap_err()
+        ));
+        assert!(is_unknown_color(
+            canvas
+                .paint_circle(0, 0, MAX_AXIS, "彩虹", true, BrushSize::One)
+                .unwrap_err()
+        ));
+        assert!(is_unknown_color(
+            canvas
+                .paint_ellipse(0, 0, MAX_AXIS, MAX_AXIS, "彩虹", false, BrushSize::One)
+                .unwrap_err()
+        ));
+        assert!(is_unknown_color(
+            canvas
+                .paint_diamond(
+                    2,
+                    2,
+                    MAX_DIAMOND_HALF_AXIS,
+                    MAX_DIAMOND_HALF_AXIS,
+                    "彩虹",
+                    true,
+                    BrushSize::One,
+                )
+                .unwrap_err()
+        ));
+        assert!(is_unknown_color(
+            canvas
+                .paint_curve(
+                    &[(0, 0), (3, 3), (0, 3), (3, 0), (2, 2)],
+                    "彩虹",
+                    BrushSize::One
+                )
+                .unwrap_err()
+        ));
+
+        assert_eq!(canvas.codes(), before_codes.as_slice());
+        assert_eq!(canvas.undo_len(), before_undo);
+    }
+
+    #[test]
+    fn geometry_errors_outrank_unknown_color_on_shapes() {
+        // Geometry is validated before the color, so an out-of-bounds anchor or
+        // a zero size still reports the geometry problem even when the color is
+        // also invalid.
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        let anchor = canvas
+            .paint_circle(4, 0, MAX_AXIS, "彩虹", true, BrushSize::One)
+            .unwrap_err();
+        assert!(matches!(
+            anchor,
+            CanvasError::OutOfBounds { x: 4, y: 0, .. }
+        ));
+        let diameter = canvas
+            .paint_circle(0, 0, 0, "彩虹", true, BrushSize::One)
+            .unwrap_err();
+        assert!(matches!(diameter, CanvasError::InvalidOp { .. }));
+        let extent = canvas
+            .paint_ellipse(0, 0, 4, 0, "彩虹", true, BrushSize::One)
+            .unwrap_err();
+        assert!(matches!(extent, CanvasError::InvalidOp { .. }));
+        let center = canvas
+            .paint_diamond(4, 0, 2, 2, "彩虹", true, BrushSize::One)
+            .unwrap_err();
+        assert!(matches!(
+            center,
+            CanvasError::OutOfBounds { x: 4, y: 0, .. }
+        ));
+        let too_short = canvas
+            .paint_curve(&[(0, 0)], "彩虹", BrushSize::One)
+            .unwrap_err();
+        assert!(matches!(too_short, CanvasError::InvalidOp { .. }));
+        let waypoint = canvas
+            .paint_curve(&[(0, 0), (4, 0)], "彩虹", BrushSize::One)
+            .unwrap_err();
+        assert!(matches!(
+            waypoint,
+            CanvasError::OutOfBounds { x: 4, y: 0, .. }
+        ));
+        assert_eq!(canvas.undo_len(), 0);
+    }
+
+    #[test]
     fn brush_four_and_eight_align_and_overflow() {
         let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
         assert_eq!(
@@ -2631,8 +2802,67 @@ mod tests {
         let err = tight
             .paint(&[stamp(4, 0, "正红")], BrushSize::Four)
             .unwrap_err();
-        assert!(matches!(err, CanvasError::OutOfBounds { x: 4, .. }));
+        assert!(matches!(
+            err,
+            CanvasError::BrushFootprintOutOfCanvas {
+                x: 4,
+                y: 0,
+                brush: 4,
+                ..
+            }
+        ));
         assert_eq!(rgbs(&tight)[0], PaletteMode::Colors221.white_rgb());
+    }
+
+    #[test]
+    fn brush_footprint_overflow_names_the_footprint() {
+        // 10×10 canvas, brush 4 at (8, 0): the top-left corner is on the canvas
+        // and aligned, but the 4×4 footprint runs past the right edge. The error
+        // has to name the brush size and the footprint, not just the landing
+        // point, so the caller can see what overflowed.
+        let mut canvas = Canvas::new(10, 10, PaletteMode::Colors24).unwrap();
+        let err = canvas
+            .paint(&[stamp(8, 0, "正红")], BrushSize::Four)
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            matches!(
+                err,
+                CanvasError::BrushFootprintOutOfCanvas {
+                    x: 8,
+                    y: 0,
+                    brush: 4,
+                    ..
+                }
+            ),
+            "{text}"
+        );
+        assert!(text.contains("4×4"), "{text}");
+        assert!(text.contains("(8..12, 0..4)"), "{text}");
+        assert!(text.contains("0..10 x 0..10"), "{text}");
+
+        // The bottom edge gets the same treatment.
+        let err = canvas
+            .paint(&[stamp(0, 8, "正红")], BrushSize::Four)
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("(0..4, 8..12)"), "{text}");
+
+        // Brush 1 keeps the short coordinate-only wording with no footprint.
+        let err = canvas
+            .paint(&[stamp(10, 0, "纯黑")], BrushSize::One)
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, CanvasError::OutOfBounds { x: 10, y: 0, .. }));
+        assert!(text.contains("坐标越界"), "{text}");
+        assert!(!text.contains('×'), "{text}");
+
+        assert_eq!(canvas.undo_len(), 0);
+        assert!(
+            rgbs(&canvas)
+                .iter()
+                .all(|pixel| *pixel == PaletteMode::Colors24.white_rgb())
+        );
     }
 
     // --- Drawing quality on the canvas: gaps and unnecessary bulk ---

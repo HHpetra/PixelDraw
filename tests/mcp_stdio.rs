@@ -1832,3 +1832,56 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
         std::fs::read(output.path().join("blank-chart.png")).unwrap()
     );
 }
+
+#[test]
+fn stdio_draw_pixels_names_thick_brush_footprint_overflow() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "brush-footprint-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":10,"height":10,"palette":"24"}}),
+    );
+
+    // The landing point (8, 0) is inside the 10×10 canvas and aligned to the
+    // 4×4 grid, but the 4×4 footprint runs to x=12. The tool error must name
+    // the brush and the footprint, not just report the landing point as
+    // out of bounds.
+    let failed = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"8 0 正红","brush":4}}),
+    );
+    assert_eq!(failed["isError"], true, "{failed}");
+    let text = failed["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("4×4"), "{text}");
+    assert!(text.contains("(8..12, 0..4)"), "{text}");
+    assert!(text.contains("0..10 x 0..10"), "{text}");
+
+    // Brush 1 still gets the short coordinate-only wording.
+    let thin = process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"10 0 正红","brush":1}}),
+    );
+    assert_eq!(thin["isError"], true, "{thin}");
+    let text = thin["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("坐标越界"), "{text}");
+    assert!(!text.contains('×'), "{text}");
+}
