@@ -1500,7 +1500,9 @@ fn stdio_diamond_uses_the_bounding_box_with_odd_and_even_sizes() {
     assert!(desc.contains("格心"), "{desc}");
     assert!(desc.contains("奇数与偶数"), "{desc}");
     assert!(desc.contains("1 格轮廓"), "{desc}");
-    assert!(desc.contains("废弃"), "{desc}");
+    // The published schema prose carries the bounding-box contract only; the
+    // retired `cx`/`cy`/`rx`/`ry` names stay out of it while the runtime still
+    // rejects them by name (covered by the schema unit tests).
     let props = &diamond["properties"];
     for name in ["x", "y", "width", "height", "color", "fill", "brush"] {
         assert!(props[name].is_object(), "{name} missing from {props}");
@@ -4525,7 +4527,7 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
     let expected: [(&str, &str, bool, bool, bool, bool); 6] = [
         ("create_canvas", "新建像素图纸", false, true, false, false),
         ("list_colors", "查询色表", true, false, true, false),
-        ("match_colors", "感知配色匹配", true, false, true, false),
+        ("match_colors", "感知色差匹配", true, false, true, false),
         ("draw_batch", "批量有序绘制", false, false, false, false),
         ("undo", "撤回绘制步骤", false, true, false, false),
         ("save_image", "导出 PNG 图像", false, false, false, true),
@@ -7089,5 +7091,32 @@ fn stdio_tool_descriptions_stay_slim_and_keep_the_key_contracts() {
     let list = description("list_colors");
     for phrase in ["#RRGGBB", "series", "A、B、C、D、E、F、G、H、M"] {
         assert!(list.contains(phrase), "{phrase} missing from: {list}");
+    }
+}
+
+/// #55 / #76 (T4): the repo docs name every tool `tools/list` publishes, so a
+/// reader never meets a stale surface. Lightweight on purpose — the tool-name
+/// sets must agree, the prose is free to differ.
+#[test]
+fn stdio_repo_docs_name_every_published_tool() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+    let names: Vec<&str> = listed["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("tool name"))
+        .collect();
+    assert_eq!(names.len(), 6, "{listed}");
+
+    for (path, doc) in [
+        ("AGENTS.md", include_str!("../AGENTS.md")),
+        ("README.md", include_str!("../README.md")),
+        ("README.zh-CN.md", include_str!("../README.zh-CN.md")),
+    ] {
+        for name in &names {
+            assert!(doc.contains(*name), "{path} does not name {name}");
+        }
     }
 }

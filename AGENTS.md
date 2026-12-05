@@ -6,13 +6,13 @@
 
 ## 绘制方式
 
-不要直接文生图。必须通过 MCP 工具绘制。**推荐单轮对话多步出图：`match_colors` / `list_colors` 定精简色盘 → `create_canvas`（可带首轮 `ops` 与 `sprites` 模板）铺底与主体 → `draw_batch` 补色块与细节（按需 `preview: "grid"` 自查坐标）→ `save_image` 导出。多笔请用 `draw_batch` 一次提交（原子、顺序执行、只回最终预览）；不要并行调用多个绘制工具。尽量用 `pixels` 散点落豆，大面积再用图元。**
+不要直接文生图。必须通过 MCP 工具绘制。**推荐单轮对话多步出图：`match_colors` / `list_colors` 定精简色盘 → `create_canvas`（可带首轮 `ops` 与 `sprites` 模板）铺底与主体 → `draw_batch` 补色块与细节（按需 `preview: "grid"` 自查坐标）→ `save_image` 导出。多笔请用 `draw_batch` 一次提交（原子、顺序执行、只回最终预览）；不要并行调用多个绘制工具。精细局部优先 `grid` / `sprite`，大面积用图元，零星调整用 `pixels`。**
 
-拼豆风格：使用干净的扁平色块（flat shading），克制总色数，避免抖动和无意义的零散单颗像素点；精细局部优先 `grid` / `sprite`，大块面优先 `polygon` / `rounded_rect` / `curve`（fill 闭合填充），对称结构用 `symmetry` / `mirror`，外缘用 `outline` 自动包边。
+拼豆风格：使用干净的扁平色块（flat shading），克制总色数，避免抖动和无意义的零散单颗豆子；精细局部优先 `grid` / `sprite`，大块面优先 `polygon` / `rounded_rect` / `curve`（fill 闭合填充），对称结构用 `symmetry` / `mirror`，外缘用 `outline` 自动包边。
 
 `tools/list` 恰好 6 个工具：
 
-1. `match_colors({ colors, palette?, top_k? })` 感知配色匹配（纯只读）：给一批十六进制目标色，按 **Oklab** 感知色差 `Δ` 在当前色表中由近到远返回最接近的 MARD 色号、中文名、真实 `#RRGGBB` 与 `Δ`（0 为精确命中、越小越接近；等距候选按色表既有顺序稳定排序）。`colors` 为 1 到 64 个十六进制色值，形如 `#FF8800` 或 `ff8800`（可带 `#`、忽略首尾空白、6 位 ASCII 十六进制、大小写混写）；拒绝 3 位简写、8 位含透明度、非法字符与空字符串，多个非法项一次聚合报错（带 1 基序号与原值，最多列前 10 条）。`palette` 为 `"24"`、`"144"` 或 `"221"`，默认 `"221"`，未创建图纸时生效；已有图纸时忽略此参数、按画布锁定的色表匹配并在首行注明。`top_k` 为每个输入色的候选数，1 到 10、默认 3，超过色表长度时截断，`0` 或超范围整次拒绝。不改画布与 undo 历史。
+1. `match_colors({ colors, palette?, top_k? })` 感知色差匹配（纯只读）：给一批十六进制目标色，按 **Oklab** 感知色差 `Δ` 在当前色表中由近到远返回最接近的 MARD 色号、中文名、真实 `#RRGGBB` 与 `Δ`（0 为精确命中、越小越接近；等距候选按色表既有顺序稳定排序）。`colors` 为 1 到 64 个十六进制色值，形如 `#FF8800` 或 `ff8800`（可带 `#`、忽略首尾空白、6 位 ASCII 十六进制、大小写混写）；拒绝 3 位简写、8 位含透明度、非法字符与空字符串，多个非法项一次聚合报错（带 1 基序号与原值，最多列前 10 条）。`palette` 为 `"24"`、`"144"` 或 `"221"`，默认 `"221"`，未创建图纸时生效；已有图纸时忽略此参数、按画布锁定的色表匹配并在首行注明。`top_k` 为每个输入色的候选数，1 到 10、默认 3，超过色表长度时截断，`0` 或超范围整次拒绝。不改画布与 undo 历史。
 2. `list_colors({ palette?, series? })` 查色（纯只读）：每行为「中文名 色号 #RRGGBB」。已创建图纸时列出该图纸锁定的色表（并注明已锁定）；未创建时可传 `palette`（`"24"`、`"144"` 或 `"221"`，默认 `"221"`）。可选 `series` 只列出一个 MARD 色系（合法值 A、B、C、D、E、F、G、H、M，忽略首尾空白、大小写不敏感），非法值返回工具错误并列出合法色系。**只在需要查色时调用，不是作画必经步骤。**
 3. `create_canvas({ width, height, palette?, background?, background_color?, ops?, sprites?, preview? })` 创建图纸并锁定色表：宽和高为像素数，范围 `1..=128`。`palette` 为 `"24"`、`"144"` 或 `"221"`，**默认 `"221"`**，创建时锁定、绘制中途不可更改，要换色表请重新 `create_canvas` 覆盖。`background` 默认 `white`（H2 白豆），可选 `empty`（空格，不放豆；像素画导出透明、不计豆数）。`background_color` 为当前色表的中文名或 MARD 色号：整张铺该色豆（只是初始铺色，画布不记忆背景色），与 `background: empty` 互斥；颜色非法时不创建、不覆盖已有图纸。可选 `ops` 携带首轮绘制（与 `draw_batch` 的 `ops` 同构，1 到 1024 步按顺序原子执行，任一步非法整次失败、不覆盖已有图纸与历史）；初始 `ops` 就是初始画面，undo 从 0 步开始。可选 `sprites` 传入请求级模板（与 `draw_batch` 同构）。可选 `preview` 取 `pixel`（8 倍 PNG）/ `grid`（带 1px 细网格线与外围 0 基坐标标注的 PNG）/ `none`（只回文本）：带 `ops` 时省略默认 `pixel`，未传 `ops` 且省略只回文本。带 `ops` 时成功文本内含画布摘要。
 4. `draw_batch({ ops, sprites?, preview? })` 批量有序绘制：多笔合并进一次提交、按顺序原子执行、只回最终结果。`ops` 每项以 `type` 区分 **18 种操作**（契约见下节）：`pixels` / `line` / `rect` / `triangle` / `circle` / `ellipse` / `diamond` / `curve` / `grid` / `polygon` / `rounded_rect` / `flood_fill` / `replace_color` / `copy_region` / `mirror` / `outline` / `sprite` / `symmetry`。任一步非法（含颜色非法）整批拒绝、画布不变；成功且有写入时整批记 1 步 undo。执行前预校验并聚合报错：最多列前 10 条带步骤序号的错误（更多时文末注明总数），未知色号附最接近的候选。可选 `sprites` 为请求级模板字典（最多 64 个，只在本次调用内有效）。可选 `preview` 取 `pixel`（默认）/ `grid` / `none`。成功文本内含画布摘要。

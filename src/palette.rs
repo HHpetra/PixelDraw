@@ -1080,7 +1080,7 @@ mod tests {
     /// beads (never a green or a blue), and a light warm gray separates the
     /// warm beads from the cool grays instead of mixing them by raw RGB. The
     /// pinned red order is hand-checked against an independent Oklab
-    /// computation of the AGENTS.md 221 table: 大红 F4 (#FC283C), 正红 F2
+    /// computation over the built-in 221-color table: 大红 F4 (#FC283C), 正红 F2
     /// (#FC3D46), 火红 F3 (#F74941) are the three nearest reds to #FF0000.
     #[test]
     fn nearest_colors_ranks_perceptually_close_beads_first() {

@@ -46,7 +46,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "创建指定尺寸的像素图纸并锁定色表：宽和高为 1 到 128 的像素数，(0,0) 为左上角。palette 为 \"24\"、\"144\" 或 \"221\"（默认 \"221\"），色表创建时锁定、绘制中途不可更改，要换色表请重新 create_canvas 覆盖当前图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明、不计豆数）；background_color 为当前色表的中文名或 MARD 色号，整张铺该色豆，与 background 为 empty 互斥；颜色非法时不创建、不覆盖已有图纸。可选 ops 携带首轮绘制、可选 sprites 传入请求级模板：与 draw_batch 的 ops/sprites 同构（含 grid、sprite、polygon、rounded_rect、curve、mirror、outline、symmetry 在内的 18 种操作，契约见 draw_batch 描述与各操作 Schema），1 到 1024 步按顺序原子执行，任一步非法整次失败、不覆盖已有图纸与历史；初始 ops 就是初始画面、undo 从 0 步开始。可选 preview 取 pixel（8 倍 PNG）/grid（带 1px 细网格线与外围 0 基坐标标注）/none（只回文本）：带 ops 时省略默认 pixel，未传 ops 且省略只回文本；成功文本内含画布摘要。",
+        description = "创建指定尺寸的像素图纸并锁定色表：宽和高为 1 到 128 的像素数，(0,0) 为左上角。palette 为 \"24\"、\"144\" 或 \"221\"（默认 \"221\"），色表创建时锁定、绘制中途不可更改，要换色表请重新 create_canvas 覆盖当前图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明、不计豆数）；background_color 为当前色表的中文名或 MARD 色号，整张铺该色豆，与 background 为 empty 互斥；颜色非法时不创建、不覆盖已有图纸。可选 ops 携带首轮绘制、可选 sprites 传入请求级模板：与 draw_batch 的 ops/sprites 同构（含 grid、sprite、polygon、rounded_rect、curve、mirror、outline、symmetry 在内的 18 种操作，契约见 draw_batch 描述与各操作 Schema），1 到 1024 步按顺序原子执行，任一步非法整次失败、不覆盖已有图纸与历史；初始 ops 就是初始画面、undo 从 0 步开始。可选 preview 取 pixel（8 倍 PNG）/grid（带 1px 细网格线与外围 0 基坐标标注）/none（只回文本）：带 ops 时省略默认 pixel，未传 ops 且省略只回文本；带 ops 时成功文本内含画布摘要。",
         annotations(
             title = "新建像素图纸",
             read_only_hint = false,
@@ -188,17 +188,9 @@ impl PixelDraw {
         &self,
         Parameters(ListColorsRequest { palette, series }): Parameters<ListColorsRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let (mode, locked) = {
-            let guard = self.lock_canvas();
-            match guard.as_ref() {
-                Some(canvas) => (canvas.mode(), true),
-                None => match PaletteMode::parse(palette.as_deref()) {
-                    Ok(mode) => (mode, false),
-                    Err(err) => {
-                        return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
-                    }
-                },
-            }
+        let (mode, locked) = match self.read_only_palette(palette.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         };
         let mut text = match palette::format_list(mode, series.as_deref()) {
             Ok(text) => text,
@@ -213,9 +205,9 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "感知配色匹配：给一批十六进制目标色，按 Oklab 感知色差 Δ 在当前色表中由近到远给出最接近的 MARD 色号、中文名、真实 #RRGGBB 与 Δ。colors 为 1 到 64 个十六进制色值：可带 #、忽略首尾空白、6 位 ASCII 十六进制、大小写混写；拒绝 3 位简写、8 位含透明度、非法字符与空字符串，多个非法项一次聚合报错（带 1 基序号与原值，最多列前 10 条）。每个输入色一行，Δ=0.000 为精确命中、越小越接近。可选 palette 为 \"24\"、\"144\" 或 \"221\"（默认 \"221\"），未创建图纸时生效；已有图纸时忽略并按画布锁定的色表匹配，首行注明已锁定。可选 top_k 为每个输入色的候选数，1 到 10、默认 3，超过色表长度时截断，0 或超范围整次拒绝。等距候选按色表既有顺序稳定排序。纯只读，不改画布与 undo 历史。",
+        description = "感知色差匹配：给一批十六进制目标色，按 Oklab 感知色差 Δ 在当前色表中由近到远给出最接近的 MARD 色号、中文名、真实 #RRGGBB 与 Δ。colors 为 1 到 64 个十六进制色值：可带 #、忽略首尾空白、6 位 ASCII 十六进制、大小写混写；拒绝 3 位简写、8 位含透明度、非法字符与空字符串，多个非法项一次聚合报错（带 1 基序号与原值，最多列前 10 条）。每个输入色一行，Δ=0.000 为精确命中、越小越接近。可选 palette 为 \"24\"、\"144\" 或 \"221\"（默认 \"221\"），未创建图纸时生效；已有图纸时忽略并按画布锁定的色表匹配，首行注明已锁定。可选 top_k 为每个输入色的候选数，1 到 10、默认 3，超过色表长度时截断，0 或超范围整次拒绝。等距候选按色表既有顺序稳定排序。纯只读，不改画布与 undo 历史。",
         annotations(
-            title = "感知配色匹配",
+            title = "感知色差匹配",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -265,17 +257,9 @@ impl PixelDraw {
         }
         // The palette is the one locked at canvas creation time; without a
         // canvas the request picks the table exactly like `list_colors` does.
-        let (mode, locked) = {
-            let guard = self.lock_canvas();
-            match guard.as_ref() {
-                Some(canvas) => (canvas.mode(), true),
-                None => match PaletteMode::parse(palette.as_deref()) {
-                    Ok(mode) => (mode, false),
-                    Err(err) => {
-                        return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
-                    }
-                },
-            }
+        let (mode, locked) = match self.read_only_palette(palette.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         };
         let mut text = if locked {
             format!(
@@ -471,6 +455,20 @@ impl PixelDraw {
         self.canvas.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The palette a read-only color query works against.
+    ///
+    /// An existing canvas pins the table it locked at creation time, so both
+    /// `list_colors` and `match_colors` report that lock instead of honoring
+    /// the request's optional `palette`; only a canvas-less server takes the
+    /// requested table (ADR-0002: the palette is a canvas property).
+    fn read_only_palette(&self, palette: Option<&str>) -> Result<(PaletteMode, bool), String> {
+        let guard = self.lock_canvas();
+        match guard.as_ref() {
+            Some(canvas) => Ok((canvas.mode(), true)),
+            None => PaletteMode::parse(palette).map(|mode| (mode, false)),
+        }
+    }
+
     #[tool(
         description = "导出当前快照：output 为 pixel（默认，8 倍 PNG）、pattern（四边序号、逐格 MARD 色号、自中心每 10 格计数线与色号数量图例的拼豆图纸）或 both（两者，图纸文件名在扩展名前加 -pattern）。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径分隔符、空名、. 与 ..、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名（含扩展名），补全 .png 后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（both 时插在 -pattern 之前）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（output 为 pattern 或 both 时也不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。保存失败返回工具错误。",
         annotations(
@@ -595,7 +593,7 @@ impl ServerHandler for PixelDraw {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "PixelDraw：用强约束像素指令绘图，不要直接文生图，共 6 个工具：create_canvas 建图、draw_batch 批量绘制、undo 撤回、save_image 导出、match_colors 选色、list_colors 列色。推荐单轮工作流：match_colors / list_colors 定精简色盘 → create_canvas（可带首轮 ops 与 sprites 模板）铺底与主体 → draw_batch 补色块与细节（按需 preview: \"grid\" 自查坐标）→ save_image 导出。多笔合并进一次 draw_batch 提交（原子、顺序执行、只回最终结果），禁止并行调用多个绘制工具；画错用 undo({steps?}) 撤回：最多 16 步、撤回后无法再恢复，create_canvas 清空历史。拼豆风格：用干净的扁平色块（flat shading），克制总色数，避免抖动和无意义的零散单颗像素点；精细局部优先 grid/sprite，大块面优先 polygon/rounded_rect/curve(fill)（自动闭合填充），对称结构用 symmetry/mirror，外缘用 outline 自动包边。ops 用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry。grid 是字符点阵（legend 映色），与 preview 的 grid 网格预览互不相干；symmetry 的 axis 取 x/y/both（both 为四向对称）、center_x/center_y 为 0.5 的整数倍中轴、嵌套不超过 2 层。颜色只用当前锁定色表的中文名或 MARD 色号，非法即整批拒绝；契约细节见各工具描述与 Schema。",
+                "PixelDraw：用强约束像素指令绘图，不要直接文生图，共 6 个工具：create_canvas 建图、draw_batch 批量绘制、undo 撤回、save_image 导出、match_colors 选色、list_colors 列色。推荐单轮工作流：match_colors / list_colors 定精简色盘 → create_canvas（可带首轮 ops 与 sprites 模板）铺底与主体 → draw_batch 补色块与细节（按需 preview: \"grid\" 自查坐标）→ save_image 导出。多笔合并进一次 draw_batch 提交（原子、顺序执行、只回最终结果），禁止并行调用多个绘制工具；画错用 undo({steps?}) 撤回：最多 16 步、撤回后无法再恢复，create_canvas 清空历史。拼豆风格：用干净的扁平色块（flat shading），克制总色数，避免抖动和无意义的零散单颗豆子；精细局部优先 grid/sprite，大块面优先 polygon/rounded_rect/curve(fill)（自动闭合填充），对称结构用 symmetry/mirror，外缘用 outline 自动包边。ops 用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry。grid 是字符点阵（legend 映色），与 preview 的 grid 网格预览互不相干；symmetry 的 axis 取 x/y/both（both 为四向对称）、center_x/center_y 为 0.5 的整数倍中轴、嵌套不超过 2 层。颜色只用当前锁定色表的中文名或 MARD 色号，非法即整批拒绝；契约细节见各工具描述与 Schema。",
             )
     }
 }

@@ -34,8 +34,10 @@ when satisfied.
   and `mirror` for symmetric structures, `outline` for a one-cell contour.
 - **Brush sizes:** 1x1, 2x2, 4x4 and 8x8 stamps, also used as line/curve/stroke
   width; no grid alignment is required and overhang clips at the canvas edge.
-- **Immediate previews:** creation and drawing return an 8x nearest-neighbor
-  PNG so an image-capable client can display the current canvas.
+- **Immediate previews:** drawing and `create_canvas` calls with initial `ops`
+  return an 8x nearest-neighbor PNG so an image-capable client can display the
+  current canvas; a bare `create_canvas` (no `ops`) answers with text only and
+  never ships an empty-canvas PNG.
 - **One-way undo:** `undo` reverses recent batches (up to 16 steps); an undone
   step is gone and cannot be restored — there is no redo.
 - **Local export:** save PNGs to a configurable directory without overwriting
@@ -189,7 +191,7 @@ image tool results.
 | --- | --- |
 | `pixel` (default) | `cat.png`: 8x pixel art, with transparent empty cells |
 | `pattern` | `cat.png`: a labelled bead pattern sheet |
-| `both` | `cat.png` and `cat-pattern.png`, with both previews returned in that order |
+| `both` | `cat.png` and `cat-pattern.png`; `return_preview` still defaults to `pixel`, which returns only the 8x pixel preview — pass `return_preview: "all"` to receive both images |
 
 Pattern sheets place a MARD code in each occupied cell and a light-blue index band with one-based numbers on all four sides. Black counting lines run outward from the center every ten beads, including the outer frame. The header shows size, palette, color count, and bead count alongside the Xiaohongshu mark and 豆图工坊, staying on one row for wide sheets and wrapping cleanly into two or three rows on smaller sheets so text and logo never collide. Square swatches below show the code and count on two lines, such as `H2` and `(12)`, without color names. Exported sheets stay within 2048px per side (Xiaohongshu recompresses larger images and small codes lose sharpness); all text is rendered with integer-scaled, hard-edge 1-bit pixel bitmap fonts (no anti-aliasing fringe), and on tighter cells (`cell < 32px`, such as 64×64 to 128×128 sheets) 3-character codes like `M15` stack onto two lines (`M` over `15`) to keep strokes crisp and legible. Rendering uses built-in bitmap fonts (with the header CJK subset derived from Fusion Pixel 12px under SIL OFL 1.1; see `THIRD_PARTY.md`) and needs no Python, system fonts, or network. Pattern sheets are PNG only, without SVG/PDF, pagination, or physical 1:1 printing. Drawing coordinates remain zero-based.
 
@@ -236,7 +238,7 @@ exactly 18 types:
 - `polygon`: 3..=1024 `[x,y]` vertices, auto-closed from the last back to the first; `fill` fills by the parity rule, `fill: false` strokes the closed outline.
 - `rounded_rect`: corner-to-corner rectangle (inclusive endpoints, reversed corners normalize) plus `radius`: 0 matches the same `rect`, values above half the short side clamp silently, and the corners follow a pixel circle's center rule; `fill: false` is the 1-cell outline.
 - `flood_fill`: four-connected replacement of the seed's bead code (the seed must be on the canvas); empty cells are distinct from H2 white beads; `-` clears to empty.
-- `replace_color`: stateless recolor — either a `from`/`to` pair or a non-empty `map` of batch mappings, mutually exclusive (conflicting sources rejected; single-pass, so `A→B, B→C` never chains) — over the whole canvas or one inclusive region (all four coordinates or none, reversed corners normalized). Identity mappings and zero matches write nothing and record no undo step.
+- `replace_color`: stateless replace color — either a `from`/`to` pair or a non-empty `map` of batch mappings, mutually exclusive (conflicting sources rejected; single-pass, so `A→B, B→C` never chains) — over the whole canvas or one inclusive region (all four coordinates or none, reversed corners normalized). Identity mappings and zero matches write nothing and record no undo step.
 - `copy_region`: copies an inclusive source rectangle by relative `dx`/`dy` or absolute `tx`/`ty` (exactly one pair; source endpoints must be on the canvas). The source stays; `skip_empty` (default `false`) switches between whole-block overwrite and a transparent overlay of beads only. The destination may overhang and clips to the canvas; a fully clipped destination warns and writes nothing. A copy identical to its input records no undo step.
 - `mirror`: mirror-copies a source area — an explicit inclusive region, or the left/top half of the canvas by default — to the far side of the axis (`horizontal` flips x, `vertical` flips y; trimmed, case-insensitive) around a `center` that is a multiple of 0.5 (default: geometric center, aligned for odd and even sizes). The source is always kept; `skip_empty` defaults to `true`. Out-of-canvas mirror targets clip; an unchanged result writes nothing.
 - `outline`: wraps the subject with a one-cell outline ring. Cells equal to `background` (default the empty cell; pass `H2` on a white canvas) that touch at least one non-`background` neighbour (`connectivity`: 4 (default) or 8) are rewritten as `color`. One ring only — the write is two-phase and never cascades. An optional inclusive region limits the scan.

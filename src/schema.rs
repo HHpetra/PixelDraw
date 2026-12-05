@@ -786,7 +786,7 @@ pub(crate) enum DrawOp {
     Circle(DrawCircleRequest),
     /// 椭圆。左上角 (x,y)，宽 width、高 height（≥1，超过 512 按 512）
     Ellipse(DrawEllipseRequest),
-    /// 像素菱形。左上角 (x, y) 与外接矩形宽 width、高 height（≥1，超过 512 按 512，奇数与偶数宽高都支持），格心落在菱形内才计入；fill=false 取该填充的 1 格轮廓。旧参数 cx、cy、rx、ry 已废弃，传入会报错
+    /// 像素菱形。左上角 (x, y) 与外接矩形宽 width、高 height（≥1，超过 512 按 512，奇数与偶数宽高都支持），格心落在菱形内才计入；fill=false 取该填充的 1 格轮廓
     Diamond(DrawDiamondRequest),
     /// 曲线：points 为 [x,y] 列表；2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条；fill=true 时首尾闭合按格心奇偶规则填充内部（至少 3 个路径点），fill=false（默认）沿采样曲线描边
     Curve(DrawCurveRequest),
