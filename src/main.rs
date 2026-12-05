@@ -3,6 +3,7 @@ mod export;
 mod motif;
 mod palette;
 mod pattern;
+mod pixel_font;
 mod schema;
 mod server;
 mod shapes;

@@ -1,18 +1,25 @@
-//! Bead chart laid out like a printable pattern sheet: header, four-sided
-//! index, counting lines every 10 beads from the center, and a swatch legend.
-//! Cell labels come from stored MARD codes. Empty cells and H2 share an RGB
-//! and must not be recovered from color.
+//! Bead chart laid out like a printable pattern sheet: adaptive multi-row
+//! pixel-font header, four-sided 1-based index band, counting lines every 10
+//! beads from the center, and a swatch legend.
+//!
+//! All text uses integer-scaled 1-bit binary pixel fonts from
+//! [`crate::pixel_font`] (no anti-aliasing or sub-pixel rounding drift). On
+//! tight cells (`cell < 32`), 3-character MARD codes such as `M15` or `A12`
+//! stack into two rows (`M` over `15`) so each glyph stays large and crisp.
+//! Cell labels come strictly from stored canonical MARD codes.
+
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::sync::OnceLock;
 
-use fontdue::{Font, Metrics};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 
 use crate::canvas::CanvasFrame;
 use crate::palette::Color;
+use crate::pixel_font::{
+    HEADER_FONT_H, PixelFace, RectBox, draw_ascii_centered, draw_header_text, measure_header,
+};
 
-const FONT_BYTES: &[u8] = include_bytes!("../assets/SheetFont.ttf");
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../assets/xiaohongshu-logo.png");
 
 const PAGE_RGB: [u8; 3] = [0xFF, 0xFF, 0xFF];
@@ -22,47 +29,22 @@ const MAJOR_LINE_RGB: [u8; 3] = [0x00, 0x00, 0x00];
 const MAJOR_LINE_EVERY: u32 = 10;
 const MAJOR_LINE_W: u32 = 2;
 /// Hard cap for the exported sheet (both sides). Xiaohongshu auto-compresses
-/// anything larger and the bead codes become unreadable after downscale.
+/// anything larger and small bead codes lose sharpness after downscale.
 const MAX_SHEET_SIDE: u32 = 2048;
 const LUMINANCE_THRESHOLD: f32 = 140.0;
-const HEADER_H: u32 = 44;
 const BRAND_NAME: &str = "豆图工坊";
-const BRAND_GAP: f32 = 8.0;
-/// Breathing room between the header statistics text and the logo/brand.
-const HEADER_TEXT_GAP: f32 = 16.0;
-/// Bead-code font size as a fraction of cell edge. Large enough that codes
-/// stay legible after the sheet is scaled down for social apps.
-const CODE_PX_RATIO: f32 = 0.58;
-const CODE_PX_MAX: f32 = 28.0;
-/// Keep drawn text inside this fraction of the cell so codes do not clip.
-const CODE_FIT: f32 = 0.94;
-/// Outer ring row/column numbers — same weight as bead codes so they stay
-/// readable after platform downscale.
-const INDEX_PX_RATIO: f32 = 0.58;
-const INDEX_PX_MAX: f32 = 28.0;
-const LEGEND_PX_RATIO: f32 = 0.36;
-const LEGEND_PX_MAX: f32 = 22.0;
-/// Inner width of a legend swatch as a fraction of its edge: the code and its
-/// `(count)` line leave breathing room on both sides so neither can touch the
-/// gap to the next swatch.
-const LEGEND_INNER_RATIO: f32 = 0.88;
-/// Height of one legend text row relative to its font size. The two rows are
-/// stacked on these heights, so shrinking one row keeps them from colliding.
-const LEGEND_LINE_HEIGHT: f32 = 1.15;
-/// Smallest font size the sheet considers legible; `draw_text` refuses to paint
-/// below it, so fitting returns `None` instead of forcing a size back up.
-const MIN_READABLE_PX: f32 = 4.0;
+/// Swatch inner width fraction (integer percentage) leaving clean breathing
+/// room on both sides so text never reaches the gap to an adjacent swatch.
+const LEGEND_INNER_PCT: u32 = 88;
 /// Read-only `inspect_canvas` grid preview: one cell block per grid cell, 1px
 /// lines on every cell boundary and 0-based coordinate labels outside the grid.
 const GRID_CELL_PX: u32 = 16;
 const GRID_LINE_RGB: [u8; 3] = [0x80, 0x80, 0x80];
-const GRID_LABEL_PX: f32 = 9.0;
 /// Label margins around the grid: row numbers right-aligned on the left, column
 /// numbers centered above their cells.
 const GRID_TOP_MARGIN: u32 = 20;
 const GRID_LEFT_MARGIN: u32 = 28;
 const GRID_LABEL_GAP: u32 = 4;
-const GRID_BASELINE_GAP: u32 = 6;
 
 pub fn counts(frame: &CanvasFrame) -> BTreeMap<&'static str, usize> {
     let mut counts = BTreeMap::new();
@@ -77,15 +59,7 @@ pub fn counts(frame: &CanvasFrame) -> BTreeMap<&'static str, usize> {
 
 pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
     let counts = counts(frame);
-    let SheetPlan {
-        header,
-        ui_px,
-        brand_px,
-        cell,
-        layout,
-    } = plan_sheet(frame, &counts);
-    let font = sheet_font();
-    let mut glyphs = GlyphCache::default();
+    let SheetPlan { cell, layout } = plan_sheet(frame, &counts);
     let grid_w = frame.width();
     let grid_h = frame.height();
     let used: Vec<_> = frame
@@ -94,20 +68,17 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
         .iter()
         .filter(|color| counts.contains_key(color.code))
         .collect();
-    // One entry per used canonical code: its fill RGB, its `contrast_text_rgb`
-    // ink and its fitted, pre-measured code text. `CanvasFrame::code_at` and
-    // `rgb_at` already answer in O(1), so what the 16,384-cell pass saves is
-    // re-deriving the ink and the fitted text on every cell, not a palette
-    // scan. Glyph bitmaps are deliberately absent: `GlyphCache` stays their
-    // only source.
+
     let code_renders: HashMap<&'static str, CodeRender> = used
         .iter()
-        .map(|color| (color.code, CodeRender::new(font, color, cell)))
+        .map(|color| (color.code, CodeRender::new(color, cell)))
         .collect();
-    // Ring numbers repeat on both sides of the grid, so each value is
-    // formatted, fitted and measured once for the whole sheet.
-    let mut index_texts: HashMap<u32, Option<(String, FittedText)>> = HashMap::new();
-    let index_base_px = (cell as f32 * INDEX_PX_RATIO).min(INDEX_PX_MAX);
+    // Fit one uniform pixel font & scale for every 1-based outer ring number
+    // on the sheet so single-, two-, and three-digit indices share one height
+    // and stroke weight instead of jumping from `9` to `10`.
+    let index_layout = fit_index_layout(grid_w.max(grid_h), cell);
+    let mut index_texts: HashMap<u32, String> = HashMap::new();
+
     let grid_px_w = layout.grid_px_w;
     let grid_px_h = layout.grid_px_h;
     let pad = layout.pad;
@@ -115,30 +86,24 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
     let legend_gap = layout.gap;
     let swatch = layout.swatch;
     let section_gap = layout.section_gap;
-    let content_w = layout.content_w;
     let per_row = layout.per_row;
     let legend_rows = layout.legend_rows;
 
     let mut image = RgbImage::from_pixel(layout.sheet_w, layout.sheet_h, Rgb(PAGE_RGB));
     let origin_x = pad;
-    let origin_y = pad + HEADER_H + header_gap;
-    draw_header(
-        &mut image,
-        font,
-        &mut glyphs,
-        &header,
-        ui_px,
-        brand_px,
-        pad,
-        content_w,
-    );
+    let origin_y = pad + layout.header.height + header_gap;
+    draw_header(&mut image, &layout.header, pad, layout.content_w);
 
     for gy in 0..(grid_h + 2) {
         for gx in 0..(grid_w + 2) {
             let x0 = origin_x + gx * cell;
             let y0 = origin_y + gy * cell;
-            let cx = x0 as f32 + cell as f32 * 0.5;
-            let cy = y0 as f32 + cell as f32 * 0.5;
+            let cell_box = RectBox {
+                x: x0,
+                y: y0,
+                w: cell,
+                h: cell,
+            };
             let is_index = gx == 0 || gy == 0 || gx == grid_w + 1 || gy == grid_h + 1;
             if is_index {
                 fill_rect(&mut image, x0, y0, x0 + cell, y0 + cell, INDEX_RGB);
@@ -149,40 +114,16 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
                 } else {
                     None
                 };
-                if let Some(number) = label {
-                    // The same number appears on both sides of the grid, so it
-                    // is formatted, fitted and measured once and then borrowed.
-                    let cached = index_texts.entry(number).or_insert_with(|| {
-                        let text = number.to_string();
-                        let fitted = FittedText::fit(
-                            font,
-                            &text,
-                            fit_cell_text_px(font, &text, cell, index_base_px),
-                        );
-                        fitted.map(|fitted| (text, fitted))
-                    });
-                    // Index numbers carry the same bold weight as bead codes.
-                    if let Some((text, fitted)) = cached.as_ref() {
-                        draw_fitted_centered(
-                            &mut image,
-                            font,
-                            &mut glyphs,
-                            text,
-                            *fitted,
-                            cx,
-                            cy,
-                            [255, 255, 255],
-                            true,
-                        );
-                    }
+                if let (Some(number), Some((face, scale))) = (label, index_layout) {
+                    let text = index_texts
+                        .entry(number)
+                        .or_insert_with(|| number.to_string());
+                    draw_ascii_centered(&mut image, face, scale, text, cell_box, [255, 255, 255]);
                 }
                 continue;
             }
             let x = gx - 1;
             let y = gy - 1;
-            // One table lookup per cell. The table is built from `counts`, which
-            // covers exactly the codes the frame stores, so a stored code can
-            // never miss it.
             let index = (y * grid_w + x) as usize;
             let code = frame.code_at(index);
             let render = code.and_then(|code| code_renders.get(code)).copied();
@@ -200,21 +141,9 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
                 render.map_or(PAGE_RGB, |render| render.rgb),
             );
             if let (Some(code), Some(render)) = (code, render)
-                && let Some(text) = render.text
+                && let Some(label_layout) = render.label
             {
-                // Codes are bold at the bitmap level so strokes survive platform
-                // downscale without the old sub-pixel redraw drift.
-                draw_fitted_centered(
-                    &mut image,
-                    font,
-                    &mut glyphs,
-                    code,
-                    text,
-                    cx,
-                    cy,
-                    render.ink,
-                    true,
-                );
+                draw_code_label(&mut image, code, label_layout, cell_box, render.ink);
             }
         }
     }
@@ -246,60 +175,55 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
 
     if legend_rows > 0 {
         let legend_top = origin_y + grid_px_h + section_gap;
-        let base_px = (swatch as f32 * LEGEND_PX_RATIO).min(LEGEND_PX_MAX);
-        let inner_w = swatch as f32 * LEGEND_INNER_RATIO;
+        let inner_w = (swatch * LEGEND_INNER_PCT / 100).max(1);
         for (i, color) in used.iter().enumerate() {
             let row = i as u32 / per_row;
             let col = i as u32 % per_row;
             let x0 = pad + col * (swatch + legend_gap);
             let y0 = legend_top + row * (swatch + legend_gap);
             fill_rect(&mut image, x0, y0, x0 + swatch, y0 + swatch, color.rgb);
-            // The per-code table already resolved the ink for this fill.
             let text_rgb = code_renders[color.code].ink;
-            let cx = x0 as f32 + swatch as f32 * 0.5;
-            let cy = y0 as f32 + swatch as f32 * 0.5;
             let count = format!("({})", counts[color.code]);
-            // Both lines fit the swatch inner width on their own; a line that
-            // cannot stay readable is skipped rather than drawn over the edge.
-            let code_text = FittedText::fit(
-                font,
-                color.code,
-                fit_text_px(font, color.code, base_px, inner_w, MIN_READABLE_PX),
-            );
-            let count_text = FittedText::fit(
-                font,
-                &count,
-                fit_text_px(font, &count, base_px, inner_w, MIN_READABLE_PX),
-            );
-            // Stack the two rows on their own scaled heights and center the
-            // pair vertically, so a shrunk row never collides with the other.
-            let code_h = code_text.map_or(0.0, |text| text.px * LEGEND_LINE_HEIGHT);
-            let count_h = count_text.map_or(0.0, |text| text.px * LEGEND_LINE_HEIGHT);
-            let total_h = code_h + count_h;
-            if let Some(text) = code_text {
-                draw_fitted_centered(
+            let max_line_h = (swatch * 40 / 100).max(5);
+            let code_fit = fit_single_line(color.code, inner_w, max_line_h, 2);
+            let count_fit = fit_single_line(&count, inner_w, max_line_h, 2);
+            let code_h = code_fit.map_or(0, |(face, scale)| face.height() * scale);
+            let count_h = count_fit.map_or(0, |(face, scale)| face.height() * scale);
+            let line_gap = if code_fit.is_some() && count_fit.is_some() {
+                (swatch / 10).clamp(3, 8)
+            } else {
+                0
+            };
+            let total_h = code_h + line_gap + count_h;
+            let start_y = y0 + swatch.saturating_sub(total_h) / 2;
+            if let Some((face, scale)) = code_fit {
+                draw_ascii_centered(
                     &mut image,
-                    font,
-                    &mut glyphs,
+                    face,
+                    scale,
                     color.code,
-                    text,
-                    cx,
-                    cy - total_h * 0.5 + code_h * 0.5,
+                    RectBox {
+                        x: x0,
+                        y: start_y,
+                        w: swatch,
+                        h: code_h,
+                    },
                     text_rgb,
-                    false,
                 );
             }
-            if let Some(text) = count_text {
-                draw_fitted_centered(
+            if let Some((face, scale)) = count_fit {
+                draw_ascii_centered(
                     &mut image,
-                    font,
-                    &mut glyphs,
+                    face,
+                    scale,
                     &count,
-                    text,
-                    cx,
-                    cy + total_h * 0.5 - count_h * 0.5,
+                    RectBox {
+                        x: x0,
+                        y: start_y + code_h + line_gap,
+                        w: swatch,
+                        h: count_h,
+                    },
                     text_rgb,
-                    false,
                 );
             }
         }
@@ -315,11 +239,6 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
 /// (`[x0, y0, x1, y1]`, inclusive and normalized): one cell block per grid cell
 /// in its bead RGB, 1px grid lines on every cell boundary and 0-based absolute
 /// coordinate labels outside the grid.
-///
-/// A viewer aid only, per the tool's contract: the sheet layout and
-/// [`encode_png`] are untouched, so `save_image` and the drawing previews keep
-/// their grid-free output. Cell labels reuse the sheet's embedded font and its
-/// read-only text rendering; nothing here reads or writes canvas state.
 pub fn encode_grid_preview(
     frame: &CanvasFrame,
     bounds: [u32; 4],
@@ -375,119 +294,318 @@ pub fn encode_grid_preview(
             GRID_LINE_RGB,
         );
     }
-    // 0-based absolute coordinates around the outside of the grid.
-    let font = sheet_font();
-    let mut glyphs = GlyphCache::default();
+    // 0-based absolute coordinates around the outside of the grid using crisp
+    // binary pixel glyphs.
     for col in 0..span_x {
         let text = (x0 + col).to_string();
-        let Some(px) = fit_text_px(
-            font,
-            &text,
-            GRID_LABEL_PX,
-            GRID_CELL_PX as f32,
-            MIN_READABLE_PX,
-        ) else {
+        let Some((face, scale)) = fit_single_line(&text, GRID_CELL_PX, 7, 1) else {
             continue;
         };
-        let width = measure_text(font, &text, px);
-        let cx = (GRID_LEFT_MARGIN + 1 + col * pitch) as f32 + GRID_CELL_PX as f32 * 0.5;
-        draw_text(
+        let bx = GRID_LEFT_MARGIN + 1 + col * pitch;
+        draw_ascii_centered(
             &mut image,
-            font,
-            &mut glyphs,
+            face,
+            scale,
             &text,
-            cx - width * 0.5,
-            (GRID_TOP_MARGIN - GRID_BASELINE_GAP) as f32,
-            px,
+            RectBox {
+                x: bx,
+                y: 0,
+                w: GRID_CELL_PX,
+                h: GRID_TOP_MARGIN,
+            },
             INK_RGB,
-            false,
         );
     }
+    let left_max_w = GRID_LEFT_MARGIN.saturating_sub(GRID_LABEL_GAP);
     for row in 0..span_y {
         let text = (y0 + row).to_string();
-        let max_w = GRID_LEFT_MARGIN as f32 - GRID_LABEL_GAP as f32;
-        let Some(px) = fit_text_px(font, &text, GRID_LABEL_PX, max_w, MIN_READABLE_PX) else {
+        let Some((face, scale)) = fit_single_line(&text, left_max_w, 7, 1) else {
             continue;
         };
-        let width = measure_text(font, &text, px);
-        let cy = (GRID_TOP_MARGIN + 1 + row * pitch) as f32 + GRID_CELL_PX as f32 * 0.5;
-        draw_text(
-            &mut image,
-            font,
-            &mut glyphs,
-            &text,
-            max_w - width,
-            cy + px * 0.35,
-            px,
-            INK_RGB,
-            false,
-        );
+        let Some(tw) = face.measure(&text, scale) else {
+            continue;
+        };
+        let th = face.height() * scale;
+        let by = GRID_TOP_MARGIN + 1 + row * pitch;
+        let tx = left_max_w.saturating_sub(tw) as i32;
+        let ty = by as i32 + (GRID_CELL_PX as i32 - th as i32) / 2;
+        face.draw(&mut image, &text, tx, ty, scale, INK_RGB);
     }
     let mut buf = Vec::new();
     DynamicImage::ImageRgb8(image).write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)?;
     Ok(buf)
 }
 
-/// Everything the renderer needs, measured and solved once: the header text,
-/// its fitted font sizes, the cell edge and the sheet layout.
+/// Text segments that make up the pattern-sheet header.
+#[derive(Clone)]
+struct HeaderSpec {
+    full: String,
+    part_a: String,
+    part_b: String,
+}
+
+impl HeaderSpec {
+    fn from_frame(frame: &CanvasFrame, counts: &BTreeMap<&'static str, usize>) -> Self {
+        let part_a = format!(
+            "尺寸 {}\u{00D7}{} / 色板 MARD {}",
+            frame.width(),
+            frame.height(),
+            frame.mode().as_str()
+        );
+        let part_b = format!(
+            "总颜色数 {} / 总拼豆数 {}",
+            counts.len(),
+            counts.values().sum::<usize>()
+        );
+        let full = format!("{part_a}  /  {part_b}");
+        Self {
+            full,
+            part_a,
+            part_b,
+        }
+    }
+}
+
+/// Adaptive header arrangement preventing collisions between stats text and
+/// the brand logo/mark on narrow or tiny canvases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderMode {
+    /// Wide sheet: stats on the left, `[logo] 豆图工坊` on the right in one row.
+    SingleRow,
+    /// Medium sheet: row 1 brand mark, row 2 full stats line.
+    TwoRows,
+    /// Narrow / tiny sheet: row 1 brand mark, row 2 size + palette, row 3 color + bead counts.
+    ThreeRows,
+}
+
+#[derive(Clone)]
+struct HeaderLayout {
+    mode: HeaderMode,
+    scale: u32,
+    logo_w: u32,
+    logo_h: u32,
+    brand_gap: u32,
+    brand_text_w: u32,
+    brand_total_w: u32,
+    brand_row_h: u32,
+    text_row_h: u32,
+    row_gap: u32,
+    stats_gap: u32,
+    min_w: u32,
+    height: u32,
+    line1: String,
+    line2: Option<String>,
+}
+
+impl HeaderLayout {
+    fn row_metrics(scale: u32) -> (u32, u32, u32, u32, u32, u32, u32) {
+        let logo = sheet_logo();
+        let (logo_h, brand_gap, inline_gap, row_gap, stats_gap) = if scale >= 2 {
+            (26u32, 8u32, 24u32, 8u32, 6u32)
+        } else {
+            (15u32, 5u32, 14u32, 5u32, 4u32)
+        };
+        let (logo_w, logo_h) = logo_dest_size(logo, logo_h);
+        let text_row_h = HEADER_FONT_H * scale;
+        (
+            logo_w, logo_h, brand_gap, inline_gap, row_gap, stats_gap, text_row_h,
+        )
+    }
+
+    fn build(spec: &HeaderSpec, mode: HeaderMode, scale: u32) -> Self {
+        let (logo_w, logo_h, brand_gap, inline_gap, row_gap, stats_gap, text_row_h) =
+            Self::row_metrics(scale);
+        let brand_text_w = measure_header(BRAND_NAME, scale);
+        let brand_total_w = logo_w + brand_gap + brand_text_w;
+        let brand_row_h = logo_h.max(text_row_h);
+        match mode {
+            HeaderMode::SingleRow => {
+                let stats_w = measure_header(&spec.full, scale);
+                Self {
+                    mode,
+                    scale,
+                    logo_w,
+                    logo_h,
+                    brand_gap,
+                    brand_text_w,
+                    brand_total_w,
+                    brand_row_h,
+                    text_row_h,
+                    row_gap,
+                    stats_gap,
+                    min_w: stats_w + inline_gap + brand_total_w,
+                    height: brand_row_h,
+                    line1: spec.full.clone(),
+                    line2: None,
+                }
+            }
+            HeaderMode::TwoRows => {
+                let stats_w = measure_header(&spec.full, scale);
+                Self {
+                    mode,
+                    scale,
+                    logo_w,
+                    logo_h,
+                    brand_gap,
+                    brand_text_w,
+                    brand_total_w,
+                    brand_row_h,
+                    text_row_h,
+                    row_gap,
+                    stats_gap,
+                    min_w: brand_total_w.max(stats_w),
+                    height: brand_row_h + row_gap + text_row_h,
+                    line1: spec.full.clone(),
+                    line2: None,
+                }
+            }
+            HeaderMode::ThreeRows => {
+                let w_a = measure_header(&spec.part_a, scale);
+                let w_b = measure_header(&spec.part_b, scale);
+                Self {
+                    mode,
+                    scale,
+                    logo_w,
+                    logo_h,
+                    brand_gap,
+                    brand_text_w,
+                    brand_total_w,
+                    brand_row_h,
+                    text_row_h,
+                    row_gap,
+                    stats_gap,
+                    min_w: brand_total_w.max(w_a).max(w_b),
+                    height: brand_row_h + row_gap + text_row_h + stats_gap + text_row_h,
+                    line1: spec.part_a.clone(),
+                    line2: Some(spec.part_b.clone()),
+                }
+            }
+        }
+    }
+
+    /// Pick the largest readable header mode that fits `available_w` without
+    /// overlapping text and brand mark. Falls back to compact 1× three-row mode
+    /// on tiny grids, expanding `min_w` only to the widest compact row.
+    fn plan(spec: &HeaderSpec, available_w: u32) -> Self {
+        let candidates = [
+            (HeaderMode::SingleRow, 2),
+            (HeaderMode::TwoRows, 2),
+            (HeaderMode::ThreeRows, 2),
+            (HeaderMode::TwoRows, 1),
+        ];
+        for (mode, scale) in candidates {
+            let layout = Self::build(spec, mode, scale);
+            if layout.min_w <= available_w {
+                return layout;
+            }
+        }
+        Self::build(spec, HeaderMode::ThreeRows, 1)
+    }
+
+    /// Exact integer bounding boxes `(brand_box, stats_line_boxes)` relative to
+    /// the sheet image origin `(0, 0)`. Used by both [`draw_header`] and tests.
+    fn element_boxes(&self, pad: u32, content_w: u32) -> (RectBox, Vec<RectBox>) {
+        let w1 = measure_header(&self.line1, self.scale);
+        match self.mode {
+            HeaderMode::SingleRow => {
+                let text_y = pad + (self.brand_row_h - self.text_row_h) / 2;
+                let brand_x = pad + content_w.saturating_sub(self.brand_total_w);
+                let brand_box = RectBox {
+                    x: brand_x,
+                    y: pad,
+                    w: self.brand_total_w,
+                    h: self.brand_row_h,
+                };
+                let stats_box = RectBox {
+                    x: pad,
+                    y: text_y,
+                    w: w1,
+                    h: self.text_row_h,
+                };
+                (brand_box, vec![stats_box])
+            }
+            HeaderMode::TwoRows => {
+                let brand_box = RectBox {
+                    x: pad,
+                    y: pad,
+                    w: self.brand_total_w,
+                    h: self.brand_row_h,
+                };
+                let stats_box = RectBox {
+                    x: pad,
+                    y: pad + self.brand_row_h + self.row_gap,
+                    w: w1,
+                    h: self.text_row_h,
+                };
+                (brand_box, vec![stats_box])
+            }
+            HeaderMode::ThreeRows => {
+                let brand_box = RectBox {
+                    x: pad,
+                    y: pad,
+                    w: self.brand_total_w,
+                    h: self.brand_row_h,
+                };
+                let y1 = pad + self.brand_row_h + self.row_gap;
+                let y2 = y1 + self.text_row_h + self.stats_gap;
+                let w2 = self
+                    .line2
+                    .as_deref()
+                    .map_or(0, |text| measure_header(text, self.scale));
+                (
+                    brand_box,
+                    vec![
+                        RectBox {
+                            x: pad,
+                            y: y1,
+                            w: w1,
+                            h: self.text_row_h,
+                        },
+                        RectBox {
+                            x: pad,
+                            y: y2,
+                            w: w2,
+                            h: self.text_row_h,
+                        },
+                    ],
+                )
+            }
+        }
+    }
+}
+
+/// Everything the renderer needs, measured and solved once.
 struct SheetPlan {
-    header: String,
-    ui_px: f32,
-    brand_px: f32,
     cell: u32,
     layout: SheetLayout,
 }
 
 fn plan_sheet(frame: &CanvasFrame, counts: &BTreeMap<&'static str, usize>) -> SheetPlan {
-    let font = sheet_font();
     let used_count = frame
         .mode()
         .colors()
         .iter()
         .filter(|color| counts.contains_key(color.code))
         .count();
-    let ui_px = (HEADER_H as f32 * 0.42).clamp(12.0, 22.0);
-    let brand_px = (HEADER_H as f32 * 0.48).clamp(14.0, 24.0);
-    let header = format!(
-        "尺寸 {}\u{00D7}{}  /  色板 MARD {}  /  总颜色数 {}  /  总拼豆数 {}",
-        frame.width(),
-        frame.height(),
-        frame.mode().as_str(),
-        counts.len(),
-        counts.values().sum::<usize>()
-    );
-    // The header can be wider than the grid; measure it before solving cells so
-    // the legend can use that width instead of collapsing the cells.
-    let min_content_w = header_min_content_w(font, &header, ui_px, brand_px);
-    let cell = resolve_cell_size(frame.width(), frame.height(), used_count, min_content_w);
+    let header_spec = HeaderSpec::from_frame(frame, counts);
+    let cell = resolve_cell_size(frame.width(), frame.height(), used_count, &header_spec);
     let layout = plan_layout(
         frame.width(),
         frame.height(),
         cell,
         used_count,
-        min_content_w,
+        &header_spec,
     );
-    SheetPlan {
-        header,
-        ui_px,
-        brand_px,
-        cell,
-        layout,
-    }
+    SheetPlan { cell, layout }
 }
 
-fn header_min_content_w(font: &Font, header: &str, ui_px: f32, brand_px: f32) -> u32 {
-    let (logo_w, _) = logo_dest_size(sheet_logo());
-    (measure_text(font, header, ui_px)
-        + HEADER_TEXT_GAP
-        + logo_w as f32
-        + BRAND_GAP
-        + measure_text(font, BRAND_NAME, brand_px))
-    .ceil() as u32
-}
-
-fn resolve_cell_size(grid_w: u32, grid_h: u32, legend_count: usize, min_content_w: u32) -> u32 {
-    let fits = |c: u32| layout_fits(&plan_layout(grid_w, grid_h, c, legend_count, min_content_w));
+fn resolve_cell_size(
+    grid_w: u32,
+    grid_h: u32,
+    legend_count: usize,
+    header_spec: &HeaderSpec,
+) -> u32 {
+    let fits = |c: u32| layout_fits(&plan_layout(grid_w, grid_h, c, legend_count, header_spec));
     let mut c = 32;
     while c > 1 && !fits(c) {
         c -= 1;
@@ -499,7 +617,6 @@ fn layout_fits(layout: &SheetLayout) -> bool {
     layout.sheet_w <= MAX_SHEET_SIDE && layout.sheet_h <= MAX_SHEET_SIDE
 }
 
-#[derive(Clone, Copy)]
 struct SheetLayout {
     pad: u32,
     gap: u32,
@@ -513,16 +630,28 @@ struct SheetLayout {
     grid_px_h: u32,
     sheet_w: u32,
     sheet_h: u32,
+    header: HeaderLayout,
 }
 
-/// Sole source of the sheet's dimensions. The renderer consumes these values
-/// directly instead of recomputing them.
+fn legend_metrics(legend_count: usize, content_w: u32, swatch: u32, gap: u32) -> (u32, u32, u32) {
+    let per_row = ((content_w + gap) / (swatch + gap)).max(1);
+    if legend_count == 0 {
+        return (per_row, 0, 0);
+    }
+    let rows = (legend_count as u32).div_ceil(per_row);
+    let block_h = rows * (swatch + gap) - gap;
+    (per_row, rows, block_h)
+}
+
+/// Sole source of the sheet's dimensions. For narrow grids carrying many colors,
+/// expands the legend horizontally (up to `MAX_SHEET_SIDE`) before shrinking
+/// `cell`, and wraps the header cleanly against the resulting `content_w`.
 fn plan_layout(
     grid_w: u32,
     grid_h: u32,
     cell: u32,
     legend_count: usize,
-    min_content_w: u32,
+    header_spec: &HeaderSpec,
 ) -> SheetLayout {
     let cell = cell.max(1);
     let grid_px_w = grid_w.saturating_add(2).saturating_mul(cell);
@@ -530,25 +659,50 @@ fn plan_layout(
     let pad = cell.max(16);
     let gap = (cell / 4).max(6);
     let swatch = (cell * 2).clamp(36, 64);
-    // The header may widen the content beyond the grid; the legend lays out
-    // against that width, with no padding subtracted.
-    let content_w = grid_px_w.max(min_content_w);
-    let per_row = ((content_w + gap) / (swatch + gap)).max(1);
-    let legend_rows = if legend_count == 0 {
-        0
-    } else {
-        (legend_count as u32).div_ceil(per_row)
-    };
-    // Swatch rows only: no extra vertical padding inside the legend block.
-    let legend_block_h = if legend_rows == 0 {
-        0
-    } else {
-        legend_rows * (swatch + gap) - gap
-    };
-    let section_gap = if legend_rows == 0 { 0 } else { pad };
     let header_gap = pad / 2;
+    let section_gap = if legend_count == 0 { 0 } else { pad };
+
+    let mut header = HeaderLayout::plan(header_spec, grid_px_w);
+    let base_w = grid_px_w.max(header.min_w);
+    let mut content_w = base_w;
+    let (mut per_row, mut legend_rows, mut legend_block_h) =
+        legend_metrics(legend_count, content_w, swatch, gap);
+    let compute_h = |hdr_h: u32, leg_h: u32| -> u32 {
+        pad + hdr_h + header_gap + grid_px_h + section_gap + leg_h + pad
+    };
+    let mut sheet_h = compute_h(header.height, legend_block_h);
+
+    // If the sheet only overflows vertically because a tall legend is squeezed
+    // beneath a narrow grid, widen the sheet horizontally (still within the
+    // 2048px cap) to keep bead cells readable.
+    let max_content_w = MAX_SHEET_SIDE.saturating_sub(pad.saturating_mul(2));
+    if legend_count > 0 && sheet_h > MAX_SHEET_SIDE && base_w < max_content_w {
+        let max_per_row = ((max_content_w + gap) / (swatch + gap)).max(1);
+        for candidate_cols in (per_row + 1)..=max_per_row {
+            let needed_w = candidate_cols * (swatch + gap) - gap;
+            let candidate_w = base_w.max(needed_w).min(max_content_w);
+            let candidate_hdr = HeaderLayout::plan(header_spec, candidate_w);
+            let candidate_w = candidate_w.max(candidate_hdr.min_w);
+            if candidate_w > max_content_w {
+                continue;
+            }
+            let (c_per_row, c_rows, c_block_h) =
+                legend_metrics(legend_count, candidate_w, swatch, gap);
+            let c_h = compute_h(candidate_hdr.height, c_block_h);
+            if c_h <= MAX_SHEET_SIDE {
+                content_w = candidate_w;
+                header = candidate_hdr;
+                per_row = c_per_row;
+                legend_rows = c_rows;
+                legend_block_h = c_block_h;
+                sheet_h = c_h;
+                break;
+            }
+        }
+    }
+
+    let _ = legend_block_h;
     let sheet_w = content_w + pad * 2;
-    let sheet_h = pad + HEADER_H + header_gap + grid_px_h + section_gap + legend_block_h + pad;
     SheetLayout {
         pad,
         gap,
@@ -562,10 +716,12 @@ fn plan_layout(
         grid_px_h,
         sheet_w,
         sheet_h,
+        header,
     }
 }
 
 /// Emergency path for grids so large that even `cell == 1` overflows.
+/// Uses nearest-neighbor sampling to preserve crisp pixel edges.
 fn downscale_to_fit(image: RgbImage) -> RgbImage {
     let (w, h) = (image.width(), image.height());
     let long = w.max(h);
@@ -575,81 +731,234 @@ fn downscale_to_fit(image: RgbImage) -> RgbImage {
     let scale = MAX_SHEET_SIDE as f32 / long as f32;
     let nw = ((w as f32 * scale).round() as u32).max(1);
     let nh = ((h as f32 * scale).round() as u32).max(1);
-    image::imageops::resize(&image, nw, nh, image::imageops::FilterType::Triangle)
+    image::imageops::resize(&image, nw, nh, image::imageops::FilterType::Nearest)
 }
 
-/// Shrink `base_px` until `text` fits `max_w`. Returns `None` when even a
-/// readable size would still overflow, so callers can skip that stroke instead
-/// of forcing the font back up and spilling into the neighbouring cell.
-fn fit_text_px(font: &Font, text: &str, base_px: f32, max_w: f32, min_px: f32) -> Option<f32> {
-    if text.is_empty() || base_px <= 0.0 || max_w <= 0.0 {
+/// Largest `(face, scale)` (with `1 <= scale <= max_scale`) that fits `text`
+/// inside `max_w × max_h`.
+fn fit_single_line(text: &str, max_w: u32, max_h: u32, max_scale: u32) -> Option<(PixelFace, u32)> {
+    if text.is_empty() || max_w == 0 || max_h == 0 || max_scale == 0 {
         return None;
     }
-    let width = measure_text(font, text, base_px);
-    if width <= 0.0 {
+    for scale in (1..=max_scale).rev() {
+        for face in PixelFace::ALL_DESC {
+            let h = face.height() * scale;
+            if h > max_h {
+                continue;
+            }
+            if let Some(w) = face.measure(text, scale)
+                && w <= max_w
+            {
+                return Some((face, scale));
+            }
+        }
+    }
+    None
+}
+
+/// Largest `(face, scale, row_gap)` for a two-row stacked label (`top` over
+/// `bottom`, e.g. `M` over `15`) at `scale` fitting inside `max_w × max_h`.
+///
+/// Only widens `row_gap` to `2` at `scale == 1` when `max_h` has at least 2 px
+/// to spare so the gap between neighboring cells stays larger than the gap
+/// between the two stacked rows of the same cell.
+fn fit_stacked_pair(
+    top: &str,
+    bottom: &str,
+    max_w: u32,
+    max_h: u32,
+    scale: u32,
+) -> Option<(PixelFace, u32, u32)> {
+    if scale == 0 || max_w == 0 || max_h == 0 {
         return None;
     }
-    if width <= max_w {
-        return (base_px >= min_px).then_some(base_px);
+    let min_gap = scale;
+    for face in PixelFace::ALL_DESC {
+        let base_h = face.height() * scale * 2;
+        let gap = if scale == 1 && face == PixelFace::Regular5x7 && base_h + 4 <= max_h {
+            2
+        } else if base_h + min_gap <= max_h {
+            min_gap
+        } else {
+            continue;
+        };
+        if let (Some(wt), Some(wb)) = (face.measure(top, scale), face.measure(bottom, scale))
+            && wt <= max_w
+            && wb <= max_w
+        {
+            return Some((face, scale, gap));
+        }
     }
-    let px = base_px * (max_w / width);
-    (px >= min_px).then_some(px)
+    None
 }
 
-/// Fit text into one bead cell. The font size is capped by the cell box on
-/// both axes, then shrunk by the shared width fitting.
-fn fit_cell_text_px(font: &Font, text: &str, cell: u32, base_px: f32) -> Option<f32> {
-    let cell_px = cell as f32;
-    // The box text may occupy inside the cell: the same `CODE_FIT` fraction
-    // caps the glyph box on both axes, so the font size can never exceed the
-    // cell height even where the width alone would allow more.
-    let fit_box = cell_px * CODE_FIT;
-    let base_px = base_px.min(fit_box);
-    fit_text_px(font, text, base_px, fit_box, MIN_READABLE_PX)
+/// Placement chosen for a canonical MARD code inside a `cell × cell` box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodeLayout {
+    Single {
+        face: PixelFace,
+        scale: u32,
+    },
+    /// 3-character code split into series letter (`&code[..1]`) above the two
+    /// digits (`&code[1..]`), used on small/medium cells where horizontal text
+    /// would shrink or crowd adjacent cells.
+    Stacked {
+        face: PixelFace,
+        scale: u32,
+        row_gap: u32,
+    },
 }
 
-/// Font size that fills most of a bead cell, shrinking only when the code
-/// would clip. Keeps codes readable after external downscale.
-fn fit_code_px(font: &Font, text: &str, cell: u32) -> Option<f32> {
-    let base_px = (cell as f32 * CODE_PX_RATIO).min(CODE_PX_MAX);
-    fit_cell_text_px(font, text, cell, base_px)
+/// Pick a uniform, crisp pixel-font layout for `code` in a `cell × cell` box.
+///
+/// Reserves at least a 1 px border on every side (`safe = cell - 2`) whenever
+/// possible so labels stay clear of 2 px black 10-bead major counting lines,
+/// and extra horizontal/vertical breathing room at `scale = 2` so repeated
+/// codes in adjacent same-color cells stay visually separated.
+fn fit_code_layout(code: &str, cell: u32) -> Option<CodeLayout> {
+    if code.is_empty() || cell == 0 {
+        return None;
+    }
+    let safe = cell.saturating_sub(2);
+    let safe_2x_h = cell.saturating_sub(6);
+    let safe_2x_stack = cell.saturating_sub(4);
+    let is_three_char_mard = code.len() == 3 && code.is_ascii();
+    if is_three_char_mard {
+        // Full-size cells (`cell >= 32`): fit all 3-char codes horizontally at
+        // 2× pixel strokes while keeping >= 3 px horizontal margin per side
+        // (>= 6 px between adjacent cells).
+        if let Some((face, scale)) = fit_single_line("M28", safe_2x_h, safe, 2)
+            && scale >= 2
+        {
+            return Some(CodeLayout::Single { face, scale });
+        }
+        // Medium & small cells (`cell < 32`, e.g. 64×64..128×128): stack `M`
+        // over `28` so glyphs stay large with clear per-cell grouping.
+        if let Some((face, scale, row_gap)) =
+            fit_stacked_pair("M", "28", safe_2x_stack, safe_2x_stack, 2)
+        {
+            return Some(CodeLayout::Stacked {
+                face,
+                scale,
+                row_gap,
+            });
+        }
+        if let Some((face, scale, row_gap)) = fit_stacked_pair("M", "28", safe, safe, 1) {
+            return Some(CodeLayout::Stacked {
+                face,
+                scale,
+                row_gap,
+            });
+        }
+        if let Some((face, scale, row_gap)) = fit_stacked_pair("M", "28", cell, cell, 1) {
+            return Some(CodeLayout::Stacked {
+                face,
+                scale,
+                row_gap,
+            });
+        }
+        // Tightest cells (`cell <= 10`): fall back to exact horizontal fit if
+        // this particular code fits strictly inside `cell × cell`.
+        return fit_single_line(code, cell, cell, 1)
+            .map(|(face, scale)| CodeLayout::Single { face, scale });
+    }
+
+    // 2-character codes (e.g. `H2`, `F5`, `M8`): uniform scale across all
+    // 2-char codes based on worst-case width `"M8"`.
+    if let Some((face, scale)) = fit_single_line("M8", safe_2x_h, safe, 2)
+        && scale >= 2
+    {
+        return Some(CodeLayout::Single { face, scale });
+    }
+    if let Some((face, scale)) = fit_single_line("M8", safe, safe, 1) {
+        return Some(CodeLayout::Single { face, scale });
+    }
+    fit_single_line(code, cell, cell, 1).map(|(face, scale)| CodeLayout::Single { face, scale })
 }
 
-/// Fitted text with its advance width measured once at that size, so centering
-/// a sheet's repeated labels costs nothing per cell.
-#[derive(Clone, Copy)]
-struct FittedText {
-    px: f32,
-    width: f32,
+/// Uniform crisp pixel-font layout shared by every 1-based outer ring index on
+/// a sheet whose longest side is `max_index`.
+fn fit_index_layout(max_index: u32, cell: u32) -> Option<(PixelFace, u32)> {
+    if max_index == 0 || cell == 0 {
+        return None;
+    }
+    let safe = cell.saturating_sub(2);
+    // Worst-case index label width for `1..=max_index` (`MAX_SIZE = 128`, so
+    // every 3-digit index starts with `'1'`).
+    let sample = match max_index {
+        1..=9 => "8",
+        10..=99 => "88",
+        100..=199 => "188",
+        200..=999 => "888",
+        _ => return None,
+    };
+    fit_single_line(sample, safe, safe, 2).or_else(|| fit_single_line(sample, cell, cell, 1))
 }
 
-impl FittedText {
-    /// Pair a fitted size with its measured width. `None` carries the fitting's
-    /// "skip this stroke" decision through unchanged.
-    fn fit(font: &Font, text: &str, px: Option<f32>) -> Option<Self> {
-        px.map(|px| Self {
-            px,
-            width: measure_text(font, text, px),
-        })
+fn draw_code_label(
+    image: &mut RgbImage,
+    code: &str,
+    layout: CodeLayout,
+    cell_box: RectBox,
+    rgb: [u8; 3],
+) {
+    match layout {
+        CodeLayout::Single { face, scale } => {
+            draw_ascii_centered(image, face, scale, code, cell_box, rgb);
+        }
+        CodeLayout::Stacked {
+            face,
+            scale,
+            row_gap,
+        } => {
+            let (top, bottom) = code.split_at(1);
+            let row_h = face.height() * scale;
+            let total_h = row_h * 2 + row_gap;
+            let start_y = cell_box.y + cell_box.h.saturating_sub(total_h) / 2;
+            draw_ascii_centered(
+                image,
+                face,
+                scale,
+                top,
+                RectBox {
+                    x: cell_box.x,
+                    y: start_y,
+                    w: cell_box.w,
+                    h: row_h,
+                },
+                rgb,
+            );
+            draw_ascii_centered(
+                image,
+                face,
+                scale,
+                bottom,
+                RectBox {
+                    x: cell_box.x,
+                    y: start_y + row_h + row_gap,
+                    w: cell_box.w,
+                    h: row_h,
+                },
+                rgb,
+            );
+        }
     }
 }
 
-/// Everything one canonical code needs while the grid is drawn: its fill RGB,
-/// the contrast ink its label is painted in, and the fitted, pre-measured code
-/// text. Built once per used code; it holds no glyph bitmap.
+/// Precomputed render properties for one canonical bead code.
 #[derive(Clone, Copy)]
 struct CodeRender {
     rgb: [u8; 3],
     ink: [u8; 3],
-    text: Option<FittedText>,
+    label: Option<CodeLayout>,
 }
 
 impl CodeRender {
-    fn new(font: &Font, color: &Color, cell: u32) -> Self {
+    fn new(color: &Color, cell: u32) -> Self {
         Self {
             rgb: color.rgb,
             ink: contrast_text_rgb(color.rgb),
-            text: FittedText::fit(font, color.code, fit_code_px(font, color.code, cell)),
+            label: fit_code_layout(color.code, cell),
         }
     }
 }
@@ -687,67 +996,6 @@ fn contrast_text_rgb(bg: [u8; 3]) -> [u8; 3] {
     }
 }
 
-fn sheet_font() -> &'static Font {
-    static FONT: OnceLock<Font> = OnceLock::new();
-    FONT.get_or_init(|| {
-        Font::from_bytes(FONT_BYTES, fontdue::FontSettings::default())
-            .expect("embedded pattern-sheet font")
-    })
-}
-
-struct Glyph {
-    metrics: Metrics,
-    bitmap: Vec<u8>,
-}
-
-#[derive(Default)]
-struct GlyphCache {
-    /// Keyed by glyph, font size bits and the bold flag, so a cell's position
-    /// can never influence the rasterized bitmap it draws.
-    glyphs: HashMap<(char, u32, bool), Glyph>,
-}
-
-impl GlyphCache {
-    fn get(&mut self, font: &Font, ch: char, px: f32, bold: bool) -> &Glyph {
-        self.glyphs
-            .entry((ch, px.to_bits(), bold))
-            .or_insert_with(|| {
-                let (metrics, mut bitmap) = font.rasterize(ch, px);
-                if bold {
-                    thicken_horizontally(&mut bitmap, metrics.width, metrics.height);
-                }
-                Glyph { metrics, bitmap }
-            })
-    }
-}
-
-/// Deterministic horizontal bold on the rasterized coverage mask: each pixel
-/// keeps the stronger of its own coverage and a fixed share of its left
-/// neighbour. The glyph box and advance width are left untouched, so centering
-/// and the fitted width budget cannot drift, and the result depends only on the
-/// glyph, its size and this flag — never on where it lands on the sheet.
-fn thicken_horizontally(bitmap: &mut [u8], width: usize, height: usize) {
-    /// Share of the left neighbour's coverage folded in (about one half).
-    const NEIGHBOUR_WEIGHT: u32 = 128;
-    for row in 0..height {
-        let base = row * width;
-        // Right to left so each pixel reads its neighbour's *original* coverage
-        // instead of cascading the thickening across the whole glyph.
-        for col in (1..width).rev() {
-            let mixed = ((u32::from(bitmap[base + col - 1]) * NEIGHBOUR_WEIGHT + 127) / 255) as u8;
-            if mixed > bitmap[base + col] {
-                bitmap[base + col] = mixed;
-            }
-        }
-    }
-}
-
-fn measure_text(font: &Font, text: &str, px: f32) -> f32 {
-    text.chars()
-        .map(|ch| font.metrics(ch, px).advance_width)
-        .sum()
-}
-
 struct LogoRgba {
     width: u32,
     height: u32,
@@ -768,8 +1016,7 @@ fn sheet_logo() -> &'static LogoRgba {
     })
 }
 
-fn logo_dest_size(logo: &LogoRgba) -> (u32, u32) {
-    let logo_h = (HEADER_H as f32 * 0.72).round().clamp(18.0, 36.0) as u32;
+fn logo_dest_size(logo: &LogoRgba, logo_h: u32) -> (u32, u32) {
     let logo_w = if logo.height == 0 {
         logo_h
     } else {
@@ -810,111 +1057,35 @@ fn blit_logo(image: &mut RgbImage, logo: &LogoRgba, dest_x: u32, dest_y: u32, de
     dest_w
 }
 
-#[allow(clippy::too_many_arguments)] // Mirrors the sheet layout parameters.
-fn draw_header(
-    image: &mut RgbImage,
-    font: &Font,
-    cache: &mut GlyphCache,
-    header: &str,
-    ui_px: f32,
-    brand_px: f32,
-    pad: u32,
-    content_w: u32,
-) {
-    let cy = pad as f32 + HEADER_H as f32 * 0.5;
-    draw_text(
-        image,
-        font,
-        cache,
-        header,
-        pad as f32,
-        cy + ui_px * 0.35,
-        ui_px,
-        INK_RGB,
-        false,
-    );
+fn draw_header(image: &mut RgbImage, header: &HeaderLayout, pad: u32, content_w: u32) {
+    let (brand_box, stats_boxes) = header.element_boxes(pad, content_w);
     let logo = sheet_logo();
-    let (logo_w_est, logo_h) = logo_dest_size(logo);
-    let brand_w = measure_text(font, BRAND_NAME, brand_px);
-    let brand_x = pad as f32 + content_w as f32 - brand_w;
-    let logo_x = (brand_x - BRAND_GAP - logo_w_est as f32).round().max(0.0) as u32;
-    let logo_y = pad + HEADER_H.saturating_sub(logo_h) / 2;
-    let logo_w = blit_logo(image, logo, logo_x, logo_y, logo_h);
-    draw_text(
+    let logo_y = brand_box.y + brand_box.h.saturating_sub(header.logo_h) / 2;
+    let drawn_logo_w = blit_logo(image, logo, brand_box.x, logo_y, header.logo_h);
+    debug_assert_eq!(drawn_logo_w, header.logo_w);
+    let brand_text_y = brand_box.y + brand_box.h.saturating_sub(header.text_row_h) / 2;
+    draw_header_text(
         image,
-        font,
-        cache,
         BRAND_NAME,
-        (logo_x + logo_w) as f32 + BRAND_GAP,
-        cy + brand_px * 0.35,
-        brand_px,
+        brand_box.x + drawn_logo_w + header.brand_gap,
+        brand_text_y,
+        header.scale,
         INK_RGB,
-        false,
     );
-}
-
-#[allow(clippy::too_many_arguments)] // Text drawing needs font, cache, geometry and ink.
-fn draw_fitted_centered(
-    image: &mut RgbImage,
-    font: &Font,
-    cache: &mut GlyphCache,
-    text: &str,
-    fitted: FittedText,
-    cx: f32,
-    cy: f32,
-    rgb: [u8; 3],
-    bold: bool,
-) {
-    draw_text(
+    debug_assert_eq!(
+        brand_box.w,
+        header.logo_w + header.brand_gap + header.brand_text_w
+    );
+    draw_header_text(
         image,
-        font,
-        cache,
-        text,
-        cx - fitted.width * 0.5,
-        cy + fitted.px * 0.35,
-        fitted.px,
-        rgb,
-        bold,
+        &header.line1,
+        stats_boxes[0].x,
+        stats_boxes[0].y,
+        header.scale,
+        INK_RGB,
     );
-}
-
-#[allow(clippy::too_many_arguments)] // Text drawing needs font, cache, geometry and ink.
-fn draw_text(
-    image: &mut RgbImage,
-    font: &Font,
-    cache: &mut GlyphCache,
-    text: &str,
-    x: f32,
-    baseline: f32,
-    px: f32,
-    rgb: [u8; 3],
-    bold: bool,
-) {
-    if text.is_empty() || px < MIN_READABLE_PX {
-        return;
-    }
-    let mut pen_x = x;
-    for ch in text.chars() {
-        let glyph = cache.get(font, ch, px, bold);
-        let metrics = &glyph.metrics;
-        let glyph_x = pen_x + metrics.xmin as f32;
-        let glyph_y = baseline - (metrics.height as f32 + metrics.ymin as f32);
-        for row in 0..metrics.height {
-            for col in 0..metrics.width {
-                let cover = glyph.bitmap[row * metrics.width + col];
-                if cover <= 2 {
-                    continue;
-                }
-                blend(
-                    image,
-                    (glyph_x + col as f32).round() as i32,
-                    (glyph_y + row as f32).round() as i32,
-                    rgb,
-                    cover,
-                );
-            }
-        }
-        pen_x += metrics.advance_width;
+    if let (Some(line2), Some(box2)) = (header.line2.as_deref(), stats_boxes.get(1)) {
+        draw_header_text(image, line2, box2.x, box2.y, header.scale, INK_RGB);
     }
 }
 
@@ -930,22 +1101,6 @@ fn blend_rgba(image: &mut RgbImage, x: u32, y: u32, src: [u8; 4]) {
     let pixel = image.get_pixel_mut(x, y);
     for (i, src_c) in src.iter().take(3).enumerate() {
         pixel.0[i] = (f32::from(*src_c) * a + f32::from(pixel.0[i]) * inv).round() as u8;
-    }
-}
-
-fn blend(image: &mut RgbImage, x: i32, y: i32, rgb: [u8; 3], cover: u8) {
-    if x < 0 || y < 0 {
-        return;
-    }
-    let (x, y) = (x as u32, y as u32);
-    if x >= image.width() || y >= image.height() {
-        return;
-    }
-    let a = f32::from(cover) / 255.0;
-    let inv = 1.0 - a;
-    let pixel = image.get_pixel_mut(x, y);
-    for (i, rgb_c) in rgb.iter().enumerate() {
-        pixel.0[i] = (f32::from(*rgb_c) * a + f32::from(pixel.0[i]) * inv).round() as u8;
     }
 }
 
@@ -965,6 +1120,7 @@ mod tests {
     use crate::{
         canvas::{BrushSize, Canvas, PixelUpdate},
         palette::PaletteMode,
+        pixel_font,
     };
 
     fn sheet_plan(c: &Canvas) -> SheetPlan {
@@ -975,12 +1131,19 @@ mod tests {
     fn origins(c: &Canvas) -> (u32, u32, u32) {
         let plan = sheet_plan(c);
         let pad = plan.layout.pad;
-        (plan.cell, pad, pad + HEADER_H + plan.layout.header_gap)
+        (
+            plan.cell,
+            pad,
+            pad + plan.layout.header.height + plan.layout.header_gap,
+        )
+    }
+
+    fn boxes_overlap(a: RectBox, b: RectBox) -> bool {
+        a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
     }
 
     #[test]
     fn shape_codes_drive_chart_counts_not_just_rgb() {
-        // Issue #3: primitives used to leave codes as H2/empty, so charts were wrong.
         let mut white = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
         white.paint_line(0, 0, 7, 0, "F5", BrushSize::One).unwrap();
         assert_eq!(
@@ -1019,9 +1182,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(counts(&c.frame()), BTreeMap::from([("H2", 1), ("H7", 1)]));
-        let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
-            .unwrap()
-            .to_rgb8();
+        let im = decode(&c);
         let (cell, pad, origin_y) = origins(&c);
         let inset = |x: u32, y: u32| {
             let x0 = pad + (x + 1) * cell;
@@ -1031,16 +1192,9 @@ mod tests {
         let (x0, y0, x1, y1) = inset(2, 0);
         assert!((y0..y1).all(|y| (x0..x1).all(|x| im.get_pixel(x, y).0 == [255; 3])));
         let (x0, y0, x1, y1) = inset(0, 0);
-        assert!((y0..y1).any(|y| {
-            (x0..x1).any(|x| {
-                let p = im.get_pixel(x, y).0;
-                p[0] < 40 && p[1] < 40 && p[2] < 40
-            })
-        }));
+        assert!((y0..y1).any(|y| (x0..x1).any(|x| im.get_pixel(x, y).0 == [0, 0, 0])));
         let (x0, y0, x1, y1) = inset(1, 0);
-        assert!(
-            (y0..y1).any(|y| { (x0..x1).any(|x| im.get_pixel(x, y).0.iter().all(|v| *v > 240)) })
-        );
+        assert!((y0..y1).any(|y| (x0..x1).any(|x| im.get_pixel(x, y).0 == [255, 255, 255])));
         c.paint(
             &[PixelUpdate {
                 x: 1,
@@ -1072,9 +1226,8 @@ mod tests {
             BrushSize::One,
         )
         .unwrap();
-        let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
-            .unwrap()
-            .to_rgb8();
+        let plan = sheet_plan(&c);
+        let im = decode(&c);
         let (cell, pad, origin_y) = origins(&c);
         assert_eq!(im.get_pixel(pad + 4, origin_y + cell + 4).0, INDEX_RGB);
         let line_x = pad + cell - 1;
@@ -1096,25 +1249,36 @@ mod tests {
             [0, 0, 0]
         );
         assert!(
-            (pad..pad + HEADER_H)
-                .any(|y| { (pad..pad + 80).any(|x| im.get_pixel(x, y).0 != [255; 3]) })
+            (pad..pad + plan.layout.header.height)
+                .any(|y| (pad..pad + 80).any(|x| im.get_pixel(x, y).0 != [255; 3]))
         );
     }
 
     #[test]
-    fn font_covers_codes_and_counting_lines_expand_from_center() {
-        let font = sheet_font();
+    fn pixel_fonts_cover_all_header_and_palette_glyphs() {
         for ch in "尺寸色板总颜色数拼豆×/MARD豆图工坊() 0123456789".chars() {
-            assert_ne!(font.lookup_glyph_index(ch), 0, "{ch}");
+            assert!(
+                pixel_font::has_header_glyph(ch),
+                "missing header glyph {ch}"
+            );
         }
-        for mode in [
-            PaletteMode::Colors24,
-            PaletteMode::Colors144,
-            PaletteMode::Colors221,
-        ] {
-            for color in mode.colors() {
-                for ch in color.code.chars() {
-                    assert_ne!(font.lookup_glyph_index(ch), 0, "{}", color.code);
+        for face in PixelFace::ALL_DESC {
+            for ch in "()0123456789".chars() {
+                assert!(face.glyph(ch).is_some(), "{face:?} missing {ch}");
+            }
+            for mode in [
+                PaletteMode::Colors24,
+                PaletteMode::Colors144,
+                PaletteMode::Colors221,
+            ] {
+                for color in mode.colors() {
+                    for ch in color.code.chars() {
+                        assert!(
+                            face.glyph(ch).is_some(),
+                            "{face:?} missing {ch} in {}",
+                            color.code
+                        );
+                    }
                 }
             }
         }
@@ -1124,15 +1288,15 @@ mod tests {
         assert!(major_line_bounds(0, 10).is_empty());
         assert_eq!(contrast_text_rgb([0; 3]), [255; 3]);
         assert_eq!(contrast_text_rgb([255; 3]), [0; 3]);
+
         let c = Canvas::new_empty(1, 1, PaletteMode::Colors24).unwrap();
-        let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
-            .unwrap()
-            .to_rgb8();
+        let plan = sheet_plan(&c);
+        let im = decode(&c);
         let (cell, pad, _) = origins(&c);
         assert!(im.width() > (1 + 2) * cell + pad);
         assert!(counts(&c.frame()).is_empty());
         assert!((0..im.width()).any(|x| {
-            (pad..pad + HEADER_H).any(|y| {
+            (pad..pad + plan.layout.header.height).any(|y| {
                 let p = im.get_pixel(x, y).0;
                 p[0] > 200 && p[1] < 80 && p[2] < 100
             })
@@ -1140,20 +1304,174 @@ mod tests {
     }
 
     #[test]
-    fn sheet_stays_within_xhs_cap_and_codes_fit_cells() {
-        let font = sheet_font();
-        let px = fit_code_px(font, "A12", 20).expect("A12 fits in a 20px cell");
-        assert!(px >= MIN_READABLE_PX);
-        assert!(measure_text(font, "A12", px) <= 20.0 * CODE_FIT + 0.5);
-        // A cell too small for a readable code is skipped, not forced back up.
-        assert_eq!(fit_code_px(font, "A12", 2), None);
+    fn header_wraps_on_small_sheets_and_never_overlaps_logo() {
+        for (w, h) in [
+            (1, 1),
+            (3, 3),
+            (6, 6),
+            (8, 8),
+            (10, 10),
+            (12, 12),
+            (16, 16),
+            (20, 20),
+            (24, 24),
+            (32, 32),
+            (64, 64),
+            (104, 104),
+            (128, 128),
+        ] {
+            let mut c = Canvas::new(w, h, PaletteMode::Colors221).unwrap();
+            c.paint_line(0, 0, w - 1, 0, "F5", BrushSize::One).unwrap();
+            let plan = sheet_plan(&c);
+            let layout = &plan.layout;
+            let (brand_box, stats_boxes) =
+                layout.header.element_boxes(layout.pad, layout.content_w);
 
-        // Typical XHS grid: 104×104 with a full legend.
+            // Brand box and every stats row lie inside the padded header box.
+            for bx in std::iter::once(brand_box).chain(stats_boxes.iter().copied()) {
+                assert!(bx.x >= layout.pad, "{w}x{h}: left overflow {bx:?}");
+                assert!(
+                    bx.x + bx.w <= layout.sheet_w - layout.pad,
+                    "{w}x{h}: right overflow {bx:?} vs sheet_w={} pad={}",
+                    layout.sheet_w,
+                    layout.pad
+                );
+                assert!(bx.y >= layout.pad, "{w}x{h}: top overflow {bx:?}");
+                assert!(
+                    bx.y + bx.h <= layout.pad + layout.header.height,
+                    "{w}x{h}: bottom overflow {bx:?} vs header_h={}",
+                    layout.header.height
+                );
+            }
+            // Brand mark never collides with any stats line, and stats lines never collide.
+            for &sb in &stats_boxes {
+                assert!(
+                    !boxes_overlap(brand_box, sb),
+                    "{w}x{h}: brand {brand_box:?} overlaps stats {sb:?}"
+                );
+            }
+            if stats_boxes.len() == 2 {
+                assert!(
+                    !boxes_overlap(stats_boxes[0], stats_boxes[1]),
+                    "{w}x{h}: stats lines overlap: {stats_boxes:?}"
+                );
+            }
+
+            // Tiny sheets wrap into multiple rows instead of forcing a single 700px line.
+            if w <= 16 {
+                assert_ne!(
+                    layout.header.mode,
+                    HeaderMode::SingleRow,
+                    "{w}x{h} should wrap header instead of single row"
+                );
+            }
+            // Wide sheets keep the compact single-row header.
+            if w >= 32 {
+                assert_eq!(
+                    layout.header.mode,
+                    HeaderMode::SingleRow,
+                    "{w}x{h} should stay single row"
+                );
+            }
+
+            // Verify actual rendered header pixels stay inside horizontal padding.
+            let im = decode(&c);
+            let min_y = layout.pad + layout.header.height + layout.header_gap;
+            let header_right = ink_right_in_rows(&im, 0..min_y).expect("header ink");
+            assert!(
+                header_right < im.width() - layout.pad,
+                "{w}x{h}: rendered header pixel at x={header_right} touched right pad"
+            );
+        }
+    }
+
+    #[test]
+    fn three_char_codes_stack_on_small_cells_and_stay_horizontal_on_large_cells() {
+        // Full-size 32×32 sheet (cell = 32): 3-char code stays single-line at 2×
+        // with at least 3 px horizontal margin per side (`Tiny3x5 × 2`: M28 = 26 px).
+        assert_eq!(
+            fit_code_layout("M15", 32),
+            Some(CodeLayout::Single {
+                face: PixelFace::Tiny3x5,
+                scale: 2,
+            })
+        );
+        // Medium/small cells (incl. 64×64 at cell=28 down to 128×128): stack `M` over `15`.
+        assert_eq!(
+            fit_code_layout("M15", 28),
+            Some(CodeLayout::Stacked {
+                face: PixelFace::Tiny3x5,
+                scale: 2,
+                row_gap: 2,
+            })
+        );
+        for cell in [11, 12, 13, 15, 16, 20, 24, 27, 28, 30, 31] {
+            assert!(
+                matches!(
+                    fit_code_layout("M15", cell),
+                    Some(CodeLayout::Stacked { .. })
+                ),
+                "expected stacked M15 at cell={cell}, got {:?}",
+                fit_code_layout("M15", cell)
+            );
+        }
+        // 2-char codes stay single-line.
+        assert!(matches!(
+            fit_code_layout("H2", 13),
+            Some(CodeLayout::Single { .. })
+        ));
+        // On a 128×128 sheet with `M15`, both top (`M`) and bottom (`15`) halves carry solid ink.
+        let mut c = Canvas::new_empty(128, 128, PaletteMode::Colors221).unwrap();
+        c.paint(
+            &[PixelUpdate {
+                x: 6,
+                y: 6,
+                color: "M15".into(),
+            }],
+            BrushSize::One,
+        )
+        .unwrap();
+        let (cell, pad, origin_y) = origins(&c);
+        let im = decode(&c);
+        let fill = crate::palette::resolve_color(PaletteMode::Colors221, "M15")
+            .unwrap()
+            .rgb;
+        let expected_ink = contrast_text_rgb(fill);
+        let x0 = pad + 7 * cell;
+        let y0 = origin_y + 7 * cell;
+        let mid_y = y0 + cell / 2;
+        let mut top_ink = 0usize;
+        let mut bot_ink = 0usize;
+        for y in y0..y0 + cell {
+            for x in x0..x0 + cell {
+                let p = im.get_pixel(x, y).0;
+                // Strictly binary: every pixel in the cell is either exact fill or exact ink.
+                assert!(
+                    p == fill || p == expected_ink,
+                    "anti-aliased fringe pixel {p:?} at ({x}, {y}) on fill {fill:?}"
+                );
+                if p == expected_ink {
+                    if y < mid_y {
+                        top_ink += 1;
+                    } else {
+                        bot_ink += 1;
+                    }
+                }
+            }
+        }
+        assert!(top_ink > 0, "stacked top letter M missing");
+        assert!(bot_ink > 0, "stacked bottom digits 15 missing");
+    }
+
+    #[test]
+    fn sheet_stays_within_xhs_cap_and_codes_fit_cells() {
+        assert!(fit_code_layout("A12", 20).is_some());
+        assert_eq!(fit_code_layout("A12", 2), None);
+
+        // Typical XHS grid: 104×104 with a legend.
         let mut c = Canvas::new(104, 104, PaletteMode::Colors221).unwrap();
         c.paint_line(0, 0, 103, 0, "F5", BrushSize::One).unwrap();
-        let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
-            .unwrap()
-            .to_rgb8();
+        let im = decode(&c);
         assert!(im.width() <= MAX_SHEET_SIDE);
         assert!(im.height() <= MAX_SHEET_SIDE);
     }
@@ -1164,8 +1482,6 @@ mod tests {
             .to_rgb8()
     }
 
-    /// Bounding box of the four-sided index band (the only INDEX_RGB pixels),
-    /// which frames the grid exactly.
     fn index_band_bounds(im: &RgbImage) -> (u32, u32, u32, u32) {
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0, 0);
         for y in 0..im.height() {
@@ -1190,8 +1506,6 @@ mod tests {
         im.height() - content_bottom
     }
 
-    /// Rightmost non-page pixel in a row range, for checking that content is
-    /// not clipped by the sheet edge.
     fn ink_right_in_rows(im: &RgbImage, rows: std::ops::Range<u32>) -> Option<u32> {
         let mut right = None;
         for y in rows {
@@ -1206,9 +1520,6 @@ mod tests {
 
     #[test]
     fn narrow_grid_with_many_codes_keeps_cells_readable() {
-        // 12×16 with 180 distinct codes: the header widens the content, so the
-        // legend must lay out against that width instead of collapsing the
-        // cells to fit a legend squeezed into the grid width.
         let mode = PaletteMode::Colors221;
         let mut c = Canvas::new_empty(12, 16, mode).unwrap();
         let updates: Vec<PixelUpdate> = mode
@@ -1229,13 +1540,11 @@ mod tests {
         let (min_x, min_y, max_x, _) = index_band_bounds(&im);
         let cell = (max_x - min_x + 1) / (12 + 2);
         assert!(
-            cell >= 8,
+            cell >= 16,
             "12×16 with 180 codes collapsed the cells to {cell}px"
         );
         assert!(im.width() <= MAX_SHEET_SIDE, "width {}", im.width());
         assert!(im.height() <= MAX_SHEET_SIDE, "height {}", im.height());
-        // The sheet must widen for the header instead of clipping it: the
-        // header keeps at least the page pad on its right edge.
         let header_right = ink_right_in_rows(&im, 0..min_y).expect("header ink");
         let header_margin = im.width() - (header_right + 1);
         assert!(
@@ -1270,14 +1579,10 @@ mod tests {
         .unwrap();
         let im = decode(&c);
         let (min_x, _, _, max_y) = index_band_bounds(&im);
-        // The grid starts at x = pad, so the index band's left edge is the pad.
         let pad = min_x;
         let grid_bottom = max_y + 1;
-        assert!(
-            im.height() > grid_bottom + pad,
-            "expected a legend block below the grid (sheet {}px, grid bottom {grid_bottom}, pad {pad})",
-            im.height()
-        );
+        assert!(im.height() > grid_bottom + pad);
+        assert_eq!(bottom_margin_to(&im, grid_bottom), pad);
     }
 
     #[test]
@@ -1288,49 +1593,42 @@ mod tests {
         let pad = min_x;
         let grid_bottom = max_y + 1;
 
-        // No legend block: the page below the grid is exactly the bottom pad.
         assert_eq!(bottom_margin_to(&im, grid_bottom), pad);
         assert!(
             (grid_bottom..im.height())
                 .all(|y| (0..im.width()).all(|x| im.get_pixel(x, y).0 == PAGE_RGB))
         );
-
-        // Header above the index band.
         assert!((0..min_y).any(|y| (0..im.width()).any(|x| im.get_pixel(x, y).0 != PAGE_RGB)));
-        // Counting lines inside the grid.
         assert!(
             (min_y..grid_bottom)
-                .any(|y| { (min_x..max_x + 1).any(|x| im.get_pixel(x, y).0 == MAJOR_LINE_RGB) })
+                .any(|y| (min_x..max_x + 1).any(|x| im.get_pixel(x, y).0 == MAJOR_LINE_RGB))
         );
-        // Four-sided 1-based index band, complete on all four sides.
         let cell = (max_x - min_x + 1) / (16 + 2);
-        assert!(cell >= 1);
         assert_eq!(max_x - min_x + 1, (16 + 2) * cell);
         assert_eq!(max_y - min_y + 1, (16 + 2) * cell);
     }
 
     #[test]
     fn large_grid_is_downscaled_to_cap() {
-        // Pathological layout: even cell=1 overflows the cap.
-        let cell = resolve_cell_size(3000, 8, 2, 0);
+        let spec = HeaderSpec {
+            full: "尺寸 3000×8 / 色板 MARD 24  /  总颜色数 2 / 总拼豆数 16".into(),
+            part_a: "尺寸 3000×8 / 色板 MARD 24".into(),
+            part_b: "总颜色数 2 / 总拼豆数 16".into(),
+        };
+        let cell = resolve_cell_size(3000, 8, 2, &spec);
         assert_eq!(cell, 1);
         let wide = RgbImage::from_pixel(3000, 8, Rgb(PAGE_RGB));
         let fitted = downscale_to_fit(wide);
         assert!(fitted.width() <= MAX_SHEET_SIDE);
         assert!(fitted.height() <= MAX_SHEET_SIDE);
 
-        // Full-size canvas must still produce a printable sheet under the cap.
         let mut c = Canvas::new(128, 128, PaletteMode::Colors221).unwrap();
         c.paint_line(0, 0, 127, 0, "F5", BrushSize::One).unwrap();
-        let im = image::load_from_memory(&encode_png(&c.frame()).unwrap())
-            .unwrap()
-            .to_rgb8();
+        let im = decode(&c);
         assert!(im.width() <= MAX_SHEET_SIDE);
         assert!(im.height() <= MAX_SHEET_SIDE);
     }
 
-    /// Paint every cell of a `width × height` canvas, cycling through the
-    /// first `used` palette colors.
     fn canvas_cycling(width: u32, height: u32, used: usize) -> Canvas {
         let mode = PaletteMode::Colors221;
         let mut c = Canvas::new(width, height, mode).unwrap();
@@ -1348,19 +1646,18 @@ mod tests {
 
     #[test]
     fn legend_count_stays_inside_the_swatch() {
-        // 128×128 of one bead: a single minimum-width legend swatch holding the
-        // largest possible count, `(16384)`.
         let c = Canvas::new(128, 128, PaletteMode::Colors221).unwrap();
         let plan = sheet_plan(&c);
         let im = decode(&c);
         let layout = plan.layout;
         assert_eq!(layout.swatch, 36, "expected a minimum-width legend swatch");
-        let legend_top =
-            layout.pad + HEADER_H + layout.header_gap + layout.grid_px_h + layout.section_gap;
+        let legend_top = layout.pad
+            + layout.header.height
+            + layout.header_gap
+            + layout.grid_px_h
+            + layout.section_gap;
         let swatch_x0 = layout.pad;
         let swatch_x1 = swatch_x0 + layout.swatch;
-        // Neither side of the swatch may receive ink: the right strip is the
-        // gap before the next swatch, the left strip is the page padding.
         for y in legend_top..legend_top + layout.swatch {
             for x in swatch_x1..swatch_x1 + layout.gap {
                 assert_eq!(
@@ -1377,11 +1674,9 @@ mod tests {
                 );
             }
         }
-        // The count line sits in the lower half of the swatch, and it is still
-        // drawn there, just fitted to the swatch width.
         let count_top = legend_top + layout.swatch / 2;
         let count_ink = (count_top..legend_top + layout.swatch)
-            .any(|y| (swatch_x0..swatch_x1).any(|x| im.get_pixel(x, y).0[0] < 128));
+            .any(|y| (swatch_x0..swatch_x1).any(|x| im.get_pixel(x, y).0 == [0, 0, 0]));
         assert!(
             count_ink,
             "the (16384) count was not drawn in the lower half of the swatch"
@@ -1401,27 +1696,37 @@ mod tests {
 
         let cell = plan.cell;
         let pad = plan.layout.pad;
-        let origin_y = pad + HEADER_H + plan.layout.header_gap;
+        let origin_y = pad + plan.layout.header.height + plan.layout.header_gap;
         let grid_w = c.frame().width();
         let grid_h = c.frame().height();
-        // Every cell still carries its 3-character code: some pixel inside the
-        // cell is far enough from the fill to be ink (counting lines excluded).
         for gy in 0..grid_h {
             for gx in 0..grid_w {
                 let fill = colors[((gy * grid_w + gx) as usize) % colors.len()].rgb;
+                let ink = contrast_text_rgb(fill);
                 let x0 = pad + (gx + 1) * cell;
                 let y0 = origin_y + (gy + 1) * cell;
-                let inked = (y0..y0 + cell).any(|y| {
-                    (x0..x0 + cell).any(|x| {
+                let mut inked = false;
+                for y in y0..y0 + cell {
+                    for x in x0..x0 + cell {
                         let p = im.get_pixel(x, y).0;
-                        p != fill && p != MAJOR_LINE_RGB
-                    })
-                });
+                        // Every non-counting-line pixel is strictly fill or solid ink.
+                        assert!(
+                            p == fill || p == ink || p == MAJOR_LINE_RGB,
+                            "non-binary pixel {p:?} at ({x},{y}) in cell ({gx},{gy})"
+                        );
+                        if p == ink && p != MAJOR_LINE_RGB {
+                            inked = true;
+                        } else if p == ink && p == MAJOR_LINE_RGB {
+                            // Strictly interior pixel (away from 1px border major line).
+                            if x > x0 && x + 1 < x0 + cell && y > y0 && y + 1 < y0 + cell {
+                                inked = true;
+                            }
+                        }
+                    }
+                }
                 assert!(inked, "cell ({gx}, {gy}) lost its code");
             }
         }
-        // The 1-based index band: label-free corners catch any number that
-        // spills out of its cell, and every labelled cell keeps its number.
         for (gx, gy) in [
             (0, 0),
             (grid_w + 1, 0),
@@ -1440,31 +1745,28 @@ mod tests {
                 }
             }
         }
-        let mut labels = Vec::new();
         for gx in 1..=grid_w {
-            labels.push((gx, 0));
-            labels.push((gx, grid_h + 1));
+            for gy in [0, grid_h + 1] {
+                let x0 = pad + gx * cell;
+                let y0 = origin_y + gy * cell;
+                let inked = (y0..y0 + cell)
+                    .any(|y| (x0..x0 + cell).any(|x| im.get_pixel(x, y).0 == [255, 255, 255]));
+                assert!(inked, "index cell ({gx}, {gy}) lost its number");
+            }
         }
         for gy in 1..=grid_h {
-            labels.push((0, gy));
-            labels.push((grid_w + 1, gy));
+            for gx in [0, grid_w + 1] {
+                let x0 = pad + gx * cell;
+                let y0 = origin_y + gy * cell;
+                let inked = (y0..y0 + cell)
+                    .any(|y| (x0..x0 + cell).any(|x| im.get_pixel(x, y).0 == [255, 255, 255]));
+                assert!(inked, "index cell ({gx}, {gy}) lost its number");
+            }
         }
-        for (gx, gy) in labels {
-            let x0 = pad + gx * cell;
-            let y0 = origin_y + gy * cell;
-            let inked = (y0..y0 + cell).any(|y| {
-                (x0..x0 + cell).any(|x| {
-                    let p = im.get_pixel(x, y).0;
-                    p != INDEX_RGB && p != MAJOR_LINE_RGB
-                })
-            });
-            assert!(inked, "index cell ({gx}, {gy}) lost its number");
-        }
-        // Adjacent legend swatches never receive each other's text.
         let swatch = plan.layout.swatch;
         let legend_gap = plan.layout.gap;
         let legend_top = origin_y + plan.layout.grid_px_h + plan.layout.section_gap;
-        for (i, _) in colors.iter().enumerate() {
+        for i in 0..colors.len() {
             let col = i as u32 % plan.layout.per_row;
             if col + 1 >= plan.layout.per_row {
                 continue;
@@ -1485,17 +1787,14 @@ mod tests {
     }
 
     #[test]
-    fn minimum_cell_index_numbers_stay_inside_their_cells() {
-        // 2×127 with all 221 codes hits the smallest cell edge the layout can
-        // produce; the side index runs to 127 and used to be forced to 8px.
+    fn narrow_tall_full_color_sheet_widens_legend_and_keeps_index_in_bounds() {
         let mode = PaletteMode::Colors221;
         let c = canvas_cycling(2, 127, mode.colors().len());
         assert_eq!(counts(&c.frame()).len(), mode.colors().len());
         let plan = sheet_plan(&c);
-        // The old 8px index floor overflowed a cell once `0.94 * cell < 12px`.
         assert!(
-            plan.cell < 12,
-            "expected a small cell edge, got {}",
+            plan.cell >= 12,
+            "expected legend widening to keep cell >= 12px, got {}",
             plan.cell
         );
         let im = decode(&c);
@@ -1504,11 +1803,9 @@ mod tests {
 
         let cell = plan.cell;
         let pad = plan.layout.pad;
-        let origin_y = pad + HEADER_H + plan.layout.header_gap;
+        let origin_y = pad + plan.layout.header.height + plan.layout.header_gap;
         let grid_w = c.frame().width();
         let grid_h = c.frame().height();
-        // Nothing may bleed into the page margin just outside the left index
-        // band: the band starts at x = pad, so column `pad - 1` stays page white.
         for y in origin_y..(origin_y + (grid_h + 2) * cell) {
             assert_eq!(
                 im.get_pixel(pad - 1, y).0,
@@ -1516,7 +1813,6 @@ mod tests {
                 "ink bled into the left page margin at y={y}"
             );
         }
-        // Label-free corner cells: 3-digit index entries must not spill in.
         for (gx, gy) in [
             (0, 0),
             (grid_w + 1, 0),
@@ -1528,30 +1824,19 @@ mod tests {
             for y in y0..y0 + cell {
                 for x in x0..x0 + cell {
                     let p = im.get_pixel(x, y).0;
-                    assert!(
-                        p == INDEX_RGB || p == MAJOR_LINE_RGB,
-                        "3-digit index bled into the corner cell at ({x}, {y})"
-                    );
+                    assert!(p == INDEX_RGB || p == MAJOR_LINE_RGB);
                 }
             }
         }
-        // The 3-digit side numbers are still drawn in their own cells.
         for gy in [100u32, grid_h] {
             let x0 = pad;
             let y0 = origin_y + gy * cell;
-            let inked = (y0..y0 + cell).any(|y| {
-                (x0..x0 + cell).any(|x| {
-                    let p = im.get_pixel(x, y).0;
-                    p != INDEX_RGB && p != MAJOR_LINE_RGB
-                })
-            });
+            let inked = (y0..y0 + cell)
+                .any(|y| (x0..x0 + cell).any(|x| im.get_pixel(x, y).0 == [255, 255, 255]));
             assert!(inked, "3-digit index {gy} was not drawn");
         }
     }
 
-    /// #34: bold strokes must be a property of the glyph, not of the cell
-    /// position. Two adjacent `H2` beads render the same code at the same font
-    /// size, so their in-cell ink masks have to match pixel for pixel.
     #[test]
     fn adjacent_h2_cells_render_identical_ink() {
         let mode = PaletteMode::Colors221;
@@ -1560,9 +1845,10 @@ mod tests {
         let im = decode(&c);
         let fill = crate::palette::resolve_color(mode, "H2").unwrap().rgb;
         let cell = plan.cell;
+        let origin_y = plan.layout.pad + plan.layout.header.height + plan.layout.header_gap;
         let ink = |gx: u32, gy: u32| -> Vec<Vec<bool>> {
             let x0 = plan.layout.pad + (gx + 1) * cell;
-            let y0 = plan.layout.pad + HEADER_H + plan.layout.header_gap + (gy + 1) * cell;
+            let y0 = origin_y + (gy + 1) * cell;
             (0..cell)
                 .map(|dy| {
                     (0..cell)
@@ -1571,26 +1857,14 @@ mod tests {
                 })
                 .collect()
         };
-        // Cells (1, 2) and (2, 2) sit between counting lines on all sides.
         let left = ink(1, 2);
         let right = ink(2, 2);
-        let count = |mask: &[Vec<bool>]| mask.iter().flatten().filter(|v| **v).count();
-        assert!(count(&left) > 0, "the H2 bead code was not drawn");
-        assert_eq!(
-            count(&left),
-            count(&right),
-            "adjacent H2 cells rendered different ink amounts"
-        );
-        assert_eq!(
-            left, right,
-            "adjacent H2 cells rendered different glyph bitmaps"
-        );
+        assert!(left.iter().flatten().any(|v| *v));
+        assert_eq!(left, right);
     }
 
-    /// #34: boldening happens inside the glyph bitmap, so ink may never escape
-    /// the bead cell it labels (including the right-hand `CODE_FIT` margin).
     #[test]
-    fn bold_code_ink_stays_inside_its_cell() {
+    fn bead_code_stays_strictly_inside_cell_with_border_clearance() {
         let mode = PaletteMode::Colors221;
         let mut c = Canvas::new_empty(128, 128, mode).unwrap();
         let (gx, gy) = (6u32, 6u32);
@@ -1604,104 +1878,34 @@ mod tests {
         )
         .unwrap();
         let plan = sheet_plan(&c);
-        // The 2048px sheet cap squeezes this cell down to its tight layout.
         assert!(plan.cell <= 16, "expected a tight cell, got {}", plan.cell);
         let im = decode(&c);
         let cell = plan.cell;
         let x0 = plan.layout.pad + (gx + 1) * cell;
-        let y0 = plan.layout.pad + HEADER_H + plan.layout.header_gap + (gy + 1) * cell;
+        let y0 =
+            plan.layout.pad + plan.layout.header.height + plan.layout.header_gap + (gy + 1) * cell;
         let fill = crate::palette::resolve_color(mode, "A12").unwrap().rgb;
-        let mut right = None;
         for y in y0..y0 + cell {
             for x in x0..x0 + cell {
-                if im.get_pixel(x, y).0 != fill {
-                    right = Some(right.map_or(x, |r: u32| r.max(x)));
+                if x == x0 || x + 1 == x0 + cell || y == y0 || y + 1 == y0 + cell {
+                    assert_eq!(
+                        im.get_pixel(x, y).0,
+                        fill,
+                        "code ink touched 1px cell border at ({x}, {y})"
+                    );
                 }
             }
         }
-        let right = right.expect("the A12 code was not drawn");
-        // The right margin the layout reserves for a fitted code.
-        let margin = ((cell as f32 * (1.0 - CODE_FIT)) / 2.0).ceil() as u32;
-        assert!(
-            right + margin < x0 + cell,
-            "bold ink reached the cell edge: right {right}, margin {margin}, edge {}",
-            x0 + cell
-        );
-        // This cell is framed by counting lines, so its 2px ring is clean page.
         for y in (y0 - 2)..(y0 + cell + 2) {
             for x in (x0 - 2)..(x0 + cell + 2) {
                 if (x0..x0 + cell).contains(&x) && (y0..y0 + cell).contains(&y) {
                     continue;
                 }
-                assert_eq!(
-                    im.get_pixel(x, y).0,
-                    PAGE_RGB,
-                    "bold ink escaped the cell at ({x}, {y})"
-                );
+                assert_eq!(im.get_pixel(x, y).0, PAGE_RGB);
             }
         }
     }
 
-    /// #34: the bold variant is cached per (char, size, bold) and is a pure
-    /// function of the glyph: same bitmap everywhere, same advance and bitmap
-    /// box as the plain glyph, and no ink outside that box.
-    #[test]
-    fn bold_glyph_bitmaps_are_deterministic_and_keep_the_glyph_box() {
-        let font = sheet_font();
-        let mut cache = GlyphCache::default();
-        let px = 20.0;
-        struct Snapshot {
-            bitmap: Vec<u8>,
-            box_: (usize, usize, i32, i32, f32),
-        }
-        let snapshot = |g: &Glyph| Snapshot {
-            bitmap: g.bitmap.clone(),
-            box_: (
-                g.metrics.width,
-                g.metrics.height,
-                g.metrics.xmin,
-                g.metrics.ymin,
-                g.metrics.advance_width,
-            ),
-        };
-        let first = snapshot(cache.get(font, 'H', px, true));
-        // Unrelated lookups must not change the cached bold variant.
-        let _ = cache.get(font, 'H', px, false);
-        let _ = cache.get(font, '2', px, true);
-        let second = snapshot(cache.get(font, 'H', px, true));
-        assert_eq!(
-            first.bitmap, second.bitmap,
-            "bold glyph bitmap depended on cache history"
-        );
-        assert_eq!(
-            first.box_, second.box_,
-            "bold glyph metrics depended on cache history"
-        );
-
-        let plain = snapshot(cache.get(font, 'H', px, false));
-        assert_eq!(
-            first.box_, plain.box_,
-            "bolding changed the advance width or glyph box"
-        );
-        assert_eq!(
-            first.bitmap.len(),
-            first.box_.0 * first.box_.1,
-            "bold glyph bitmap changed size"
-        );
-        let mut added = 0;
-        for (bold, plain) in first.bitmap.iter().zip(plain.bitmap.iter()) {
-            assert!(*bold >= *plain, "bolding removed glyph coverage");
-            if bold > plain {
-                added += 1;
-            }
-        }
-        assert!(added > 0, "bold glyph added no coverage");
-    }
-
-    /// #35: every bead cell is filled from the palette entry of the code it
-    /// stores — the same value the per-code render table caches — and a space
-    /// stays on the page color, so H2 remains distinguishable from an empty
-    /// cell.
     #[test]
     fn bead_cells_are_filled_from_their_canonical_code() {
         let mode = PaletteMode::Colors221;
@@ -1727,62 +1931,61 @@ mod tests {
             BrushSize::One,
         )
         .unwrap();
-        let plan = sheet_plan(&c);
+        let (cell, pad, origin_y) = origins(&c);
         let im = decode(&c);
-        let cell = plan.cell;
-        // Inside corner of a cell's top row: clear of the centered code and of
-        // the counting lines drawn on the cell borders.
-        let inset = |gx: u32| {
-            (
-                plan.layout.pad + (gx + 1) * cell + 2,
-                plan.layout.pad + HEADER_H + plan.layout.header_gap + cell + 2,
-            )
-        };
+        let inset = |gx: u32| (pad + (gx + 1) * cell + 2, origin_y + cell + 2);
         for (gx, code) in [(0u32, "F5"), (1, "A12"), (2, "H2")] {
             let (x, y) = inset(gx);
             assert_eq!(
                 im.get_pixel(x, y).0,
-                crate::palette::resolve_color(mode, code).unwrap().rgb,
-                "cell of {code} was not filled from its canonical code"
+                crate::palette::resolve_color(mode, code).unwrap().rgb
             );
         }
         let (h2_x, h2_y) = inset(2);
-        assert_ne!(
-            im.get_pixel(h2_x, h2_y).0,
-            PAGE_RGB,
-            "the H2 bead was drawn as a space"
-        );
+        assert_ne!(im.get_pixel(h2_x, h2_y).0, PAGE_RGB);
         let (space_x, space_y) = inset(3);
-        assert_eq!(
-            im.get_pixel(space_x, space_y).0,
-            PAGE_RGB,
-            "the empty cell was not left blank"
-        );
+        assert_eq!(im.get_pixel(space_x, space_y).0, PAGE_RGB);
     }
 
     #[test]
-    fn fit_text_px_skips_sizes_below_the_readable_floor() {
-        let font = sheet_font();
-        // A 3-digit index in a 10px cell is fitted below the old 8px floor
-        // instead of being pushed back up over the cell edge.
-        let index_base = 10.0 * INDEX_PX_RATIO;
-        let px = fit_cell_text_px(font, "128", 10, index_base).expect("readable fit");
-        assert!(px < 8.0, "index kept the old 8px floor: {px}");
-        assert!(px >= MIN_READABLE_PX);
-        assert!(measure_text(font, "128", px) <= 10.0 * CODE_FIT + f32::EPSILON);
-        // A wide code in an 8px cell shrinks below the old 6px floor as well.
-        let px = fit_code_px(font, "A12", 8).expect("readable fit");
-        assert!(px < 6.0, "code kept the old 6px floor: {px}");
-        assert!(px >= MIN_READABLE_PX);
-        assert!(measure_text(font, "A12", px) <= 8.0 * CODE_FIT + f32::EPSILON);
-        // When even the readable floor overflows, fitting returns None so the
-        // caller skips the stroke instead of drawing past the cell.
-        assert_eq!(fit_code_px(font, "A12", 4), None);
-        assert_eq!(fit_cell_text_px(font, "128", 4, 4.0 * INDEX_PX_RATIO), None);
-        assert_eq!(fit_text_px(font, "128", 12.0, 2.0, MIN_READABLE_PX), None);
-        assert_eq!(
-            fit_text_px(font, "128", 12.0, 100.0, MIN_READABLE_PX),
-            Some(12.0)
-        );
+    fn tight_index_and_code_labels_skip_instead_of_overflowing() {
+        // Every 3-digit index up to 128 fits strictly inside even a 10px cell.
+        let (face, scale) = fit_index_layout(128, 10).expect("128 fits 10px cell");
+        assert!(face.measure("128", scale).unwrap() <= 10);
+        assert!(face.height() * scale <= 10);
+        // Smaller than 10px: skipped cleanly instead of overflowing.
+        assert_eq!(fit_index_layout(128, 9), None);
+        assert_eq!(fit_index_layout(128, 4), None);
+        assert_eq!(fit_code_layout("A12", 4), None);
+        assert_eq!(fit_code_layout("M15", 8), None);
+    }
+
+    #[test]
+    fn outer_ring_indices_share_uniform_glyph_height_across_digit_lengths() {
+        let c = Canvas::new_empty(128, 128, PaletteMode::Colors221).unwrap();
+        let (cell, pad, origin_y) = origins(&c);
+        let im = decode(&c);
+        let ink_span_y = |gx: u32| -> (u32, u32) {
+            let x0 = pad + gx * cell;
+            let (mut min_y, mut max_y) = (u32::MAX, 0u32);
+            for dy in 0..cell {
+                for dx in 0..cell {
+                    if im.get_pixel(x0 + dx, origin_y + dy).0 == [255, 255, 255] {
+                        min_y = min_y.min(dy);
+                        max_y = max_y.max(dy);
+                    }
+                }
+            }
+            assert!(min_y <= max_y, "missing white index ink at gx={gx}");
+            (min_y, max_y)
+        };
+        let baseline = ink_span_y(1);
+        for gx in [9u32, 10, 99, 100, 128] {
+            assert_eq!(
+                ink_span_y(gx),
+                baseline,
+                "index {gx} changed vertical span/scale vs index 1"
+            );
+        }
     }
 }

@@ -41,7 +41,7 @@ jobs:
           $name = "pixeldraw-$env:GITHUB_REF_NAME-$env:TARGET"
           New-Item -ItemType Directory -Path "dist/$name" -Force | Out-Null
           Copy-Item "target/$env:TARGET/release/$env:EXECUTABLE" "dist/$name/"
-          Copy-Item README.md, README.zh-CN.md, LICENSE, THIRD_PARTY.md, CONTRIBUTING.md, AGENTS.md "dist/$name/"
+          Copy-Item README.md, README.zh-CN.md, LICENSE, THIRD_PARTY.md, CONTRIBUTING.md, AGENTS.md, assets/FUSION_PIXEL_OFL.txt "dist/$name/"
           New-Item -ItemType Directory -Path "dist/$name/docs/images" -Force | Out-Null
           Copy-Item docs/images/* "dist/$name/docs/images" -Recurse -Force
           Push-Location "dist/$name"
