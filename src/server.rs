@@ -601,11 +601,10 @@ async fn persist_exports_on_disk(
 #[allow(dead_code)]
 fn inspect_message(outcome: &InspectOutcome) -> String {
     let mut text = format!(
-        "画布 {}x{}，色表 {}（已锁定），背景色 {}，可撤回 {} 步、可重做 {} 步，已用颜色 {} 种、豆子共 {} 颗。\n",
+        "画布 {}x{}，色表 {}（已锁定），可撤回 {} 步、可重做 {} 步，已用颜色 {} 种、豆子共 {} 颗。\n",
         outcome.width,
         outcome.height,
         outcome.mode.as_str(),
-        outcome.background,
         outcome.undo_steps,
         outcome.redo_steps,
         outcome.used_colors,
@@ -1764,15 +1763,16 @@ mod tests {
             .unwrap()
             .to_rgb8();
         assert!(img.pixels().all(|pixel| pixel.0 == [0xFC, 0x3D, 0x46]));
-        assert_eq!(
+        assert!(
             server
                 .canvas
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .background_code(),
-            Some("F2")
+                .codes()
+                .iter()
+                .all(|code| *code == Some("F2"))
         );
         assert_eq!(
             server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
@@ -1792,15 +1792,16 @@ mod tests {
         let white_text = &white.content[0].as_text().unwrap().text;
         assert!(!white_text.contains("背景"), "{white_text}");
         assert!(white_text.contains("已锁定 24 色模式"), "{white_text}");
-        assert_eq!(
+        assert!(
             server
                 .canvas
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .background_code(),
-            Some("H2")
+                .codes()
+                .iter()
+                .all(|code| *code == Some("H2"))
         );
 
         let rejected = server
@@ -1821,15 +1822,16 @@ mod tests {
                 .text
                 .contains("未知颜色")
         );
-        assert_eq!(
+        assert!(
             server
                 .canvas
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .background_code(),
-            Some("H2")
+                .codes()
+                .iter()
+                .all(|code| *code == Some("H2"))
         );
 
         let conflict = server
@@ -1850,15 +1852,16 @@ mod tests {
                 .text
                 .contains("background_color")
         );
-        assert_eq!(
+        assert!(
             server
                 .canvas
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .background_code(),
-            Some("H2")
+                .codes()
+                .iter()
+                .all(|code| *code == Some("H2"))
         );
 
         let blank = server
@@ -1874,15 +1877,16 @@ mod tests {
         assert_ne!(blank.is_error, Some(true));
         let blank_text = &blank.content[0].as_text().unwrap().text;
         assert!(!blank_text.contains("背景"), "{blank_text}");
-        assert_eq!(
+        assert!(
             server
                 .canvas
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .background_code(),
-            None
+                .codes()
+                .iter()
+                .all(Option::is_none)
         );
 
         server
@@ -1895,20 +1899,41 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(
+        assert!(
             server
                 .canvas
                 .lock()
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .background_code(),
-            Some("F2")
+                .codes()
+                .iter()
+                .all(|code| *code == Some("F2"))
         );
     }
 
     fn tool_text(result: &CallToolResult) -> &str {
         &result.content[0].as_text().unwrap().text
+    }
+
+    /// #57: the canvas summary describes cells and the one-way undo history
+    /// only — the remembered background color is gone, so the text never
+    /// mentions one.
+    #[test]
+    fn inspect_message_reports_the_summary_without_background_state() {
+        let mut canvas = Canvas::new_with_color(2, 2, PaletteMode::Colors24, "正红").unwrap();
+        canvas
+            .paint(&[PixelUpdate {
+                x: 0,
+                y: 0,
+                color: "纯黑".into(),
+            }], BrushSize::One)
+            .unwrap();
+        let text = inspect_message(&canvas.inspect(None, None, None, None).unwrap());
+        assert!(text.contains("画布 2x2，色表 24（已锁定）"), "{text}");
+        assert!(text.contains("H7: 1"), "{text}");
+        assert!(text.contains("F2: 3"), "{text}");
+        assert!(!text.contains("背景"), "{text}");
     }
 
     #[tokio::test]
@@ -1979,10 +2004,9 @@ mod tests {
         {
             let guard = server.canvas.lock().unwrap();
             let canvas = guard.as_ref().unwrap();
-            // Cells and the remembered background color both rolled back to
-            // the pre-batch state, and the failed batch added no undo step.
+            // Cells rolled back to the pre-batch state, and the failed batch
+            // added no undo step.
             assert_eq!(canvas.codes(), full);
-            assert_eq!(canvas.background_code(), Some("H2"));
             assert_eq!(canvas.undo_len(), crate::canvas::MAX_UNDO);
         }
 
@@ -1996,7 +2020,6 @@ mod tests {
         let canvas = guard.as_ref().unwrap();
         assert_eq!(canvas.codes(), blank);
         assert_eq!(canvas.undo_len(), 0);
-        assert_eq!(canvas.background_code(), Some("H2"));
     }
 
     #[tokio::test]

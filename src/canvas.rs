@@ -156,7 +156,7 @@ impl std::fmt::Display for CanvasError {
 
 impl std::error::Error for CanvasError {}
 
-/// Result of [`Canvas::move_region`] or [`Canvas::copy_region`].
+/// Result of [`Canvas::copy_region`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegionOutcome {
     /// False when the transplant would not change any cell.
@@ -196,44 +196,6 @@ pub struct ReplaceOutcome {
     pub y1: u32,
 }
 
-/// Result of [`Canvas::flip_region`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FlipOutcome {
-    /// Cells whose bead value changed. Zero when the flip left the region
-    /// identical to itself — an already mirrored region or a 1×1 region.
-    pub written: usize,
-    /// Normalized inclusive bounds of the flipped region.
-    pub x0: u32,
-    pub y0: u32,
-    pub x1: u32,
-    pub y1: u32,
-}
-
-/// Mirror axis of [`Canvas::flip_region`], parsed from the wire spelling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FlipAxis {
-    /// Left-right, about the region's vertical center axis.
-    Horizontal,
-    /// Top-bottom, about the region's horizontal center axis.
-    Vertical,
-}
-
-impl FlipAxis {
-    /// Parse `horizontal` / `vertical`, ignoring surrounding whitespace and
-    /// case like the `series` filter. Anything else rejects the whole call.
-    fn parse(input: &str) -> Result<Self, CanvasError> {
-        match input.trim().to_ascii_lowercase().as_str() {
-            "horizontal" => Ok(Self::Horizontal),
-            "vertical" => Ok(Self::Vertical),
-            _ => Err(CanvasError::InvalidOp {
-                message: format!(
-                    "翻转轴向「{input}」无效：axis 只能是 horizontal（沿垂直中轴左右翻转）或 vertical（沿水平中轴上下翻转）。"
-                ),
-            }),
-        }
-    }
-}
-
 /// Maximum number of cells one [`Canvas::inspect`] region read-back may cover.
 ///
 /// 32×32 = 1024 cells keeps one matrix read-back small enough that a single
@@ -247,8 +209,6 @@ pub struct InspectOutcome {
     pub width: u32,
     pub height: u32,
     pub mode: PaletteMode,
-    /// `雪白（H2）` for a bead background, `空格` when none is set.
-    pub background: String,
     /// Undo steps currently available.
     pub undo_steps: usize,
     /// Redo steps currently available.
@@ -353,8 +313,6 @@ fn cell_from_index(index: usize) -> Cell {
 #[derive(Debug, Clone)]
 struct Snapshot {
     cells: Vec<Cell>,
-    /// Remembered background bead. `None` is an empty canvas (no beads).
-    background: Cell,
 }
 
 #[derive(Debug, Clone)]
@@ -366,12 +324,6 @@ pub struct Canvas {
     ///
     /// The single source of truth for occupancy, canonical bead code and RGB.
     cells: Vec<Cell>,
-    /// Bead code last chosen as the canvas background.
-    ///
-    /// A `Some` cell holding the H2 entry for the default white canvas. `None`
-    /// for `background: empty` until [`Canvas::fill_background`] sets a color.
-    /// Drawing tools do not change it.
-    background: Cell,
     /// One snapshot per undo step, oldest at the front.
     ///
     /// Capped at [`MAX_UNDO`]: pushing past the cap evicts the oldest step from
@@ -403,8 +355,6 @@ pub struct CanvasFrame {
     width: u32,
     height: u32,
     mode: PaletteMode,
-    /// Remembered background bead, copied with the grid.
-    background: Cell,
     cells: Vec<Cell>,
 }
 
@@ -470,13 +420,12 @@ fn white_cell(mode: PaletteMode) -> Cell {
 impl Canvas {
     pub fn new(width: u32, height: u32, mode: PaletteMode) -> Result<Self, CanvasError> {
         let len = cell_count(width, height)?;
-        let background = white_cell(mode);
+        let white = white_cell(mode);
         Ok(Self {
             width,
             height,
             mode,
-            cells: vec![background; len],
-            background,
+            cells: vec![white; len],
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             pending_batch: None,
@@ -487,11 +436,10 @@ impl Canvas {
     pub fn new_empty(width: u32, height: u32, mode: PaletteMode) -> Result<Self, CanvasError> {
         let mut canvas = Self::new(width, height, mode)?;
         canvas.cells.fill(None);
-        canvas.background = None;
         Ok(canvas)
     }
 
-    /// Fill a new canvas with one palette color and remember it as the background.
+    /// Fill a new canvas's initial cells with one palette color.
     ///
     /// The size is validated, then the color resolved, and only then is the
     /// whole grid allocated once and filled with the target bead. An invalid
@@ -509,13 +457,12 @@ impl Canvas {
                 color: color.to_string(),
                 mode,
             })?;
-        let background = cell_from_index(index);
+        let fill = cell_from_index(index);
         Ok(Self {
             width,
             height,
             mode,
-            cells: vec![background; len],
-            background,
+            cells: vec![fill; len],
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             pending_batch: None,
@@ -606,35 +553,16 @@ impl Canvas {
         self.mode
     }
 
-    /// Remembered background bead code, or `None` when the canvas is empty.
-    ///
-    /// Kept for tests: production reads the remembered background through
-    /// [`Canvas::background_label`] and [`CanvasFrame`], both of which go
-    /// straight to the stored palette entry.
-    #[cfg(test)]
-    pub fn background_code(&self) -> Option<&'static str> {
-        self.color_of(self.background).map(|color| color.code)
-    }
-
-    /// `雪白（H2）` for a bead background, or `空格` when none is set.
-    pub fn background_label(&self) -> String {
-        match self.color_of(self.background) {
-            None => "空格".to_string(),
-            Some(color) => format!("{}（{}）", color.name, color.code),
-        }
-    }
-
     /// Copy the current frame for export.
     ///
-    /// The copy holds the width, height, locked palette, remembered background
-    /// color and current cells, but no undo history and no batch state. Export
-    /// paths can therefore release the canvas lock before encoding.
+    /// The copy holds the width, height, locked palette and current cells, but
+    /// no undo history and no batch state. Export paths can therefore release
+    /// the canvas lock before encoding.
     pub fn frame(&self) -> CanvasFrame {
         CanvasFrame {
             width: self.width,
             height: self.height,
             mode: self.mode,
-            background: self.background,
             cells: self.cells.clone(),
         }
     }
@@ -642,7 +570,6 @@ impl Canvas {
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             cells: self.cells.clone(),
-            background: self.background,
         }
     }
 
@@ -661,10 +588,9 @@ impl Canvas {
     /// Commit a snapshot taken before a write.
     ///
     /// Callers take the snapshot up front, then commit only once the write has
-    /// actually written a cell (or changed the remembered background color).
-    /// This is why a draw that is fully clipped never pushes a step: it cannot
-    /// evict the oldest snapshot when the history is already full, and there is
-    /// no "push, then pop" pair to keep in sync.
+    /// actually written a cell. This is why a draw that is fully clipped never
+    /// pushes a step: it cannot evict the oldest snapshot when the history is
+    /// already full, and there is no "push, then pop" pair to keep in sync.
     fn commit_undo(&mut self, snapshot: Option<Snapshot>) {
         if let Some(snapshot) = snapshot {
             self.push_undo_step(snapshot);
@@ -723,12 +649,11 @@ impl Canvas {
 
     /// Read-only report on the canvas, optionally covering one region.
     ///
-    /// Nothing is written: cells, the remembered background color and both
-    /// history stacks are untouched, so the call is safe to repeat at any time.
-    /// The summary always covers the whole canvas: size, locked palette mode,
-    /// remembered background label, remaining undo/redo steps, used colors,
-    /// total beads (empty cells excluded) and per-code counts in locked-palette
-    /// order. The region's four coordinates are all-or-none — a partial set is
+    /// Nothing is written: cells and the undo history are untouched, so the
+    /// call is safe to repeat at any time. The summary always covers the whole
+    /// canvas: size, locked palette mode, remaining undo/redo steps, used
+    /// colors, total beads (empty cells excluded) and per-code counts in
+    /// locked-palette order. The region's four coordinates are all-or-none — a partial set is
     /// rejected — reversed endpoints normalize like the transplant tools, an
     /// endpoint outside the canvas is rejected, and a region above
     /// [`MAX_INSPECT_AREA`] cells is rejected with a shrink-the-range message.
@@ -799,7 +724,6 @@ impl Canvas {
             width: self.width,
             height: self.height,
             mode: self.mode,
-            background: self.background_label(),
             undo_steps: self.undo.len(),
             redo_steps: self.redo.len(),
             used_colors,
@@ -824,8 +748,8 @@ impl Canvas {
     }
 
     /// End an atomic multi-op drawing step started by [`Canvas::begin_batch`].
-    /// Commits one undo step only when the batch changed cells or the remembered
-    /// background color — and, like every drawing commit, drops the redo stack.
+    /// Commits one undo step only when the batch changed cells — and, like
+    /// every drawing commit, drops the redo stack.
     ///
     /// [`Canvas::begin_batch`]: Self::begin_batch
     pub fn end_batch(&mut self) {
@@ -840,13 +764,12 @@ impl Canvas {
 
     /// Abort an atomic multi-op drawing step started by [`Canvas::begin_batch`].
     ///
-    /// Restores the cells and remembered background color captured by
-    /// [`Canvas::begin_batch`], then clears the batch state. This is the failure
-    /// path counterpart of [`Canvas::end_batch`]: it discards every write made
-    /// since the batch began instead of committing them as one step. The undo
-    /// history is left untouched — no step is pushed for the aborted batch and
-    /// no existing step is evicted — and the redo stack is kept. Safe no-op when
-    /// no batch is active.
+    /// Restores the cells captured by [`Canvas::begin_batch`], then clears the
+    /// batch state. This is the failure path counterpart of [`Canvas::end_batch`]:
+    /// it discards every write made since the batch began instead of committing
+    /// them as one step. The undo history is left untouched — no step is pushed
+    /// for the aborted batch and no existing step is evicted — and the redo
+    /// stack is kept. Safe no-op when no batch is active.
     ///
     /// [`Canvas::begin_batch`]: Self::begin_batch
     pub fn abort_batch(&mut self) {
@@ -854,15 +777,13 @@ impl Canvas {
             return;
         };
         self.cells = snapshot.cells;
-        self.background = snapshot.background;
         self.batch_wrote = false;
     }
 
     /// Restore the previous canvas state. Returns remaining undo steps.
     ///
     /// Before each popped step is applied, the frame being left behind is
-    /// pushed onto the redo stack, so [`Canvas::redo`] can replay it — cells
-    /// and remembered background color together.
+    /// pushed onto the redo stack, so [`Canvas::redo`] can replay it.
     pub fn undo(&mut self, steps: usize) -> Result<usize, CanvasError> {
         if self.undo.is_empty() {
             return Err(CanvasError::EmptyUndo);
@@ -875,7 +796,6 @@ impl Canvas {
             };
             self.push_redo_step(current);
             self.cells = snap.cells;
-            self.background = snap.background;
         }
         Ok(self.undo.len())
     }
@@ -885,10 +805,9 @@ impl Canvas {
     ///
     /// Before each popped step is applied, the frame being left behind is
     /// pushed back onto the undo stack (same cap and oldest-first eviction),
-    /// then the popped frame's cells and remembered background color are
-    /// restored. `steps` above the available count re-applies every available
-    /// step. An empty redo stack reports [`CanvasError::EmptyRedo`] and changes
-    /// nothing.
+    /// then the popped frame's cells are restored. `steps` above the available
+    /// count re-applies every available step. An empty redo stack reports
+    /// [`CanvasError::EmptyRedo`] and changes nothing.
     ///
     /// Kept with the redo stack for the coming state cleanup; the five
     /// foundation tools expose no redo path any more.
@@ -905,7 +824,6 @@ impl Canvas {
             };
             self.push_snapshot(current);
             self.cells = snap.cells;
-            self.background = snap.background;
         }
         Ok(self.redo.len())
     }
@@ -923,8 +841,8 @@ impl Canvas {
     /// any call that stamps at least one cell records one undo step even when
     /// the picture does not change. This matches the other shape painters and
     /// [`Self::paint_shape_points`]; [`Self::flood_fill`],
-    /// [`Self::fill_background`], [`Self::move_region`] and [`Self::copy_region`]
-    /// instead record a step only when a bead actually changes.
+    /// [`Self::replace_color`] and [`Self::copy_region`] instead record a step
+    /// only when a bead actually changes.
     pub fn paint(
         &mut self,
         updates: &[PixelUpdate],
@@ -1042,7 +960,7 @@ impl Canvas {
     /// stamped cell already holds the same bead code (the contract shared with
     /// [`Self::paint`]). A shape whose stamps miss the canvas entirely records
     /// no step. That differs from the no-change rule of [`Self::flood_fill`],
-    /// [`Self::fill_background`] and the transplant tools.
+    /// [`Self::replace_color`] and [`Self::copy_region`].
     ///
     /// Kept as the color-taking seam for callers that already have points; the
     /// shape painters stamp the resolved cell directly, so no production path
@@ -1083,8 +1001,7 @@ impl Canvas {
     /// no step and cannot evict the oldest one when the history is full. The
     /// snapshot is taken before the writes and committed only after at least one
     /// cell was stamped, so no step is ever pushed and then dropped. The
-    /// remembered background color is unchanged. The returned count is distinct
-    /// cells, not `points × stamp²`.
+    /// returned count is distinct cells, not `points × stamp²`.
     fn stamp_points(&mut self, points: &[(i32, i32)], cell: Cell, stamp: u32) -> usize {
         if !points
             .iter()
@@ -1408,10 +1325,7 @@ impl Canvas {
     /// even when the pair would be a no-op. The four region coordinates must be
     /// given together or omitted together; reversed endpoints are normalized
     /// like the transplant tools, and an endpoint outside the canvas rejects
-    /// the call.
-    ///
-    /// The remembered background color is never changed, not even when `from`
-    /// is that very bead. Cells already holding `to` are left alone, so a pair
+    /// the call. Cells already holding `to` are left alone, so a pair
     /// resolving to one target or an area with zero matches writes nothing,
     /// records no undo step and keeps the redo stack; an effective replace
     /// records one undo step through the shared commit entry, which drops the
@@ -1471,159 +1385,15 @@ impl Canvas {
         Ok(ReplaceOutcome { written, ..outcome })
     }
 
-    /// Mirror one inclusive rectangle in place about its own center axis.
-    ///
-    /// `axis` is `horizontal` (left-right, about the vertical center axis) or
-    /// `vertical` (top-bottom, about the horizontal center axis), spelled like
-    /// the wire parameter and validated before any cell is read. Reversed
-    /// endpoints are normalized like the transplant tools, and an endpoint
-    /// outside the canvas rejects the call with nothing written. The block
-    /// flips as a whole — empty cells and white beads move along with colored
-    /// beads — and, per ADR-0001, the region is passed in on every call: no
-    /// selection state is kept.
-    ///
-    /// The remembered background color is never changed. A flip whose result
-    /// is identical to the region before it (an already mirrored region, a
-    /// 1×1 region) writes nothing, records no undo step and keeps the redo
-    /// stack; an effective flip records one undo step through the shared
-    /// commit entry, which drops the redo stack. Inside a batch the writes
-    /// join the batch step instead.
-    /// Kept for the coming state cleanup (T2): no tool reaches it since the
-    /// tool surface shrank to the five foundation tools.
-    #[allow(dead_code)]
-    pub fn flip_region(
-        &mut self,
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-        axis: &str,
-    ) -> Result<FlipOutcome, CanvasError> {
-        let axis = FlipAxis::parse(axis)?;
-        self.require_point(x0, y0)?;
-        self.require_point(x1, y1)?;
-        let (left, top, right, bottom) =
-            shapes::rect_bounds(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
-        let (sx0, sy0, sx1, sy1) = (left as u32, top as u32, right as u32, bottom as u32);
-        let outcome = FlipOutcome {
-            written: 0,
-            x0: sx0,
-            y0: sy0,
-            x1: sx1,
-            y1: sy1,
-        };
-        let width = self.width;
-        let index = |x: u32, y: u32| (y * width + x) as usize;
-        // Swap mirrored pairs on a copy: cells on the middle column/row map to
-        // themselves and are never touched, and a 1×1 region has no pair at all.
-        let mut next = self.cells.clone();
-        match axis {
-            FlipAxis::Horizontal => {
-                let span = sx1 - sx0 + 1;
-                for y in sy0..=sy1 {
-                    for step in 0..span / 2 {
-                        let (a, b) = (index(sx0 + step, y), index(sx1 - step, y));
-                        next.swap(a, b);
-                    }
-                }
-            }
-            FlipAxis::Vertical => {
-                let span = sy1 - sy0 + 1;
-                for x in sx0..=sx1 {
-                    for step in 0..span / 2 {
-                        let (a, b) = (index(x, sy0 + step), index(x, sy1 - step));
-                        next.swap(a, b);
-                    }
-                }
-            }
-        }
-        let written = (sy0..=sy1)
-            .flat_map(|y| (sx0..=sx1).map(move |x| (y * width + x) as usize))
-            .filter(|&i| next[i] != self.cells[i])
-            .count();
-        if written == 0 {
-            return Ok(outcome);
-        }
-        let snapshot = self.undo_snapshot();
-        // The whole region flips at once: copy the planned cells over instead
-        // of resolving bead codes back into colors cell by cell.
-        self.cells = next;
-        self.commit_undo(snapshot);
-        self.batch_wrote = true;
-        Ok(FlipOutcome { written, ..outcome })
-    }
-
-    /// Replace every cell with `color`, overwriting beads and empty cells alike.
-    ///
-    /// The color is resolved before any cell is written. Unlike [`Self::flood_fill`],
-    /// this does not stop at a region of the same bead code. The remembered
-    /// background color becomes `color` whenever this fill is applied, including
-    /// when every cell was already that color but the remembered color differed.
-    /// Records one undo step when any cell changes or the remembered color changes.
-    /// Returns how many cells changed. A canvas that is already entirely `color`
-    /// and already remembers that color is left unchanged.
-    /// Kept for the coming state cleanup (T2): no tool reaches it since the
-    /// tool surface shrank to the five foundation tools.
-    #[allow(dead_code)]
-    pub fn fill_background(&mut self, color: &str) -> Result<usize, CanvasError> {
-        let fill = self.resolve_cell(color)?;
-        let changed = self.cells.iter().filter(|&&cell| cell != fill).count();
-        let background_changed = self.background != fill;
-        if changed == 0 && !background_changed {
-            return Ok(0);
-        }
-        // A metadata-only update writes no cell, but still records a step: undo
-        // has to restore the previous remembered color.
-        let snapshot = self.undo_snapshot();
-        if changed > 0 {
-            self.cells.fill(fill);
-            self.batch_wrote = true;
-        }
-        self.background = fill;
-        if background_changed {
-            self.batch_wrote = true;
-        }
-        self.commit_undo(snapshot);
-        Ok(changed)
-    }
-
-    /// Move the inclusive source rectangle onto a new position.
-    ///
-    /// The block, including empty cells, is read before the source is filled
-    /// with the current background (spaces when none is set) and the block is
-    /// written at the destination, so an overlapping move stays correct. The
-    /// remembered background color is not changed.
+    /// Copy the inclusive source rectangle onto a new position.
     ///
     /// Pass exactly one address pair: relative `(dx, dy)`, or absolute
     /// destination top-left `(tx, ty)`. A source endpoint or a destination
     /// rectangle outside the canvas is rejected and the canvas is left
-    /// unchanged. When the move would not change any cell — a `(0, 0)` offset,
-    /// an empty block moved onto empty cells, or a background-colored block
-    /// moved onto the same background — nothing is written and no undo step is
-    /// recorded.
-    #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
-    /// Kept for the coming state cleanup (T2): no tool reaches it since the
-    /// tool surface shrank to the five foundation tools.
-    #[allow(dead_code)]
-    pub fn move_region(
-        &mut self,
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-        dx: Option<i32>,
-        dy: Option<i32>,
-        tx: Option<i32>,
-        ty: Option<i32>,
-    ) -> Result<RegionOutcome, CanvasError> {
-        self.transplant_region(x0, y0, x1, y1, dx, dy, tx, ty, true)
-    }
-
-    /// Copy the inclusive source rectangle onto a new position.
-    ///
-    /// Addressing, bounds, and the zero-change rule match [`Self::move_region`].
-    /// The source stays; empty cells in the block overwrite the destination.
-    /// The remembered background color is not changed.
+    /// unchanged. The source stays; empty cells in the block overwrite the
+    /// destination. When the copy would not change any cell — a `(0, 0)`
+    /// offset, a uniform block copied onto matching beads — nothing is written
+    /// and no undo step is recorded.
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn copy_region(
         &mut self,
@@ -1636,7 +1406,7 @@ impl Canvas {
         tx: Option<i32>,
         ty: Option<i32>,
     ) -> Result<RegionOutcome, CanvasError> {
-        self.transplant_region(x0, y0, x1, y1, dx, dy, tx, ty, false)
+        self.transplant_region(x0, y0, x1, y1, dx, dy, tx, ty)
     }
 
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
@@ -1650,7 +1420,6 @@ impl Canvas {
         dy: Option<i32>,
         tx: Option<i32>,
         ty: Option<i32>,
-        erase_source: bool,
     ) -> Result<RegionOutcome, CanvasError> {
         let address = match (dx, dy, tx, ty) {
             (Some(dx), Some(dy), None, None) => RegionAddress::Delta(dx, dy),
@@ -1703,29 +1472,18 @@ impl Canvas {
             }
         }
         let place = PlacedRegion {
-            sx0,
-            sy0,
-            sx1,
-            sy1,
             tx: nx0,
             ty: ny0,
             w,
             h,
         };
-        // Read first, then erase, then write, so a one-cell shift does not
-        // sample cells that this same call has already overwritten.
+        // Read the source block first, then write it at the destination, so a
+        // one-cell shift does not sample cells that this same call has already
+        // overwritten.
         let mut next = self.cells.clone();
         // One scan over the affected cells yields `written`; `changed` is just
         // its `> 0` form, so no second whole-grid comparison is needed.
-        let written = blit_region(
-            &mut next,
-            &self.cells,
-            self.width,
-            &buffer,
-            &place,
-            erase_source,
-            self.background,
-        );
+        let written = blit_region(&mut next, &self.cells, self.width, &buffer, &place);
         let outcome = RegionOutcome {
             changed: written > 0,
             written,
@@ -1800,53 +1558,25 @@ enum RegionAddress {
 }
 
 struct PlacedRegion {
-    sx0: u32,
-    sy0: u32,
-    sx1: u32,
-    sy1: u32,
     tx: u32,
     ty: u32,
     w: u32,
     h: u32,
 }
 
-impl PlacedRegion {
-    /// True when the destination stamp also writes `(x, y)`.
-    fn covers(&self, x: u32, y: u32) -> bool {
-        x >= self.tx && x < self.tx + self.w && y >= self.ty && y < self.ty + self.h
-    }
-}
-
-/// Erase `place`'s source (move only), then stamp the buffer onto the destination.
+/// Stamp the buffer onto the destination.
 ///
-/// Returns how many distinct cells end up with a different bead code. Every cell
-/// is compared exactly once against `before`, the untouched grid: source cells
-/// that the destination also covers are counted when the destination writes
-/// them, not when the source is erased.
+/// Returns how many distinct cells end up with a different bead code: each
+/// destination cell is compared exactly once against `before`, the untouched
+/// grid.
 fn blit_region(
     cells: &mut [Cell],
     before: &[Cell],
     width: u32,
     buffer: &[Cell],
     place: &PlacedRegion,
-    erase_source: bool,
-    background: Cell,
 ) -> usize {
     let mut written = 0;
-    if erase_source {
-        for y in place.sy0..=place.sy1 {
-            for x in place.sx0..=place.sx1 {
-                if place.covers(x, y) {
-                    continue;
-                }
-                let index = (y * width + x) as usize;
-                cells[index] = background;
-                if before[index] != background {
-                    written += 1;
-                }
-            }
-        }
-    }
     for row in 0..place.h {
         for col in 0..place.w {
             let index = ((place.ty + row) * width + (place.tx + col)) as usize;
@@ -2341,46 +2071,6 @@ mod tests {
     }
 
     #[test]
-    fn redo_restores_the_undone_step_and_remembered_background() {
-        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors221).unwrap();
-        assert_eq!(canvas.redo_len(), 0);
-        assert!(matches!(canvas.redo(1), Err(CanvasError::EmptyRedo)));
-
-        // One metadata-plus-cells step and one plain stamp: undoing both must
-        // remember both frames, and redo must bring back the cells and the
-        // remembered background color together.
-        canvas.fill_background("正红").unwrap();
-        canvas
-            .paint(&[stamp(1, 1, "纯黑")], BrushSize::One)
-            .unwrap();
-        let painted = canvas.codes().to_vec();
-        assert_eq!(canvas.background_code(), Some("F2"));
-
-        assert_eq!(canvas.undo(1).unwrap(), 1);
-        assert_eq!(canvas.redo_len(), 1);
-        assert_eq!(canvas.background_code(), Some("F2"));
-
-        assert_eq!(canvas.undo(1).unwrap(), 0);
-        assert_eq!(canvas.redo_len(), 2);
-        assert_eq!(canvas.background_code(), Some("H2"));
-        assert_eq!(canvas.codes()[5], Some("H2"));
-
-        let remaining = canvas.redo(1).unwrap();
-        assert_eq!(remaining, 1);
-        assert_eq!(canvas.background_code(), Some("F2"));
-        // The first redo lands on the fill_background frame again: the whole
-        // grid is F2 before the black stamp is replayed.
-        assert_eq!(canvas.codes(), &vec![Some("F2"); 16][..]);
-        assert_eq!(canvas.undo_len(), 1);
-
-        assert_eq!(canvas.redo(1).unwrap(), 0);
-        assert_eq!(canvas.codes(), &painted[..]);
-        assert_eq!(canvas.background_code(), Some("F2"));
-        assert_eq!(canvas.undo_len(), 2);
-        assert!(matches!(canvas.redo(1), Err(CanvasError::EmptyRedo)));
-    }
-
-    #[test]
     fn redo_replays_many_steps_and_clamps_to_the_available_count() {
         let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
         for i in 0..3 {
@@ -2399,80 +2089,54 @@ mod tests {
         assert_eq!(canvas.undo_len(), 3);
     }
 
+    /// #57: zero-change calls and aborted batches record no undo step — only
+    /// effective draws and batches that actually write commit history.
     #[test]
-    fn undo_redo_round_trips_every_cell_and_the_background() {
-        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
-        canvas
-            .paint(&[stamp(0, 0, "正红"), stamp(1, 2, "纯黑")], BrushSize::One)
-            .unwrap();
-        canvas.fill_background("明黄").unwrap();
-        canvas
-            .paint(&[stamp(7, 7, "湖蓝")], BrushSize::One)
-            .unwrap();
-        let painted = canvas.codes().to_vec();
-        let painted_background = canvas.background_code();
-
-        assert_eq!(canvas.undo(3).unwrap(), 0);
-        assert_eq!(canvas.redo_len(), 3);
-        assert_eq!(canvas.redo(3).unwrap(), 0);
-        assert_eq!(canvas.codes(), &painted[..]);
-        assert_eq!(canvas.background_code(), painted_background);
-        assert_eq!(canvas.undo_len(), 3);
-        assert_eq!(canvas.redo_len(), 0);
-    }
-
-    #[test]
-    fn new_draws_clear_the_redo_stack_while_no_ops_and_aborted_batches_keep_it() {
+    fn zero_change_calls_and_aborted_batches_record_no_undo_step() {
         let mut canvas = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
         canvas
             .paint(&[stamp(0, 0, "正红")], BrushSize::One)
             .unwrap();
-        canvas.undo(1).unwrap();
-        assert_eq!(canvas.redo_len(), 1);
+        assert_eq!(canvas.undo_len(), 1);
 
-        // Zero-change calls record no undo step and keep the redo stack.
-        assert_eq!(canvas.flood_fill(0, 0, "H2").unwrap(), 0);
-        assert_eq!(canvas.redo_len(), 1);
-        canvas
-            .move_region(0, 0, 1, 1, Some(0), Some(0), None, None)
-            .unwrap();
-        assert_eq!(canvas.redo_len(), 1);
+        // Zero-change calls record no undo step.
+        assert_eq!(canvas.flood_fill(0, 0, "正红").unwrap(), 0);
+        assert_eq!(
+            canvas
+                .copy_region(0, 0, 1, 1, Some(0), Some(0), None, None)
+                .unwrap()
+                .written,
+            0
+        );
+        assert_eq!(canvas.undo_len(), 1);
 
-        // An aborted batch rolls back its writes and keeps the redo stack.
+        // An aborted batch rolls back its writes and records nothing.
         canvas.begin_batch();
         canvas
             .paint(&[stamp(3, 3, "纯黑")], BrushSize::One)
             .unwrap();
         canvas.abort_batch();
-        assert_eq!(canvas.redo_len(), 1);
+        assert_eq!(canvas.undo_len(), 1);
+        assert_eq!(canvas.codes()[3 + 8 * 3], Some("H2"));
 
-        // A batch that writes nothing commits no undo step and keeps it too.
+        // A batch that writes nothing commits no undo step.
         canvas.begin_batch();
-        canvas.flood_fill(0, 0, "H2").unwrap();
+        canvas.flood_fill(0, 0, "正红").unwrap();
         canvas.end_batch();
-        assert_eq!(canvas.redo_len(), 1);
+        assert_eq!(canvas.undo_len(), 1);
 
-        // The redo step is still replayable after all of those calls.
-        assert_eq!(canvas.redo(1).unwrap(), 0);
-        assert_eq!(canvas.codes()[0], Some("F2"));
-        canvas.undo(1).unwrap();
-        assert_eq!(canvas.redo_len(), 1);
-
-        // A batch that writes commits one undo step and clears the redo stack.
+        // A batch that writes commits exactly one undo step, and so does a
+        // single effective draw.
         canvas.begin_batch();
         canvas
             .paint(&[stamp(4, 4, "纯黑")], BrushSize::One)
             .unwrap();
         canvas.end_batch();
-        assert_eq!(canvas.redo_len(), 0);
-
-        // And so does a single effective draw.
-        canvas.undo(1).unwrap();
-        assert_eq!(canvas.redo_len(), 1);
+        assert_eq!(canvas.undo_len(), 2);
         canvas
             .paint(&[stamp(5, 5, "明黄")], BrushSize::One)
             .unwrap();
-        assert_eq!(canvas.redo_len(), 0);
+        assert_eq!(canvas.undo_len(), 3);
     }
 
     #[test]
@@ -2694,8 +2358,8 @@ mod tests {
 
     #[test]
     fn abort_batch_restores_the_pre_batch_state_and_keeps_undo() {
-        // Aborting must roll the cells and the remembered background back to
-        // the snapshot taken by begin_batch, and must not add or evict a step.
+        // Aborting must roll the cells back to the snapshot taken by
+        // begin_batch, and must not add or evict a step.
         let mut canvas = Canvas::new(4, 4, PaletteMode::Colors221).unwrap();
         canvas
             .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
@@ -2707,13 +2371,12 @@ mod tests {
         canvas
             .paint(&[stamp(1, 1, "明黄")], BrushSize::One)
             .unwrap();
-        canvas.fill_background("正红").unwrap();
-        assert_eq!(canvas.background_code(), Some("F2"));
-        assert_eq!(canvas.codes()[4 + 1], Some("F2"));
+        canvas.flood_fill(0, 0, "正红").unwrap();
+        assert_eq!(canvas.codes()[0], Some("F2"));
+        assert_eq!(canvas.codes()[4 + 1], Some("A4"));
 
         canvas.abort_batch();
         assert_eq!(canvas.codes(), before.as_slice());
-        assert_eq!(canvas.background_code(), Some("H2"));
         assert_eq!(canvas.undo_len(), 1);
 
         // The one earlier step is still the only reachable step.
@@ -2734,12 +2397,11 @@ mod tests {
 
         canvas.begin_batch();
         canvas.paint_line(0, 0, 7, 0, "F5", BrushSize::One).unwrap();
-        canvas.fill_background("纯黑").unwrap();
+        canvas.flood_fill(7, 7, "纯黑").unwrap();
         canvas.abort_batch();
 
         assert_eq!(canvas.undo_len(), MAX_UNDO);
         assert_eq!(canvas.codes(), full.as_slice());
-        assert_eq!(canvas.background_code(), Some("H2"));
 
         // All earlier steps survive, so undoing them lands on the blank
         // canvas the history started from.
@@ -2780,18 +2442,13 @@ mod tests {
     #[test]
     fn transplant_changed_agrees_with_written() {
         let mut canvas = Canvas::new(6, 6, PaletteMode::Colors221).unwrap();
-        // A uniform background block copied onto the same background changes no
-        // cell: nothing is written and no undo step is recorded.
+        // A uniform block copied onto matching beads changes no cell: nothing
+        // is written and no undo step is recorded.
         let copied = canvas
             .copy_region(0, 0, 2, 2, Some(2), Some(2), None, None)
             .unwrap();
         assert!(!copied.changed);
         assert_eq!(copied.written, 0);
-        let moved = canvas
-            .move_region(0, 0, 2, 2, Some(0), Some(0), None, None)
-            .unwrap();
-        assert!(!moved.changed);
-        assert_eq!(moved.written, 0);
         assert_eq!(canvas.undo_len(), 0);
 
         canvas
@@ -2799,8 +2456,8 @@ mod tests {
             .unwrap();
         let before = canvas.codes().to_vec();
         let undo = canvas.undo_len();
-        let moved = canvas
-            .move_region(1, 1, 2, 1, Some(0), Some(2), None, None)
+        let copied = canvas
+            .copy_region(1, 1, 2, 1, Some(0), Some(2), None, None)
             .unwrap();
         // Independent oracle: count the cells that differ between the public
         // before/after grid views.
@@ -2810,14 +2467,13 @@ mod tests {
             .zip(before.iter())
             .filter(|(after, before)| after != before)
             .count();
-        assert!(moved.written > 0);
-        assert_eq!(moved.written, changed_cells);
-        assert_eq!(moved.changed, moved.written > 0);
+        assert!(copied.written > 0);
+        assert_eq!(copied.written, changed_cells);
+        assert_eq!(copied.changed, copied.written > 0);
         assert_eq!(canvas.undo_len(), undo + 1);
 
-        // Overlapping move: the destination covers half of the source, so a cell
-        // is both erased and rewritten. It must count once, and only when its
-        // final bead differs from the pre-move grid.
+        // Overlapping copy: the destination covers half of the source, so those
+        // cells count only when their final bead differs from the pre-copy grid.
         let mut overlap = Canvas::new(6, 6, PaletteMode::Colors221).unwrap();
         overlap
             .paint(
@@ -2831,20 +2487,20 @@ mod tests {
             )
             .unwrap();
         let before_overlap = overlap.codes().to_vec();
-        let moved = overlap
-            .move_region(1, 1, 2, 2, Some(1), Some(0), None, None)
+        let copied = overlap
+            .copy_region(1, 1, 2, 2, Some(1), Some(0), None, None)
             .unwrap();
-        // Left column falls back to H2, right column turns red, and the shared
-        // column (2, 1)/(2, 2) already held red after the move: four changes.
-        assert_eq!(moved.written, 4, "{moved:?}");
-        assert!(moved.changed);
+        // The source stays and the shared column (2, 1)/(2, 2) already holds
+        // red, so only the new right column turns red: two changes.
+        assert_eq!(copied.written, 2, "{copied:?}");
+        assert!(copied.changed);
         let changed_cells = overlap
             .codes()
             .iter()
             .zip(before_overlap.iter())
             .filter(|(after, before)| after != before)
             .count();
-        assert_eq!(moved.written, changed_cells);
+        assert_eq!(copied.written, changed_cells);
     }
 
     #[test]
@@ -2875,7 +2531,13 @@ mod tests {
         assert_eq!(canvas.undo_len(), undo);
 
         let mut uniform = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
-        assert_eq!(uniform.fill_background("H2").unwrap(), 0);
+        assert_eq!(
+            uniform
+                .replace_color("H2", "雪白", None, None, None, None)
+                .unwrap()
+                .written,
+            0
+        );
         assert_eq!(uniform.undo_len(), 0);
 
         canvas.undo(4).unwrap();
@@ -3285,48 +2947,6 @@ mod tests {
         assert_eq!(canvas.redo_len(), 0);
     }
 
-    /// #48: the remembered background color survives `replace_color`, even when
-    /// `from` is exactly that bead, and an undo restores cells without ever
-    /// touching it. Only `create_canvas` and `fill_background` write it.
-    #[test]
-    fn replace_color_never_changes_the_remembered_background() {
-        let mut canvas = Canvas::new(2, 2, PaletteMode::Colors24).unwrap();
-        canvas
-            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
-            .unwrap();
-        assert_eq!(canvas.background_code(), Some("H2"));
-
-        // `from` is exactly the remembered background bead.
-        assert_eq!(
-            canvas
-                .replace_color("H2", "中国红", None, None, None, None)
-                .unwrap()
-                .written,
-            3
-        );
-        assert_eq!(canvas.background_code(), Some("H2"));
-        assert_eq!(canvas.background_label(), "雪白（H2）");
-        let codes = canvas.codes();
-        assert_eq!(codes[0], Some("H7"));
-        assert!(codes[1..].iter().all(|code| *code == Some("F5")));
-
-        canvas.undo(1).unwrap();
-        assert_eq!(canvas.background_code(), Some("H2"));
-        assert_eq!(canvas.codes()[1], Some("H2"));
-
-        // An empty canvas keeps "no background" as well.
-        let mut empty = Canvas::new_empty(2, 1, PaletteMode::Colors24).unwrap();
-        assert_eq!(
-            empty
-                .replace_color("-", "纯黑", None, None, None, None)
-                .unwrap()
-                .written,
-            2
-        );
-        assert_eq!(empty.background_code(), None);
-        assert_eq!(empty.background_label(), "空格");
-    }
-
     /// #48: `replace_color` joins `draw_batch`'s single undo step: replaces and
     /// other writes collapse into one step, a batch whose replace changes
     /// nothing commits no step, and an aborted batch rolls its replace back
@@ -3462,575 +3082,6 @@ mod tests {
         );
         canvas.abort_batch();
         assert_eq!(canvas.codes(), &before[..]);
-        assert_eq!(canvas.undo_len(), undo_before);
-    }
-
-    /// #49: `flip_region` mirrors the inclusive rectangle in place on both
-    /// axes — odd and even widths and heights alike — moving empty cells and
-    /// white beads along with colored beads, and counting exactly the cells
-    /// whose bead value changed.
-    #[test]
-    fn flip_region_mirrors_odd_and_even_regions_on_both_axes() {
-        // Even width: the whole 4×1 row reverses and every cell changes.
-        let mut canvas = Canvas::new(4, 1, PaletteMode::Colors24).unwrap();
-        canvas
-            .paint(
-                &[
-                    stamp(0, 0, "正红"),
-                    stamp(1, 0, "纯黑"),
-                    stamp(2, 0, "明黄"),
-                    stamp(3, 0, "湖蓝"),
-                ],
-                BrushSize::One,
-            )
-            .unwrap();
-        let undo_before = canvas.undo_len();
-
-        let outcome = canvas.flip_region(0, 0, 3, 0, "horizontal").unwrap();
-        assert_eq!(outcome.written, 4);
-        assert_eq!(
-            (outcome.x0, outcome.y0, outcome.x1, outcome.y1),
-            (0, 0, 3, 0)
-        );
-        assert_eq!(
-            canvas.codes(),
-            &[Some("C4"), Some("A4"), Some("H7"), Some("F2")][..]
-        );
-        assert_eq!(canvas.undo_len(), undo_before + 1);
-
-        // Mirroring back restores the row cell by cell, as one more step.
-        let outcome = canvas.flip_region(0, 0, 3, 0, "horizontal").unwrap();
-        assert_eq!(outcome.written, 4);
-        assert_eq!(
-            canvas.codes(),
-            &[Some("F2"), Some("H7"), Some("A4"), Some("C4")][..]
-        );
-        assert_eq!(canvas.undo_len(), undo_before + 2);
-        canvas.undo(2).unwrap();
-        assert_eq!(
-            canvas.codes(),
-            &[Some("F2"), Some("H7"), Some("A4"), Some("C4")][..]
-        );
-
-        // Odd width: columns 0 and 2 swap per row while the middle column
-        // stays put; the empty cell and the H2 white bead move with the rest.
-        let mut odd = Canvas::new(3, 2, PaletteMode::Colors24).unwrap();
-        odd.paint(
-            &[
-                stamp(0, 0, "正红"),
-                stamp(1, 0, "纯黑"),
-                stamp(2, 0, "明黄"),
-                stamp(0, 1, "-"),
-                stamp(1, 1, "湖蓝"),
-                stamp(2, 1, "H2"),
-            ],
-            BrushSize::One,
-        )
-        .unwrap();
-        let outcome = odd.flip_region(0, 0, 2, 1, "horizontal").unwrap();
-        assert_eq!(outcome.written, 4);
-        assert_eq!(
-            odd.codes(),
-            &[
-                Some("A4"),
-                Some("H7"),
-                Some("F2"),
-                Some("H2"),
-                Some("C4"),
-                None,
-            ][..]
-        );
-
-        // Even height: both rows swap on a vertical flip.
-        let mut even = Canvas::new(2, 2, PaletteMode::Colors24).unwrap();
-        even.paint(
-            &[stamp(0, 0, "正红"), stamp(1, 0, "纯黑"), stamp(0, 1, "-")],
-            BrushSize::One,
-        )
-        .unwrap();
-        let outcome = even.flip_region(0, 0, 1, 1, "vertical").unwrap();
-        assert_eq!(outcome.written, 4);
-        assert_eq!(
-            even.codes(),
-            &[None, Some("H2"), Some("F2"), Some("H7")][..]
-        );
-
-        // Odd height: rows 0 and 2 swap while the middle row stays put.
-        let mut tall = Canvas::new(2, 3, PaletteMode::Colors24).unwrap();
-        tall.paint(
-            &[
-                stamp(0, 0, "正红"),
-                stamp(1, 0, "纯黑"),
-                stamp(0, 1, "明黄"),
-                stamp(1, 1, "湖蓝"),
-                stamp(0, 2, "-"),
-                stamp(1, 2, "H2"),
-            ],
-            BrushSize::One,
-        )
-        .unwrap();
-        let outcome = tall.flip_region(0, 0, 1, 2, "vertical").unwrap();
-        assert_eq!(outcome.written, 4);
-        assert_eq!(
-            tall.codes(),
-            &[
-                None,
-                Some("H2"),
-                Some("A4"),
-                Some("C4"),
-                Some("F2"),
-                Some("H7"),
-            ][..]
-        );
-    }
-
-    /// #49: reversed endpoints are normalized exactly like the transplant
-    /// tools, while an endpoint outside the canvas or an axis that is neither
-    /// `horizontal` nor `vertical` rejects the whole call: no cell is written
-    /// and no undo step is recorded. The axis spelling tolerates surrounding
-    /// whitespace and case.
-    #[test]
-    fn flip_region_normalizes_reversed_endpoints_and_rejects_bad_input() {
-        let mut canvas = Canvas::new(3, 2, PaletteMode::Colors24).unwrap();
-        canvas
-            .paint(
-                &[
-                    stamp(0, 0, "正红"),
-                    stamp(2, 0, "明黄"),
-                    stamp(0, 1, "-"),
-                    stamp(2, 1, "H2"),
-                ],
-                BrushSize::One,
-            )
-            .unwrap();
-        let undo_before = canvas.undo_len();
-
-        // The reversed call flips the same normalized rectangle, cell for cell.
-        let outcome = canvas.flip_region(2, 1, 0, 0, "  Horizontal  ").unwrap();
-        assert_eq!(outcome.written, 4);
-        assert_eq!(
-            (outcome.x0, outcome.y0, outcome.x1, outcome.y1),
-            (0, 0, 2, 1)
-        );
-        assert_eq!(
-            canvas.codes(),
-            &[
-                Some("A4"),
-                Some("H2"),
-                Some("F2"),
-                Some("H2"),
-                Some("H2"),
-                None
-            ][..]
-        );
-        assert_eq!(canvas.undo_len(), undo_before + 1);
-        canvas.undo(1).unwrap();
-        let before = canvas.codes().to_vec();
-        // The undo above left one replayable redo step behind.
-        let redo_before = canvas.redo_len();
-
-        // Every endpoint must lie on the canvas, reversed or not.
-        for (x0, y0, x1, y1) in [(3, 0, 0, 0), (0, 2, 1, 1), (0, 0, 9, 9), (2, 1, 3, 2)] {
-            let err = canvas.flip_region(x0, y0, x1, y1, "vertical").unwrap_err();
-            assert!(matches!(err, CanvasError::OutOfBounds { .. }), "{err}");
-        }
-        // An unknown axis rejects the whole call even when the region is 1×1
-        // and the flip would change nothing.
-        for axis in ["", "  ", "diagonal", "horizontal2", "左右", "x"] {
-            let err = canvas.flip_region(0, 0, 0, 0, axis).unwrap_err();
-            assert!(
-                matches!(err, CanvasError::InvalidOp { .. }),
-                "{axis}: {err}"
-            );
-            let message = err.to_string();
-            assert!(message.contains("horizontal"), "{message}");
-            assert!(message.contains("vertical"), "{message}");
-        }
-        assert_eq!(canvas.codes(), &before[..]);
-        assert_eq!(canvas.undo_len(), undo_before);
-        // The rejects dropped nothing: the redo step from the undo is still there.
-        assert_eq!(canvas.redo_len(), redo_before);
-    }
-
-    /// #49: a flip that leaves the region identical to itself — an already
-    /// mirrored region, a 1×1 region, or a region one cell wide on `horizontal`
-    /// (one cell tall on `vertical`) — writes nothing: no undo step is recorded
-    /// and the redo stack keeps its replayable step, while an effective flip
-    /// records one step through the shared commit entry and drops it.
-    #[test]
-    fn flip_region_zero_change_keeps_undo_and_redo_but_an_effective_flip_clears_redo() {
-        let mut canvas = Canvas::new(5, 3, PaletteMode::Colors24).unwrap();
-        canvas
-            .paint(
-                &[
-                    stamp(0, 0, "正红"),
-                    stamp(1, 0, "纯黑"),
-                    stamp(2, 0, "正红"),
-                ],
-                BrushSize::One,
-            )
-            .unwrap();
-        canvas
-            .paint(&[stamp(1, 2, "明黄")], BrushSize::One)
-            .unwrap();
-        canvas.undo(1).unwrap();
-        assert_eq!(canvas.redo_len(), 1);
-        let before = canvas.codes().to_vec();
-        let undo_before = canvas.undo_len();
-
-        // A symmetric region already mirrors into itself.
-        assert_eq!(
-            canvas
-                .flip_region(0, 0, 2, 0, "horizontal")
-                .unwrap()
-                .written,
-            0
-        );
-        // 1×1 regions map to themselves on both axes.
-        assert_eq!(
-            canvas
-                .flip_region(1, 1, 1, 1, "horizontal")
-                .unwrap()
-                .written,
-            0
-        );
-        assert_eq!(
-            canvas.flip_region(1, 1, 1, 1, "vertical").unwrap().written,
-            0
-        );
-        // A one-cell-wide column has no pair to swap on `horizontal`, and a
-        // one-cell-tall row none on `vertical`.
-        assert_eq!(
-            canvas
-                .flip_region(2, 0, 2, 2, "horizontal")
-                .unwrap()
-                .written,
-            0
-        );
-        assert_eq!(
-            canvas.flip_region(0, 1, 4, 1, "vertical").unwrap().written,
-            0
-        );
-        assert_eq!(canvas.codes(), &before[..]);
-        assert_eq!(canvas.undo_len(), undo_before);
-        assert_eq!(canvas.redo_len(), 1);
-
-        // The kept redo step is still replayable ...
-        canvas.redo(1).unwrap();
-        assert_eq!(canvas.codes()[11], Some("A4"));
-        canvas.undo(1).unwrap();
-        assert_eq!(canvas.redo_len(), 1);
-
-        // ... while an effective flip records one step and drops it.
-        let outcome = canvas.flip_region(0, 0, 1, 0, "horizontal").unwrap();
-        assert_eq!(outcome.written, 2);
-        assert_eq!(canvas.codes()[0], Some("H7"));
-        assert_eq!(canvas.codes()[1], Some("F2"));
-        assert_eq!(canvas.undo_len(), undo_before + 1);
-        assert_eq!(canvas.redo_len(), 0);
-        canvas.undo(1).unwrap();
-        assert_eq!(canvas.codes(), &before[..]);
-    }
-
-    /// #49: the remembered background color survives `flip_region`, whatever
-    /// the region holds — colored beads, white beads or empty cells — and an
-    /// undo restores the cells without ever touching it.
-    #[test]
-    fn flip_region_never_changes_the_remembered_background() {
-        let mut canvas = Canvas::new(2, 2, PaletteMode::Colors24).unwrap();
-        canvas.fill_background("中国红").unwrap();
-        canvas
-            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
-            .unwrap();
-        assert_eq!(canvas.background_code(), Some("F5"));
-
-        let outcome = canvas.flip_region(0, 0, 1, 1, "horizontal").unwrap();
-        assert_eq!(outcome.written, 2);
-        assert_eq!(canvas.background_code(), Some("F5"));
-        assert_eq!(canvas.background_label(), "中国红（F5）");
-        canvas.undo(1).unwrap();
-        assert_eq!(canvas.background_code(), Some("F5"));
-        assert_eq!(canvas.codes()[0], Some("H7"));
-
-        // An empty canvas keeps "no background" as well.
-        let mut empty = Canvas::new_empty(2, 2, PaletteMode::Colors24).unwrap();
-        empty
-            .paint(&[stamp(0, 0, "纯黑"), stamp(1, 1, "明黄")], BrushSize::One)
-            .unwrap();
-        assert_eq!(
-            empty.flip_region(0, 0, 1, 1, "vertical").unwrap().written,
-            4
-        );
-        assert_eq!(empty.background_code(), None);
-        assert_eq!(empty.background_label(), "空格");
-    }
-
-    /// #49: `flip_region` joins `draw_batch`'s single undo step: flips and
-    /// other writes collapse into one step, a batch whose flips change nothing
-    /// commits no step, an aborted batch rolls its flip back with everything
-    /// else, and a failed flip inside a batch rejects every write of it.
-    #[test]
-    fn flip_region_joins_the_batch_undo_step() {
-        let mut canvas = Canvas::new(4, 2, PaletteMode::Colors24).unwrap();
-        canvas
-            .paint(&[stamp(0, 0, "正红"), stamp(3, 1, "湖蓝")], BrushSize::One)
-            .unwrap();
-        let before = canvas.codes().to_vec();
-        let undo_before = canvas.undo_len();
-
-        canvas.begin_batch();
-        assert_eq!(
-            canvas
-                .flip_region(0, 0, 1, 0, "horizontal")
-                .unwrap()
-                .written,
-            2
-        );
-        canvas
-            .paint(&[stamp(3, 0, "明黄")], BrushSize::One)
-            .unwrap();
-        // A zero-change flip still rides along inside the batch.
-        assert_eq!(
-            canvas.flip_region(0, 1, 1, 1, "vertical").unwrap().written,
-            0
-        );
-        canvas.end_batch();
-        assert_eq!(canvas.undo_len(), undo_before + 1);
-        assert_eq!(canvas.codes()[0], Some("H2"));
-        assert_eq!(canvas.codes()[1], Some("F2"));
-        assert_eq!(canvas.codes()[3], Some("A4"));
-
-        canvas.undo(1).unwrap();
-        assert_eq!(canvas.codes(), &before[..]);
-
-        // A batch whose flips change nothing commits no step.
-        canvas.begin_batch();
-        assert_eq!(
-            canvas
-                .flip_region(1, 0, 2, 0, "horizontal")
-                .unwrap()
-                .written,
-            0
-        );
-        canvas.end_batch();
-        assert_eq!(canvas.undo_len(), undo_before);
-
-        // An aborted batch rolls the flip back with everything else.
-        canvas.begin_batch();
-        assert_eq!(
-            canvas
-                .flip_region(0, 0, 1, 0, "horizontal")
-                .unwrap()
-                .written,
-            2
-        );
-        canvas.abort_batch();
-        assert_eq!(canvas.codes(), &before[..]);
-        assert_eq!(canvas.undo_len(), undo_before);
-
-        // Inside a batch a failed flip rejects every write of the batch.
-        canvas.begin_batch();
-        canvas
-            .paint(&[stamp(2, 1, "纯黑")], BrushSize::One)
-            .unwrap();
-        assert!(canvas.flip_region(0, 0, 9, 9, "horizontal").is_err());
-        assert!(canvas.flip_region(0, 0, 1, 1, "diagonal").is_err());
-        canvas.abort_batch();
-        assert_eq!(canvas.codes(), &before[..]);
-        assert_eq!(canvas.undo_len(), undo_before);
-    }
-
-    #[test]
-    fn fill_background_overwrites_every_cell_and_undoes_once() {
-        for mode in [
-            PaletteMode::Colors24,
-            PaletteMode::Colors144,
-            PaletteMode::Colors221,
-        ] {
-            let mut canvas = Canvas::new(4, 3, mode).unwrap();
-            assert_eq!(canvas.background_code(), Some("H2"));
-            assert_eq!(canvas.background_label(), "雪白（H2）");
-            canvas
-                .paint(
-                    &[stamp(0, 0, "纯黑"), stamp(1, 0, "正红"), stamp(2, 1, "H2")],
-                    BrushSize::One,
-                )
-                .unwrap();
-            assert_eq!(canvas.background_code(), Some("H2"));
-            let before_codes = canvas.codes().to_vec();
-            let before_pixels = rgbs(&canvas);
-            let undo_before = canvas.undo_len();
-
-            let err = canvas.fill_background("彩虹").unwrap_err();
-            assert!(matches!(err, CanvasError::UnknownColor { .. }));
-            // `-` clears a region in flood_fill; it is not a background color.
-            assert!(canvas.fill_background("-").is_err());
-            assert!(canvas.fill_background("  ").is_err());
-            if mode == PaletteMode::Colors24 {
-                assert!(canvas.fill_background("淡鹅黄").is_err());
-                assert!(canvas.fill_background("A1").is_err());
-            }
-            assert_eq!(canvas.codes(), &before_codes[..]);
-            assert_eq!(rgbs(&canvas), before_pixels);
-            assert_eq!(canvas.undo_len(), undo_before);
-            assert_eq!(canvas.background_code(), Some("H2"));
-
-            let red = palette::resolve_color(mode, "正红").unwrap();
-            let area = (canvas.width() * canvas.height()) as usize;
-            // One cell is already 正红; the rest, including white beads, change.
-            assert_eq!(canvas.fill_background("  f2 ").unwrap(), area - 1);
-            assert!(canvas.codes().iter().all(|code| *code == Some(red.code)));
-            assert!(rgbs(&canvas).iter().all(|rgb| *rgb == red.rgb));
-            assert_eq!(canvas.background_code(), Some("F2"));
-            assert_eq!(canvas.background_label(), "正红（F2）");
-            assert_eq!(canvas.undo_len(), undo_before + 1);
-            assert_eq!(
-                crate::pattern::counts(&canvas.frame()).get("F2"),
-                Some(&area)
-            );
-
-            assert_eq!(canvas.fill_background("正红").unwrap(), 0);
-            assert_eq!(canvas.fill_background("F2").unwrap(), 0);
-            assert_eq!(canvas.undo_len(), undo_before + 1);
-            assert_eq!(canvas.background_code(), Some("F2"));
-
-            canvas.undo(1).unwrap();
-            assert_eq!(canvas.codes(), &before_codes[..]);
-            assert_eq!(rgbs(&canvas), before_pixels);
-            assert_eq!(canvas.background_code(), Some("H2"));
-            assert_eq!(canvas.undo_len(), undo_before);
-
-            let mut empty = Canvas::new_empty(3, 2, mode).unwrap();
-            assert!(empty.codes().iter().all(Option::is_none));
-            assert_eq!(empty.background_code(), None);
-            assert_eq!(empty.background_label(), "空格");
-            let white = palette::resolve_color(mode, "H2").unwrap();
-            assert_eq!(empty.fill_background("雪白").unwrap(), 6);
-            assert!(empty.codes().iter().all(|code| *code == Some("H2")));
-            assert_eq!(empty.background_code(), Some("H2"));
-            assert!(rgbs(&empty).iter().all(|rgb| *rgb == white.rgb));
-            let png = image::load_from_memory(&empty.encode_png_8x().unwrap())
-                .unwrap()
-                .to_rgba8();
-            assert_eq!((png.width(), png.height()), (24, 16));
-            assert!(
-                png.pixels()
-                    .all(|pixel| pixel.0[3] == 255 && white.rgb == pixel.0[..3])
-            );
-            assert_eq!(empty.undo_len(), 1);
-            empty.undo(1).unwrap();
-            assert!(empty.codes().iter().all(Option::is_none));
-            assert_eq!(empty.background_code(), None);
-            let cleared = image::load_from_memory(&empty.encode_png_8x().unwrap())
-                .unwrap()
-                .to_rgba8();
-            assert!(cleared.pixels().all(|pixel| pixel.0[3] == 0));
-
-            let mut white_canvas = Canvas::new(2, 2, mode).unwrap();
-            assert_eq!(white_canvas.fill_background("h2").unwrap(), 0);
-            assert_eq!(white_canvas.undo_len(), 0);
-            assert_eq!(white_canvas.background_code(), Some("H2"));
-            assert_eq!(white_canvas.fill_background("中国红").unwrap(), 4);
-            assert!(white_canvas.codes().iter().all(|code| *code == Some("F5")));
-            assert_eq!(white_canvas.background_code(), Some("F5"));
-
-            let mut batched = Canvas::new(2, 2, mode).unwrap();
-            batched
-                .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
-                .unwrap();
-            let prior = batched.codes().to_vec();
-            batched.begin_batch();
-            assert!(batched.fill_background("nope").is_err());
-            batched.end_batch();
-            assert_eq!(batched.codes(), &prior[..]);
-            assert_eq!(batched.background_code(), Some("H2"));
-            assert_eq!(batched.undo_len(), 1);
-
-            batched.begin_batch();
-            assert_eq!(batched.fill_background("明黄").unwrap(), 4);
-            assert_eq!(batched.background_code(), Some("A4"));
-            batched
-                .paint(&[stamp(1, 1, "纯黑")], BrushSize::One)
-                .unwrap();
-            batched.end_batch();
-            assert_eq!(batched.undo_len(), 2);
-            assert_eq!(
-                batched
-                    .codes()
-                    .iter()
-                    .filter(|code| **code == Some("A4"))
-                    .count(),
-                3
-            );
-            assert_eq!(batched.codes()[3], Some("H7"));
-            batched.undo(1).unwrap();
-            assert_eq!(batched.codes(), &prior[..]);
-            assert_eq!(batched.background_code(), Some("H2"));
-        }
-    }
-
-    #[test]
-    fn background_color_is_remembered_and_updated_by_refill() {
-        let mode = PaletteMode::Colors24;
-        let err = Canvas::new_with_color(0, 4, mode, "正红").unwrap_err();
-        assert!(matches!(err, CanvasError::InvalidSize { .. }));
-        let err = Canvas::new_with_color(2, 2, mode, "淡鹅黄").unwrap_err();
-        assert!(matches!(err, CanvasError::UnknownColor { .. }));
-        assert!(Canvas::new_with_color(2, 2, mode, "-").is_err());
-
-        let mut canvas = Canvas::new_with_color(2, 2, mode, "  正红 ").unwrap();
-        assert_eq!(canvas.undo_len(), 0);
-        assert_eq!(canvas.background_code(), Some("F2"));
-        assert!(canvas.codes().iter().all(|code| *code == Some("F2")));
-        assert!(rgbs(&canvas).iter().all(|rgb| *rgb == [0xFC, 0x3D, 0x46]));
-        // Painting does not retarget the remembered background.
-        canvas
-            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
-            .unwrap();
-        assert_eq!(canvas.background_code(), Some("F2"));
-
-        // Every cell is already 中国红 only after a full overwrite. First paint the
-        // remaining cells the same color without fill_background, then refill.
-        canvas
-            .paint(
-                &[
-                    stamp(1, 0, "中国红"),
-                    stamp(0, 1, "中国红"),
-                    stamp(1, 1, "中国红"),
-                    stamp(0, 0, "中国红"),
-                ],
-                BrushSize::One,
-            )
-            .unwrap();
-        assert!(canvas.codes().iter().all(|code| *code == Some("F5")));
-        assert_eq!(canvas.background_code(), Some("F2"));
-        let undo_before = canvas.undo_len();
-        assert_eq!(canvas.fill_background("F5").unwrap(), 0);
-        assert_eq!(canvas.background_code(), Some("F5"));
-        assert_eq!(canvas.undo_len(), undo_before + 1);
-        canvas.undo(1).unwrap();
-        assert_eq!(canvas.background_code(), Some("F2"));
-        assert!(canvas.codes().iter().all(|code| *code == Some("F5")));
-
-        canvas.begin_batch();
-        assert_eq!(canvas.fill_background("纯黑").unwrap(), 4);
-        assert_eq!(canvas.background_code(), Some("H7"));
-        canvas.end_batch();
-        assert_eq!(canvas.undo_len(), undo_before + 1);
-        canvas.undo(1).unwrap();
-        assert_eq!(canvas.background_code(), Some("F2"));
-        assert!(canvas.codes().iter().all(|code| *code == Some("F5")));
-
-        // Cells already match the new color, so only the remembered color changes,
-        // and a batch still records that as one undo step.
-        canvas.begin_batch();
-        assert_eq!(canvas.fill_background("中国红").unwrap(), 0);
-        canvas.end_batch();
-        assert_eq!(canvas.background_code(), Some("F5"));
-        assert_eq!(canvas.undo_len(), undo_before + 1);
-        canvas.undo(1).unwrap();
-        assert_eq!(canvas.background_code(), Some("F2"));
-        assert!(canvas.codes().iter().all(|code| *code == Some("F5")));
         assert_eq!(canvas.undo_len(), undo_before);
     }
 
@@ -4984,149 +4035,6 @@ mod tests {
     }
 
     #[test]
-    fn move_region_writes_source_codes_at_dest_and_background_at_source() {
-        let mut canvas = Canvas::new_with_color(4, 2, PaletteMode::Colors24, "正红").unwrap();
-        assert_eq!(canvas.background_code(), Some("F2"));
-        canvas
-            .paint(&[stamp(0, 0, "纯黑"), stamp(1, 0, "明黄")], BrushSize::One)
-            .unwrap();
-        let undo_before = canvas.undo_len();
-        let outcome = canvas
-            .move_region(0, 0, 1, 0, Some(2), Some(0), None, None)
-            .unwrap();
-        assert!(outcome.changed);
-        assert_eq!(
-            (outcome.x0, outcome.y0, outcome.x1, outcome.y1),
-            (0, 0, 1, 0)
-        );
-        assert_eq!(
-            (outcome.nx0, outcome.ny0, outcome.nx1, outcome.ny1),
-            (2, 0, 3, 0)
-        );
-        // Codes, not RGB: source becomes the remembered background bead.
-        assert_eq!(cell(&canvas, 0, 0), Some("F2"));
-        assert_eq!(cell(&canvas, 1, 0), Some("F2"));
-        assert_eq!(cell(&canvas, 2, 0), Some("H7"));
-        assert_eq!(cell(&canvas, 3, 0), Some("A4"));
-        assert_eq!(cell(&canvas, 0, 1), Some("F2"));
-        assert_eq!(canvas.background_code(), Some("F2"));
-        assert_eq!(canvas.undo_len(), undo_before + 1);
-        canvas.undo(1).unwrap();
-        assert_eq!(cell(&canvas, 0, 0), Some("H7"));
-        assert_eq!(cell(&canvas, 1, 0), Some("A4"));
-        assert_eq!(cell(&canvas, 2, 0), Some("F2"));
-        assert_eq!(canvas.background_code(), Some("F2"));
-    }
-
-    #[test]
-    fn move_region_on_empty_background_leaves_spaces() {
-        let mut canvas = Canvas::new_empty(3, 1, PaletteMode::Colors24).unwrap();
-        assert_eq!(canvas.background_code(), None);
-        canvas
-            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
-            .unwrap();
-        canvas
-            .move_region(0, 0, 0, 0, Some(2), Some(0), None, None)
-            .unwrap();
-        assert_eq!(canvas.codes(), &[None, None, Some("H7")]);
-        assert_eq!(canvas.background_code(), None);
-        let png = image::load_from_memory(&canvas.encode_png_8x().unwrap())
-            .unwrap()
-            .to_rgba8();
-        assert_eq!((png.width(), png.height()), (24, 8));
-        assert_eq!(png.get_pixel(0, 0).0[3], 0);
-        assert_eq!(png.get_pixel(16, 0).0, [0, 0, 0, 255]);
-    }
-
-    #[test]
-    fn move_region_normalizes_reversed_endpoints() {
-        let mut forward = Canvas::new(4, 3, PaletteMode::Colors221).unwrap();
-        let mut reversed = Canvas::new(4, 3, PaletteMode::Colors221).unwrap();
-        for canvas in [&mut forward, &mut reversed] {
-            canvas
-                .paint(
-                    &[
-                        stamp(0, 0, "正红"),
-                        stamp(1, 0, "纯黑"),
-                        stamp(0, 1, "明黄"),
-                        stamp(1, 1, "-"),
-                    ],
-                    BrushSize::One,
-                )
-                .unwrap();
-        }
-        let by_delta = forward
-            .move_region(0, 0, 1, 1, Some(2), Some(1), None, None)
-            .unwrap();
-        let by_origin = reversed
-            .move_region(1, 1, 0, 0, None, None, Some(2), Some(1))
-            .unwrap();
-        assert_eq!(
-            (by_origin.x0, by_origin.y0, by_origin.x1, by_origin.y1),
-            (0, 0, 1, 1)
-        );
-        assert_eq!(
-            (by_origin.nx0, by_origin.ny0, by_origin.nx1, by_origin.ny1),
-            (by_delta.nx0, by_delta.ny0, by_delta.nx1, by_delta.ny1)
-        );
-        assert_eq!(forward.codes(), reversed.codes());
-        assert_eq!(cell(&forward, 0, 0), Some("H2"));
-        assert_eq!(cell(&forward, 1, 1), Some("H2"));
-        assert_eq!(cell(&forward, 2, 1), Some("F2"));
-        assert_eq!(cell(&forward, 3, 1), Some("H7"));
-        assert_eq!(cell(&forward, 2, 2), Some("A4"));
-        assert_eq!(cell(&forward, 3, 2), None);
-        assert_eq!(forward.background_code(), Some("H2"));
-    }
-
-    #[test]
-    fn move_region_overlap_reads_source_before_erasing() {
-        let mut canvas = Canvas::new(4, 1, PaletteMode::Colors24).unwrap();
-        canvas
-            .paint(
-                &[
-                    stamp(0, 0, "正红"),
-                    stamp(1, 0, "纯黑"),
-                    stamp(2, 0, "明黄"),
-                    stamp(3, 0, "碧绿"),
-                ],
-                BrushSize::One,
-            )
-            .unwrap();
-        canvas
-            .move_region(0, 0, 1, 0, Some(1), Some(0), None, None)
-            .unwrap();
-        // (2,0) is overwritten by the original (1,0), not by the erased cell.
-        // (3,0) sits outside the destination and stays put.
-        assert_eq!(
-            canvas.codes(),
-            &[Some("H2"), Some("F2"), Some("H7"), Some("B5")]
-        );
-
-        // A solid block shifted by one still clears the uncovered source cell.
-        let mut solid = Canvas::new(4, 1, PaletteMode::Colors24).unwrap();
-        solid
-            .paint(
-                &[
-                    stamp(0, 0, "正红"),
-                    stamp(1, 0, "正红"),
-                    stamp(2, 0, "正红"),
-                    stamp(3, 0, "正红"),
-                ],
-                BrushSize::One,
-            )
-            .unwrap();
-        assert_eq!(solid.background_code(), Some("H2"));
-        solid
-            .move_region(0, 0, 2, 0, Some(1), Some(0), None, None)
-            .unwrap();
-        assert_eq!(
-            solid.codes(),
-            &[Some("H2"), Some("F2"), Some("F2"), Some("F2")]
-        );
-    }
-
-    #[test]
     fn region_transplant_rejects_out_of_bounds_without_undo() {
         let mut canvas = Canvas::new(4, 3, PaletteMode::Colors144).unwrap();
         canvas
@@ -5134,15 +4042,14 @@ mod tests {
             .unwrap();
         let codes = canvas.codes().to_vec();
         let undo = canvas.undo_len();
-        let background = canvas.background_code();
 
         let err = canvas
-            .move_region(0, 0, 4, 0, Some(0), Some(0), None, None)
+            .copy_region(0, 0, 4, 0, Some(0), Some(0), None, None)
             .unwrap_err();
         assert_eq!(err.to_string(), "坐标越界：(4, 0) 不在 0..4 x 0..3 范围内");
 
         let err = canvas
-            .move_region(0, 0, 1, 0, Some(3), Some(0), None, None)
+            .copy_region(0, 0, 1, 0, Some(3), Some(0), None, None)
             .unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -5157,7 +4064,7 @@ mod tests {
         );
         assert!(
             canvas
-                .move_region(0, 0, 0, 0, Some(i32::MIN), Some(i32::MAX), None, None)
+                .copy_region(0, 0, 0, 0, Some(i32::MIN), Some(i32::MAX), None, None)
                 .is_err()
         );
         assert!(
@@ -5169,14 +4076,13 @@ mod tests {
         canvas.begin_batch();
         assert!(
             canvas
-                .move_region(0, 0, 9, 0, Some(1), Some(0), None, None)
+                .copy_region(0, 0, 9, 0, Some(1), Some(0), None, None)
                 .is_err()
         );
         canvas.end_batch();
 
         assert_eq!(canvas.codes(), &codes[..]);
         assert_eq!(canvas.undo_len(), undo);
-        assert_eq!(canvas.background_code(), background);
     }
 
     #[test]
@@ -5184,22 +4090,22 @@ mod tests {
         let mut canvas = Canvas::new(4, 2, PaletteMode::Colors24).unwrap();
         let codes = canvas.codes().to_vec();
         let same_place = canvas
-            .move_region(0, 0, 1, 1, Some(0), Some(0), None, None)
+            .copy_region(0, 0, 1, 1, Some(0), Some(0), None, None)
             .unwrap();
         assert!(!same_place.changed);
         assert_eq!(same_place.written, 0);
         assert_eq!(canvas.undo_len(), 0);
-        let onto_background = canvas
+        let onto_matching = canvas
             .copy_region(0, 0, 1, 0, Some(2), Some(0), None, None)
             .unwrap();
-        assert!(!onto_background.changed);
+        assert!(!onto_matching.changed);
         assert_eq!(canvas.codes(), &codes[..]);
         assert_eq!(canvas.undo_len(), 0);
 
         let mut empty = Canvas::new_empty(4, 2, PaletteMode::Colors221).unwrap();
         assert!(
             !empty
-                .move_region(0, 0, 1, 0, Some(2), Some(1), None, None)
+                .copy_region(0, 0, 1, 0, Some(2), Some(1), None, None)
                 .unwrap()
                 .changed
         );
@@ -5208,12 +4114,11 @@ mod tests {
 
         let mut red = Canvas::new_with_color(4, 2, PaletteMode::Colors24, "正红").unwrap();
         assert!(
-            !red.move_region(0, 0, 1, 0, None, None, Some(2), Some(0))
+            !red.copy_region(0, 0, 1, 0, None, None, Some(2), Some(0))
                 .unwrap()
                 .changed
         );
         assert_eq!(red.undo_len(), 0);
-        assert_eq!(red.background_code(), Some("F2"));
         assert!(red.codes().iter().all(|code| *code == Some("F2")));
 
         canvas
@@ -5222,7 +4127,7 @@ mod tests {
         let undo = canvas.undo_len();
         assert!(
             !canvas
-                .move_region(0, 0, 0, 0, Some(0), Some(0), None, None)
+                .copy_region(0, 0, 0, 0, Some(0), Some(0), None, None)
                 .unwrap()
                 .changed
         );
@@ -5232,7 +4137,7 @@ mod tests {
         canvas.begin_batch();
         assert!(
             !canvas
-                .move_region(1, 0, 1, 0, Some(0), Some(0), None, None)
+                .copy_region(1, 0, 1, 0, Some(0), Some(0), None, None)
                 .unwrap()
                 .changed
         );
@@ -5254,7 +4159,6 @@ mod tests {
             canvas.codes(),
             &[Some("F2"), Some("H7"), Some("F2"), Some("H7")]
         );
-        assert_eq!(canvas.background_code(), Some("H2"));
         assert_eq!(canvas.undo_len(), 2);
         canvas.undo(1).unwrap();
         assert_eq!(
@@ -5270,7 +4174,6 @@ mod tests {
             .copy_region(0, 0, 1, 0, None, None, Some(2), Some(0))
             .unwrap();
         assert_eq!(empty_source.codes(), &[None, None, None, None]);
-        assert_eq!(empty_source.background_code(), None);
         assert_eq!(empty_source.undo_len(), 2);
     }
 
@@ -5405,10 +4308,9 @@ mod tests {
     }
 
     /// #50: `inspect` reports the canvas summary as observed state — size,
-    /// locked palette, remembered background label, remaining undo/redo steps,
-    /// used colors, total beads and per-code counts in locked-palette order
-    /// (H7 before F5 before B5 here, not alphabetical) — and reading it changes
-    /// nothing.
+    /// locked palette, remaining undo/redo steps, used colors, total beads and
+    /// per-code counts in locked-palette order (H7 before F5 before B5 here,
+    /// not alphabetical) — and reading it changes nothing.
     #[test]
     fn inspect_reports_summary_counts_in_palette_order() {
         let mut canvas = Canvas::new_empty(4, 3, PaletteMode::Colors24).unwrap();
@@ -5448,7 +4350,6 @@ mod tests {
         let report = canvas.inspect(None, None, None, None).unwrap();
         assert_eq!((report.width, report.height), (4, 3));
         assert_eq!(report.mode, PaletteMode::Colors24);
-        assert_eq!(report.background, "空格");
         assert_eq!(report.undo_steps, 2);
         assert_eq!(report.redo_steps, 0);
         assert_eq!(report.used_colors, 3);
@@ -5456,15 +4357,14 @@ mod tests {
         assert_eq!(report.counts, [("H7", 2), ("F5", 1), ("B5", 1)]);
         assert!(report.region.is_none());
         assert_eq!(canvas.codes(), before);
-        assert_eq!(canvas.background_label(), "空格");
         assert_eq!(canvas.undo_len(), 2);
         assert_eq!(canvas.redo_len(), 0);
     }
 
     /// #50: the reported undo/redo steps follow the history without touching
-    /// it, and a bead background is reported with its name and code.
+    /// it, and the counts describe the creation fill as plain cells.
     #[test]
-    fn inspect_reports_undo_redo_steps_and_the_background_label() {
+    fn inspect_reports_undo_redo_steps() {
         let mut canvas = Canvas::new_with_color(3, 2, PaletteMode::Colors24, "明黄").unwrap();
         canvas
             .paint(
@@ -5478,7 +4378,6 @@ mod tests {
             .unwrap();
         canvas.undo(1).unwrap();
         let report = canvas.inspect(None, None, None, None).unwrap();
-        assert_eq!(report.background, "明黄（A4）");
         assert_eq!(report.undo_steps, 0);
         assert_eq!(report.redo_steps, 1);
         assert_eq!(report.used_colors, 1);

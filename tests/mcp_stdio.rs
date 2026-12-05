@@ -1244,7 +1244,7 @@ fn stdio_large_multi_code_pattern_exports_stay_within_the_cap() {
         json!({"name":"create_canvas","arguments":{"width":128,"height":128,"palette":"221"}}),
     );
     // 48 distinct canonical codes as 2px-wide full-height stripes; the columns
-    // they do not cover stay on the H2 background bead (49 codes total).
+    // they do not cover stay on the H2 white bead (49 codes total).
     let codes: Vec<String> = (1..=26)
         .map(|n| format!("A{n}"))
         .chain((1..=22).map(|n| format!("B{n}")))
@@ -2701,8 +2701,8 @@ fn stdio_replace_color_rewrites_whole_canvas_regions_and_empty_cells() {
     assert_eq!(cell(&region_img, 6, 6), [0, 0, 0]);
     assert_eq!(cell(&region_img, 7, 7), [0x41, 0xCC, 0xFF]);
 
-    // A one-cell replace of exactly the remembered background bead changes
-    // only that cell.
+    // A one-cell replace of exactly the white bead the sheet was filled with
+    // changes only that cell.
     let background_replace = process.request(
         9,
         "tools/call",
