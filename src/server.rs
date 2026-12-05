@@ -2705,6 +2705,106 @@ mod tests {
         );
     }
 
+    /// #61 (T6): batch pre-validation covers every error category of the
+    /// drawing contract — geometry and `pixels` coordinate ranges, color
+    /// parsing, the brush enum, `curve` point counts on both bounds,
+    /// `flood_fill` seeds, `copy_region` addressing and source regions,
+    /// `replace_color` exclusions and map conflicts, `pixels` syntax, and the
+    /// whole-batch `pixels` budget — each named with its 1-based step and its
+    /// concrete reason.
+    #[tokio::test]
+    async fn prevalidation_names_every_error_category_with_its_step_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                ops: None,
+                preview: Some(PreviewMode::None),
+                width: 8,
+                height: 8,
+                palette: Some("24".into()),
+                background: Background::White,
+                background_color: None,
+            }))
+            .await
+            .unwrap();
+        let assert_line = |text: &str, step: usize, op: &str, reason: &str| {
+            let line = format!("- 第 {step} 步（{op}）：");
+            let at = text
+                .find(&line)
+                .unwrap_or_else(|| panic!("{line} missing from {text}"));
+            assert!(text[at..].contains(reason), "{reason} missing from {text}");
+        };
+        let run = |ops: Vec<DrawOp>| {
+            let server = server.clone();
+            async move {
+                server
+                    .draw_batch(Parameters(DrawBatchRequest {
+                        preview: Some(PreviewMode::None),
+                        ops,
+                    }))
+                    .await
+                    .unwrap()
+            }
+        };
+        let ops = |steps: Vec<serde_json::Value>| -> Vec<DrawOp> {
+            serde_json::from_value(serde_json::Value::Array(steps)).expect("typed op fixtures")
+        };
+
+        let too_many_points: Vec<serde_json::Value> =
+            (0..1025).map(|i| serde_json::json!([i % 8, i / 8 % 8])).collect();
+        let geometry_and_colors = run(ops(vec![
+            serde_json::json!({"type":"line","x0":400,"y0":0,"x1":1,"y1":1,"color":"H7"}),
+            serde_json::json!({"type":"pixels","pixels":"0 400 F2"}),
+            serde_json::json!({"type":"rect","x0":0,"y0":0,"x1":1,"y1":1,"color":"彩虹","fill":true}),
+            serde_json::json!({"type":"line","x0":0,"y0":0,"x1":1,"y1":1,"color":"H7","brush":3}),
+            serde_json::json!({"type":"curve","points":[[0,0]],"color":"H7"}),
+            serde_json::json!({"type":"curve","points":too_many_points,"color":"H7"}),
+        ]))
+        .await;
+        assert_eq!(geometry_and_colors.is_error, Some(true));
+        let text = tool_text(&geometry_and_colors);
+        assert_line(text, 1, "line", "坐标超出允许范围");
+        assert_line(text, 2, "pixels", "无效的 Y 坐标「400」");
+        assert_line(text, 3, "rect", "未知颜色");
+        assert_line(text, 4, "line", "笔刷大小无效");
+        assert_line(text, 5, "curve", "曲线至少需要 2 个路径点");
+        assert_line(text, 6, "curve", "曲线最多允许 1024 个路径点");
+
+        let regions_and_replace = run(ops(vec![
+            serde_json::json!({"type":"flood_fill","x":9,"y":0,"color":"H7"}),
+            serde_json::json!({"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":2}),
+            serde_json::json!({"type":"copy_region","x0":0,"y0":0,"x1":9,"y1":1,"dx":0,"dy":0}),
+            serde_json::json!({"type":"replace_color","from":"H7","to":"H2","map":{"H7":"H2"}}),
+            serde_json::json!({"type":"replace_color","map":{"F5":"H7","中国红":"A4"}}),
+            serde_json::json!({"type":"pixels","pixels":"0 0"}),
+        ]))
+        .await;
+        assert_eq!(regions_and_replace.is_error, Some(true));
+        let text = tool_text(&regions_and_replace);
+        assert_line(text, 1, "flood_fill", "坐标越界");
+        assert_line(text, 2, "copy_region", "「dx,dy」与「tx,ty」只能给一组");
+        assert_line(text, 3, "copy_region", "坐标越界");
+        assert_line(text, 4, "replace_color", "互斥");
+        assert_line(text, 5, "replace_color", "map 冲突");
+        assert_line(text, 6, "pixels", "像素字符串格式无效");
+
+        // The whole-batch `pixels` budget stays a batch-level rejection of its
+        // own, before any step is validated.
+        let space = " ".repeat(1024 * 1024 + 1);
+        let over_budget = run(ops(vec![
+            serde_json::json!({"type":"pixels","pixels":space.clone()}),
+            serde_json::json!({"type":"pixels","pixels":space}),
+        ]))
+        .await;
+        assert_eq!(over_budget.is_error, Some(true));
+        assert!(
+            tool_text(&over_budget).contains("整批 pixels 预算超限"),
+            "{}",
+            tool_text(&over_budget)
+        );
+    }
+
     #[tokio::test]
     async fn save_image_exports_a_light_frame_with_a_full_history() {
         let dir = tempfile::tempdir().unwrap();
