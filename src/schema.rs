@@ -437,7 +437,10 @@ pub(crate) struct DrawCurveRequest {
     /// 每个路径点都是有界有符号坐标：范围内的负坐标与右下越界自动裁剪出贴边曲线，范围外整次拒绝。
     // `minItems` 2 mirrors `Canvas::paint_curve`'s "at least 2 path points"
     // rejection and `maxItems` reads `MAX_CURVE_POINTS` directly, so neither
-    // bound can drift from the runtime limit (locked in `mod tests`).
+    // bound can drift from the runtime limit (locked in `mod tests`). The
+    // closed fill raises the runtime floor to 3 path points in
+    // `Canvas::paint_curve_fill`; one `points` field feeds both modes, so the
+    // schema `minItems` stays 2 (locked in `mod tests`).
     #[schemars(
         with = "Vec<[BoundedCoord; 2]>",
         extend("minItems" = 2, "maxItems" = MAX_CURVE_POINTS)
@@ -445,7 +448,10 @@ pub(crate) struct DrawCurveRequest {
     pub(crate) points: Vec<[i32; 2]>,
     /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
-    /// 线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 pixels 一致），坐标不必对齐网格。
+    /// 闭合填充开关，默认 false：false 为沿采样曲线描边（与不传该字段逐格一致）；true 为把采样折线首尾闭合后按格心奇偶规则填充内部，并把闭合轮廓经过的全部格子一并计入（防止极细花瓣与尖端丢格）；此时至少需要 3 个路径点、不足整次拒绝，填充忽略 brush；`-` 把填充格清为空格（不是 H2 白豆）
+    #[serde(default)]
+    pub(crate) fill: bool,
+    /// 线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 pixels 一致），坐标不必对齐网格；填充时忽略
     #[serde(default)]
     #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
     pub(crate) brush: Option<u32>,
@@ -2118,6 +2124,8 @@ mod tests {
             r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true}"#,
             r#"{"type":"diamond","x":2,"y":2,"width":1,"height":3,"color":"纯黑","fill":false}"#,
             r#"{"type":"curve","points":[[0,0],[4,4]],"color":"纯黑"}"#,
+            r#"{"type":"curve","points":[[0,0],[2,2],[4,0]],"color":"纯黑","fill":true,"brush":2}"#,
+            r#"{"type":"curve","points":[[0,0],[2,2],[4,0]],"color":"-","fill":false}"#,
             r#"{"type":"flood_fill","x":0,"y":0,"color":"纯黑"}"#,
             r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2}"#,
             r#"{"type":"pixels","pixels":"0 0 纯黑"}"#,
@@ -2145,6 +2153,9 @@ mod tests {
             r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"format":"png"}"#,
             r#"{"type":"diamond","x":2,"y":2,"width":1,"height":3,"color":"纯黑","fill":false,"diameter":2}"#,
             r#"{"type":"curve","points":[[0,0],[4,4]],"color":"纯黑","width":2}"#,
+            // The curve keeps only its path / fill / stroke fields.
+            r#"{"type":"curve","points":[[0,0],[4,4]],"color":"纯黑","filled":true}"#,
+            r#"{"type":"curve","points":[[0,0],[4,4]],"color":"纯黑","fill_mode":"solid"}"#,
             r#"{"type":"flood_fill","x":0,"y":0,"color":"纯黑","tolerance":2}"#,
             r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2,"offset_x":1}"#,
             r#"{"type":"pixels","pixels":"0 0 纯黑","width":2}"#,
@@ -2997,6 +3008,21 @@ mod tests {
             .collect();
         polygon_fields.sort_unstable();
         assert_eq!(polygon_fields, ["brush", "color", "fill", "points"]);
+        // #67 (T4): the `curve` payload is frozen to the sampled-path contract
+        // — points, color, the optional closed-fill flag and the stroke brush.
+        let curve = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "curve")
+            .expect("curve variant");
+        let mut curve_fields: Vec<&str> = curve["properties"]
+            .as_object()
+            .expect("curve properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        curve_fields.sort_unstable();
+        assert_eq!(curve_fields, ["brush", "color", "fill", "points"]);
         // #68 (T5): the `rounded_rect` payload is frozen to the rounded-box
         // contract — the two corners, the radius, the color, the fill flag and
         // the stroke brush.
@@ -3089,6 +3115,12 @@ mod tests {
     /// points" rejection, and the canvas sides follow `canvas::MAX_SIZE`. The
     /// bounds are declarations only: `deny_unknown_fields` and every runtime
     /// accept/reject boundary stay exactly as they were.
+    ///
+    /// #67 (T4): `curve`'s `points` keeps `minItems` 2 for the stroke while
+    /// `fill: true` raises the runtime floor to 3 path points in
+    /// `Canvas::paint_curve_fill` — one `points` field feeds both modes — and
+    /// `fill` is the machine-readable boolean whose `false` default is spelled
+    /// out in its Chinese description.
     #[test]
     fn schema_constraints_match_runtime_limits() {
         let create = serde_json::to_value(schemars::schema_for!(CreateCanvasRequest)).unwrap();
@@ -3130,6 +3162,17 @@ mod tests {
             "{points}"
         );
         assert_brush_enum(&curve, "draw_curve");
+        // #67 (T4): `fill` is the machine-readable boolean with the false
+        // default spelled out in its Chinese description.
+        let fill = &curve["properties"]["fill"];
+        assert_eq!(fill["type"], "boolean", "{fill}");
+        assert!(
+            fill["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("默认 false"),
+            "{fill}"
+        );
         for request in [
             serde_json::to_value(schemars::schema_for!(DrawPixelsRequest)).unwrap(),
             serde_json::to_value(schemars::schema_for!(DrawLineRequest)).unwrap(),
@@ -3176,6 +3219,18 @@ mod tests {
         assert!(
             canvas
                 .paint_curve(&[(0, 0), (1, 1)], "纯黑", BrushSize::One)
+                .is_ok()
+        );
+        // #67 (T4): `fill: true` raises that floor to three path points while
+        // the shared `points` field keeps `minItems` 2.
+        assert!(
+            canvas
+                .paint_curve_fill(&[(0, 0), (1, 1)], "纯黑", BrushSize::One)
+                .is_err()
+        );
+        assert!(
+            canvas
+                .paint_curve_fill(&[(0, 0), (1, 1), (0, 1)], "纯黑", BrushSize::One)
                 .is_ok()
         );
     }

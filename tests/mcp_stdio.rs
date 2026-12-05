@@ -3836,6 +3836,19 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
         }
         assert!(fields > 0, "{tag} declared no payload fields");
     }
+    // #67 (T4): the `curve` payload freezes its field set to the sampled-path
+    // contract — points, color, the optional closed-fill flag and the stroke
+    // brush — so a drifted `fill` cannot pass silently.
+    let curve = op_variant(&variants, "curve");
+    let mut curve_fields: Vec<&str> = curve["properties"]
+        .as_object()
+        .expect("curve properties")
+        .keys()
+        .map(String::as_str)
+        .filter(|name| *name != "type")
+        .collect();
+    curve_fields.sort_unstable();
+    assert_eq!(curve_fields, ["brush", "color", "fill", "points"]);
     seen.sort_unstable();
     let mut expected: Vec<&str> = kept_ops.to_vec();
     expected.sort_unstable();
@@ -3925,6 +3938,14 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     let points = &op_variant(&variants, "curve")["properties"]["points"];
     assert_eq!(points["minItems"], 2, "{points}");
     assert_eq!(points["maxItems"], 1024, "{points}");
+
+    // #67 (T4): `curve.fill` publishes the machine-readable boolean with the
+    // false default spelled out in its Chinese description.
+    let fill = &op_variant(&variants, "curve")["properties"]["fill"];
+    assert_eq!(fill["type"], "boolean", "{fill}");
+    let fill_description = fill["description"].as_str().unwrap_or_default();
+    assert!(has_chinese(fill_description), "{fill}");
+    assert!(fill_description.contains("默认 false"), "{fill}");
 
     let ops = &batch["properties"]["ops"];
     assert_eq!(ops["minItems"], 1, "{ops}");
@@ -4736,6 +4757,167 @@ fn stdio_curve_point_cap_rejects_paths_over_1024_points() {
     let undone = process.request(8, "tools/call", json!({"name":"undo","arguments":{}}));
     assert_eq!(response_png(&undone), blank);
     let empty = process.exchange(9, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #54 / #67 (T4): `curve` `fill: true` closes the sampled path and fills the
+/// loop through both entry points — the fill ignores `brush`, `-` clears to
+/// 空格 (never H2) and each batch records one undo step. The expected petal
+/// `#####` / `.###.` is the hand-derived literal art the rasterizer tests
+/// lock.
+#[test]
+fn stdio_curve_fill_closes_the_loop_ignores_the_brush_and_undoes() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let black = [0u8, 0, 0, 255];
+    let red = [0xFCu8, 0x3D, 0x46, 255];
+    let petal = [
+        (0, 0),
+        (1, 0),
+        (2, 0),
+        (3, 0),
+        (4, 0),
+        (1, 1),
+        (2, 1),
+        (3, 1),
+    ];
+
+    // `create_canvas` initial ops accept the closed fill: the petal fills over
+    // an empty background and the initial picture is no undo step.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background":"empty","preview":"pixel","ops":[
+            {"type":"curve","points":[[0,0],[2,2],[4,0]],"color":"纯黑","fill":true}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = response_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    for (x, y) in petal {
+        assert_eq!(rgba_at(&initial, x, y), black, "fill ({x},{y})");
+    }
+    assert_eq!(rgba_at(&initial, 0, 1)[3], 0, "outside the fill");
+    assert_eq!(
+        rgba_at(&initial, 7, 7)[3],
+        0,
+        "empty background stays empty"
+    );
+
+    // `draw_batch` fills the same loop in 正红 with `brush: 8` — the fill
+    // ignores the brush, so exactly the same eight cells come back filled.
+    let thick = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"curve","points":[[0,0],[2,2],[4,0]],"color":"正红","fill":true,"brush":8}
+        ]}}),
+    );
+    assert_ne!(thick["isError"], true, "{thick}");
+    let text = thick["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("批量已执行 1 步"), "{text}");
+    assert!(text.contains("共绘制 8 个格"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    let thick_png = response_png(&thick);
+    let thick_img = image::load_from_memory(&thick_png).unwrap().to_rgba8();
+    for (x, y) in petal {
+        assert_eq!(rgba_at(&thick_img, x, y), red, "thick fill ({x},{y})");
+    }
+    assert_eq!(rgba_at(&thick_img, 0, 1)[3], 0, "brush leaked outside");
+
+    // `color: "-"` clears the loop to 空格 — never an H2 bead.
+    let cleared = process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"curve","points":[[0,0],[2,2],[4,0]],"color":"-","fill":true}
+        ]}}),
+    );
+    assert_ne!(cleared["isError"], true, "{cleared}");
+    let cleared_img = image::load_from_memory(&response_png(&cleared))
+        .unwrap()
+        .to_rgba8();
+    for (x, y) in petal {
+        assert_eq!(rgba_at(&cleared_img, x, y)[3], 0, "cleared ({x},{y})");
+    }
+
+    // One undo per batch: the red loop comes back, then the initial petal, and
+    // the history ends there.
+    let undone = process.request(5, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), thick_png);
+    let undone = process.request(6, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), initial_png);
+    let empty = process.exchange(7, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #54 / #67 (T4): a closed fill with fewer than 3 path points is aggregated
+/// at its 1-based step number and rejects the whole batch without touching the
+/// canvas or its undo history, while a legal fill that clips down to zero
+/// cells warns (non-blocking) with its step number, draws nothing and keeps
+/// the batch atomic — one undo step for the whole batch.
+#[test]
+fn stdio_curve_fill_rejects_short_paths_with_step_numbers_and_warns_when_fully_clipped() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let black = [0u8, 0, 0, 255];
+
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let blank_png = response_png(&created);
+
+    // Two path points cannot close a fill: the whole batch is rejected at the
+    // step number with the closed-fill minimum named.
+    let rejected = process.exchange(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":"0 0 纯黑"},
+            {"type":"curve","points":[[0,0],[4,4]],"color":"纯黑","fill":true}
+        ]}}),
+    );
+    assert!(tool_failed(&rejected), "{rejected}");
+    let text = failure_text(&rejected);
+    assert!(text.contains("批量预校验未通过"), "{text}");
+    assert!(text.contains("- 第 2 步（curve）："), "{text}");
+    assert!(text.contains("闭合填充"), "{text}");
+    assert!(text.contains("3 个路径点"), "{text}");
+    let still = process.request(
+        4,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-curve","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), blank_png);
+
+    // A legal fill that clips down to zero cells warns with its 1-based step
+    // number, the second step draws normally and the batch is one undo step.
+    let warned = process.request(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"curve","points":[[200,200],[210,200],[205,210]],"color":"纯黑","fill":true},
+            {"type":"pixels","pixels":"7 7 纯黑"}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步（curve）"), "{text}");
+    assert!(!text.contains("第 2 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    let warned_img = image::load_from_memory(&response_png(&warned))
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(rgba_at(&warned_img, 7, 7), black, "the second step drew");
+    let undone = process.request(6, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), blank_png);
+    let empty = process.exchange(7, "tools/call", json!({"name":"undo","arguments":{}}));
     assert!(tool_failed(&empty), "{empty}");
 }
 
