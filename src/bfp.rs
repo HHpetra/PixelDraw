@@ -274,7 +274,7 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
     } else {
         usize::from(reader.take_u8("used_color_count")?)
     };
-    let mut palette = Vec::with_capacity(k);
+    let mut palette = Vec::new();
     for index in 0..k {
         let bead = read_bead_entry(&mut reader, compact, &pack_ids, pack_count)?;
         if let Some(&previous) = palette.last() {
@@ -337,7 +337,7 @@ pub fn decode_bfp(bytes: &[u8]) -> Result<DecodedBfp, String> {
     if trailing != 0 {
         return Err(format!("BFP1 尾部存在多余字节：{trailing} 字节。"));
     }
-    let mut cells = Vec::with_capacity(total);
+    let mut cells = Vec::new();
     for (position, symbol) in symbols.iter().enumerate() {
         cells.push(if *symbol == 0 {
             BeadId::EMPTY
@@ -546,7 +546,8 @@ fn flush_literals(out: &mut Vec<u8>, literal: &mut Vec<u16>, wide: bool) {
 /// a chunk boundary before `total` symbols is left to the caller's count
 /// check.
 fn unpack_bits(reader: &mut Reader<'_>, wide: bool, total: usize) -> Result<Vec<u16>, String> {
-    let mut symbols: Vec<u16> = Vec::with_capacity(total);
+    // 不按 total 预分配：total 来自文件头，恶意头部不该先吃掉一大块内存。
+    let mut symbols: Vec<u16> = Vec::new();
     while symbols.len() < total {
         if reader.rest().is_empty() {
             break;
@@ -1373,6 +1374,62 @@ mod tests {
                     .all(|digit| digit.is_ascii_digit() || ('a'..='f').contains(&digit)),
                 "{hash} 必须是小写十六进制"
             );
+        }
+    }
+
+    /// #79 (T2)：解码绝不 panic、绝不越界读——任意截断、任意伪随机字节都
+    /// 只能得到矩阵或点名原因的错误。
+    #[test]
+    fn decoding_never_panics_on_arbitrary_or_truncated_bytes() {
+        let vectors: [&[u8]; 5] = [
+            &[
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00,
+                0x00,
+            ],
+            &[
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x02, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00,
+                0x02, 0x05, 0x09, 0x01, 0x02,
+            ],
+            &[
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x05, 0x04, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00,
+                0x01, 0x07, 0xFD, 0x01,
+            ],
+            &[
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x10, 0x01, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00,
+                0x02, 0x00, 0x01, 0x07, 0x01, 0x00, 0x05, 0x01,
+            ],
+            &[
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00,
+                0x03, 0x00, 0x02, 0x00, 0x05, 0x01, 0x02, 0x01, 0x02,
+            ],
+        ];
+        for vector in vectors {
+            for end in 0..=vector.len() {
+                let _ = decode_bfp(&vector[..end]);
+            }
+            // 单字节扰动（0x00 / 0xFF 翻转）也只允许 Ok 或 Err。
+            for at in 0..vector.len() {
+                for flip in [0x00, 0xFF] {
+                    let mut broken = vector.to_vec();
+                    broken[at] = flip;
+                    let _ = decode_bfp(&broken);
+                }
+            }
+        }
+        // 固定种子 LCG 的伪随机字节（可复现）。
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for length in 0..=64usize {
+            for _ in 0..32 {
+                let bytes: Vec<u8> = (0..length)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        (state >> 33) as u8
+                    })
+                    .collect();
+                let _ = decode_bfp(&bytes);
+            }
         }
     }
 }
