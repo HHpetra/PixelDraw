@@ -297,7 +297,7 @@ fn stdio_exports_both_with_empty_background_and_clear() {
     let saved = process.request(
         5,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"test","output":"both"}}),
+        json!({"name":"save_image","arguments":{"filename":"test","output":"both","return_preview":"all"}}),
     );
     assert_ne!(saved["isError"], true);
     let images: Vec<_> = saved["content"]
@@ -1967,7 +1967,7 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
     let blank_chart = process.request(
         id,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"blank-chart","output":"pattern"}}),
+        json!({"name":"save_image","arguments":{"filename":"blank-chart","output":"pattern","return_preview":"all"}}),
     );
     let blank_chart = image::load_from_memory(&tool_png(&blank_chart)).unwrap();
 
@@ -1983,7 +1983,7 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
     let pixel = process.request(
         id,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"frame-pixel","output":"pixel"}}),
+        json!({"name":"save_image","arguments":{"filename":"frame-pixel","output":"pixel","return_preview":"all"}}),
     );
     assert_eq!(tool_png(&pixel), preview);
     assert_eq!(
@@ -1995,7 +1995,7 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
     let chart = process.request(
         id,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"frame-pattern","output":"pattern"}}),
+        json!({"name":"save_image","arguments":{"filename":"frame-pattern","output":"pattern","return_preview":"all"}}),
     );
     let chart_bytes = tool_png(&chart);
     assert_eq!(
@@ -2007,7 +2007,7 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
     let both = process.request(
         id,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"frame-both","output":"both"}}),
+        json!({"name":"save_image","arguments":{"filename":"frame-both","output":"both","return_preview":"all"}}),
     );
     let both_images: Vec<_> = both["content"]
         .as_array()
@@ -2047,6 +2047,116 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
         chart_bytes,
         std::fs::read(output.path().join("blank-chart.png")).unwrap()
     );
+}
+
+/// #62 (T7): `save_image`'s `return_preview` × `output` matrix decides exactly
+/// which PNGs ride back into the model's context. `pixel` — also the default
+/// when the parameter is omitted — always attaches exactly one light 8x
+/// pixel-art PNG and never the pattern sheet, even when `output` exports one;
+/// `none` answers with the saved paths and statistics as text only; `all`
+/// attaches every PNG this `output` exported, byte-for-byte the saved files.
+#[test]
+fn stdio_save_image_return_preview_matrix_decides_the_attached_pngs() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+    );
+    let drawn = process.request(
+        3,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 纯黑 7 7 正红"})),
+    );
+    // The 8x pixel-art preview of the unchanged canvas is the light preview
+    // every `pixel` answer must carry.
+    let preview = response_png(&drawn);
+
+    let mut id = 10u64;
+    for output_mode in ["pixel", "pattern", "both"] {
+        for (label, return_preview) in [
+            ("default", None),
+            ("pixel", Some("pixel")),
+            ("all", Some("all")),
+            ("none", Some("none")),
+        ] {
+            id += 1;
+            let name = format!("{output_mode}-{label}");
+            let mut arguments = json!({"filename": name, "output": output_mode});
+            if let Some(mode) = return_preview {
+                arguments
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("return_preview".into(), json!(mode));
+            }
+            let saved = process.request(
+                id,
+                "tools/call",
+                json!({"name":"save_image","arguments":arguments}),
+            );
+            assert_ne!(saved["isError"], true, "{name}: {saved}");
+            let images: Vec<Vec<u8>> = saved["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|block| block["type"] == "image")
+                .map(|block| {
+                    assert_eq!(block["mimeType"], "image/png", "{name}: {saved}");
+                    let png = STANDARD.decode(block["data"].as_str().unwrap()).unwrap();
+                    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "{name}");
+                    png
+                })
+                .collect();
+            let text: String = saved["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect();
+            match return_preview {
+                // No PNG at all — only the saved paths and the statistics text.
+                Some("none") => {
+                    assert!(images.is_empty(), "{name} must not attach a PNG: {saved}");
+                    assert!(text.contains(&format!("{name}.png")), "{text}");
+                    if output_mode == "both" {
+                        assert!(text.contains(&format!("{name}-pattern.png")), "{text}");
+                    }
+                }
+                // Every PNG this `output` exported, in export order.
+                Some("all") => {
+                    let expected: Vec<Vec<u8>> = match output_mode {
+                        "pixel" | "pattern" => {
+                            vec![std::fs::read(output.path().join(format!("{name}.png"))).unwrap()]
+                        }
+                        _ => vec![
+                            std::fs::read(output.path().join(format!("{name}.png"))).unwrap(),
+                            std::fs::read(output.path().join(format!("{name}-pattern.png")))
+                                .unwrap(),
+                        ],
+                    };
+                    assert_eq!(images, expected, "{name}");
+                }
+                // `pixel` and the omitted default: exactly the light 8x
+                // pixel-art preview — never the 2048px pattern sheet.
+                _ => {
+                    assert_eq!(images, vec![preview.clone()], "{name}: {saved}");
+                    let sheet = if output_mode == "pattern" {
+                        format!("{name}.png")
+                    } else {
+                        format!("{name}-pattern.png")
+                    };
+                    if output_mode != "pixel" {
+                        assert_ne!(
+                            images[0],
+                            std::fs::read(output.path().join(sheet)).unwrap(),
+                            "{name} returned the pattern sheet"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// #60 (T5): a thick `pixels` brush needs no grid alignment and clips its
@@ -2166,7 +2276,7 @@ fn stdio_large_multi_code_pattern_exports_stay_within_the_cap() {
     let only = process.request(
         4,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"big-pattern","output":"pattern"}}),
+        json!({"name":"save_image","arguments":{"filename":"big-pattern","output":"pattern","return_preview":"all"}}),
     );
     let only_png = tool_png(&only);
     assert_eq!(
@@ -2191,7 +2301,7 @@ fn stdio_large_multi_code_pattern_exports_stay_within_the_cap() {
     let both = process.request(
         5,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"big-both","output":"both"}}),
+        json!({"name":"save_image","arguments":{"filename":"big-both","output":"both","return_preview":"all"}}),
     );
     let images: Vec<_> = both["content"]
         .as_array()
@@ -2359,7 +2469,7 @@ fn stdio_tool_surface_is_exactly_the_five_foundation_tools() {
         ("list_colors", &["palette", "series"]),
         ("draw_batch", &["ops", "preview"]),
         ("undo", &["steps"]),
-        ("save_image", &["filename", "output"]),
+        ("save_image", &["filename", "output", "return_preview"]),
     ];
     for (name, fields) in expected_fields {
         let input = &tool(&listed, name)["inputSchema"];
@@ -2789,6 +2899,24 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
 
     let steps = &tool(&listed, "undo")["inputSchema"]["properties"]["steps"];
     assert_eq!(steps["minimum"], 1, "{steps}");
+
+    // #62 (T7): `save_image` publishes `return_preview` as the machine-readable
+    // enum `pixel` / `all` / `none` with the machine-readable `pixel` default
+    // and a Chinese field description, and the strict field set survives.
+    let save = &tool(&listed, "save_image")["inputSchema"];
+    let return_preview = &save["properties"]["return_preview"];
+    assert_eq!(return_preview["type"], "string", "{return_preview}");
+    assert_eq!(
+        return_preview["enum"],
+        json!(["pixel", "all", "none"]),
+        "{return_preview}"
+    );
+    assert_eq!(return_preview["default"], "pixel", "{return_preview}");
+    assert!(
+        has_chinese(return_preview["description"].as_str().unwrap_or_default()),
+        "{return_preview}"
+    );
+    assert_eq!(save["additionalProperties"], false, "{save}");
 
     // #48 / #60 (T5): `replace_color` publishes the two mutually exclusive
     // forms as optional fields — `from` / `to` (nullable color strings) and a
@@ -4187,6 +4315,106 @@ fn stdio_tool_descriptions_document_skip_empty_map_and_the_pixels_contract() {
         assert!(
             !instructions.contains(retired),
             "{retired} still in: {instructions}"
+        );
+    }
+}
+
+/// #62 (T7): the `undo` description and the server instructions document the
+/// tightened undo limit and its one-way semantics — the history holds at most
+/// 16 steps and 「撤回后无法再恢复」 — without naming any retired capability.
+#[test]
+fn stdio_undo_description_and_instructions_document_the_16_step_limit() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    let initialized = process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "t7-undo-doc-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let listed = process.request(2, "tools/list", json!({}));
+
+    let undo = tool(&listed, "undo")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in ["16 步", "撤回后无法再恢复", "大于等于 1"] {
+        assert!(undo.contains(phrase), "{phrase} missing from: {undo}");
+    }
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in ["16 步", "撤回后无法再恢复"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+}
+
+/// #62 (T7): the `save_image` description and the server instructions document
+/// the `return_preview` rules — `pixel` (the default) attaches only the light
+/// 8x pixel-art PNG and never the pattern sheet, `none` attaches no PNG at
+/// all, `all` attaches every exported PNG — and the `draw_batch` description
+/// and instructions keep documenting the aggregated pre-validation (at most
+/// the first 10 step-numbered errors) and the closest-candidate suggestions
+/// next to the embedded canvas summary.
+#[test]
+fn stdio_tool_descriptions_document_the_export_preview_and_batch_diagnostics() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    let initialized = process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "t7-preview-doc-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let listed = process.request(2, "tools/list", json!({}));
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+
+    let save = tool(&listed, "save_image")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "return_preview",
+        "只附带 1 张 8 倍像素画",
+        "不附带任何 PNG",
+        "全部 PNG",
+    ] {
+        assert!(save.contains(phrase), "{phrase} missing from: {save}");
+    }
+    for phrase in ["return_preview", "只附带 1 张 8 倍像素画", "不附带任何 PNG"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in ["预校验", "前 10 条", "最接近的候选", "画布摘要"] {
+        assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
         );
     }
 }
