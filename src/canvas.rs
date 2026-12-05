@@ -745,6 +745,26 @@ impl Canvas {
         Ok(self.stamp_points(&points, paint, scale))
     }
 
+    /// Cell rectangle a filled shape may occupy: the whole canvas.
+    fn fill_clip(&self) -> shapes::Clip {
+        shapes::Clip::new(0, 0, self.width as i32 - 1, self.height as i32 - 1)
+    }
+
+    /// Cell rectangle a stroke point may occupy.
+    ///
+    /// The brush stamps its `N×N` footprint down-right from the point, so a
+    /// point as far as `1 - N` left of or above the canvas can still paint;
+    /// right and bottom stop at the last canvas cell.
+    fn stroke_clip(&self, brush: BrushSize) -> shapes::Clip {
+        let reach = brush.size() as i32 - 1;
+        shapes::Clip::new(
+            -reach,
+            -reach,
+            self.width as i32 - 1,
+            self.height as i32 - 1,
+        )
+    }
+
     pub fn paint_line(
         &mut self,
         x0: u32,
@@ -832,9 +852,14 @@ impl Canvas {
         }
         let diameter = diameter.min(MAX_AXIS) as i32;
         let points = if fill {
-            shapes::circle_fill_points(x as i32, y as i32, diameter)
+            shapes::circle_fill_points_clipped(x as i32, y as i32, diameter, self.fill_clip())
         } else {
-            shapes::circle_stroke_points(x as i32, y as i32, diameter)
+            shapes::circle_stroke_points_clipped(
+                x as i32,
+                y as i32,
+                diameter,
+                self.stroke_clip(brush),
+            )
         };
         let brush = if fill { BrushSize::One } else { brush };
         self.paint_shape_points(&points, color, brush)
@@ -862,9 +887,15 @@ impl Canvas {
         let width = width.min(MAX_AXIS) as i32;
         let height = height.min(MAX_AXIS) as i32;
         let points = if fill {
-            shapes::ellipse_fill_points(x as i32, y as i32, width, height)
+            shapes::ellipse_fill_points_clipped(x as i32, y as i32, width, height, self.fill_clip())
         } else {
-            shapes::ellipse_stroke_points(x as i32, y as i32, width, height)
+            shapes::ellipse_stroke_points_clipped(
+                x as i32,
+                y as i32,
+                width,
+                height,
+                self.stroke_clip(brush),
+            )
         };
         let brush = if fill { BrushSize::One } else { brush };
         self.paint_shape_points(&points, color, brush)
@@ -890,9 +921,15 @@ impl Canvas {
         let rx = rx.min(MAX_DIAMOND_HALF_AXIS) as i32;
         let ry = ry.min(MAX_DIAMOND_HALF_AXIS) as i32;
         let points = if fill {
-            shapes::diamond_fill_points(cx as i32, cy as i32, rx, ry)
+            shapes::diamond_fill_points_clipped(cx as i32, cy as i32, rx, ry, self.fill_clip())
         } else {
-            shapes::diamond_stroke_points(cx as i32, cy as i32, rx, ry)
+            shapes::diamond_stroke_points_clipped(
+                cx as i32,
+                cy as i32,
+                rx,
+                ry,
+                self.stroke_clip(brush),
+            )
         };
         let brush = if fill { BrushSize::One } else { brush };
         self.paint_shape_points(&points, color, brush)
@@ -3841,5 +3878,135 @@ mod tests {
         canvas.undo(MAX_UNDO).unwrap();
         assert_eq!(canvas.codes(), blank.as_slice());
         assert_eq!(canvas.undo_len(), 0);
+    }
+
+    // --- Clipped rasterization writes the same cells ---
+
+    #[test]
+    fn shape_strokes_keep_every_cell_their_brush_can_reach() {
+        const W: u32 = 12;
+        const H: u32 = 11;
+        // The brush stamps down-right from each point, exactly like `paint`.
+        let stamped = |points: &[(i32, i32)], brush: BrushSize| -> HashSet<(u32, u32)> {
+            let n = brush.size() as i32;
+            let mut cells = HashSet::new();
+            for &(x, y) in points {
+                for dy in 0..n {
+                    for dx in 0..n {
+                        let (px, py) = (x + dx, y + dy);
+                        if (0..W as i32).contains(&px) && (0..H as i32).contains(&py) {
+                            cells.insert((px as u32, py as u32));
+                        }
+                    }
+                }
+            }
+            cells
+        };
+        for brush in [
+            BrushSize::One,
+            BrushSize::Two,
+            BrushSize::Four,
+            BrushSize::Eight,
+        ] {
+            let mut circle = Canvas::new(W, H, PaletteMode::Colors24).unwrap();
+            circle.paint_circle(0, 0, 30, "纯黑", false, brush).unwrap();
+            assert_eq!(
+                cells_with(&circle, black()),
+                stamped(&shapes::circle_stroke_points(0, 0, 30), brush),
+                "circle brush {brush:?}"
+            );
+            assert_eq!(circle.undo_len(), 1, "circle brush {brush:?}");
+
+            let mut ellipse = Canvas::new(W, H, PaletteMode::Colors24).unwrap();
+            ellipse
+                .paint_ellipse(0, 0, 30, 21, "纯黑", false, brush)
+                .unwrap();
+            assert_eq!(
+                cells_with(&ellipse, black()),
+                stamped(&shapes::ellipse_stroke_points(0, 0, 30, 21), brush),
+                "ellipse brush {brush:?}"
+            );
+
+            // The diamond's left and top tips sit outside the canvas, so its
+            // stroke reaches negative coordinates; only the down-right brush
+            // footprint lets those points touch the canvas.
+            let mut diamond = Canvas::new(W, H, PaletteMode::Colors24).unwrap();
+            diamond
+                .paint_diamond(1, 1, 6, 4, "纯黑", false, brush)
+                .unwrap();
+            assert_eq!(
+                cells_with(&diamond, black()),
+                stamped(&shapes::diamond_stroke_points(1, 1, 6, 4), brush),
+                "diamond brush {brush:?}"
+            );
+            assert_eq!(diamond.undo_len(), 1, "diamond brush {brush:?}");
+        }
+    }
+
+    #[test]
+    fn shape_fills_keep_only_the_cells_on_the_canvas() {
+        const W: u32 = 12;
+        const H: u32 = 11;
+        let on_canvas = |points: &[(i32, i32)]| -> HashSet<(u32, u32)> {
+            points
+                .iter()
+                .filter(|&&(x, y)| (0..W as i32).contains(&x) && (0..H as i32).contains(&y))
+                .map(|&(x, y)| (x as u32, y as u32))
+                .collect()
+        };
+        // Fills ignore the brush size.
+        for brush in [BrushSize::One, BrushSize::Eight] {
+            let mut circle = Canvas::new(W, H, PaletteMode::Colors24).unwrap();
+            circle.paint_circle(6, 2, 30, "纯黑", true, brush).unwrap();
+            assert_eq!(
+                cells_with(&circle, black()),
+                on_canvas(&shapes::circle_fill_points(6, 2, 30)),
+                "circle brush {brush:?}"
+            );
+
+            let mut ellipse = Canvas::new(W, H, PaletteMode::Colors24).unwrap();
+            ellipse
+                .paint_ellipse(8, 9, 30, 21, "纯黑", true, brush)
+                .unwrap();
+            assert_eq!(
+                cells_with(&ellipse, black()),
+                on_canvas(&shapes::ellipse_fill_points(8, 9, 30, 21)),
+                "ellipse brush {brush:?}"
+            );
+
+            let mut diamond = Canvas::new(W, H, PaletteMode::Colors24).unwrap();
+            diamond
+                .paint_diamond(1, 1, 30, 27, "纯黑", true, brush)
+                .unwrap();
+            assert_eq!(
+                cells_with(&diamond, black()),
+                on_canvas(&shapes::diamond_fill_points(1, 1, 30, 27)),
+                "diamond brush {brush:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn maximal_diamond_hits_the_canvas_only_when_filled() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        // A maximal diamond stroke hugs `|x| + |y| = 255`. The canvas corner
+        // lies inside that diamond, far from the outline, so no brush stamp
+        // reaches it and the fully clipped call records no undo step.
+        let written = canvas
+            .paint_diamond(0, 0, 255, 255, "纯黑", false, BrushSize::Eight)
+            .unwrap();
+        assert_eq!(written, 0);
+        assert_eq!(canvas.undo_len(), 0);
+        assert!(
+            rgbs(&canvas)
+                .iter()
+                .all(|pixel| *pixel == PaletteMode::Colors24.white_rgb())
+        );
+        // The same shape as a fill covers the canvas corner.
+        let filled = canvas
+            .paint_diamond(0, 0, 255, 255, "纯黑", true, BrushSize::Eight)
+            .unwrap();
+        assert_eq!(filled, 64);
+        assert_eq!(canvas.undo_len(), 1);
     }
 }
