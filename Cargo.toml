@@ -6,7 +6,7 @@ description = "Constrained MCP server for drawing pixel art with MARD bead color
 license = "MIT"
 repository = "https://github.com/HHpetra/PixelDraw"
 readme = "README.md"
-rust-version = "1.96"
+rust-version = "1.96.1"
 
 [dependencies]
 base64 = "0.22"
