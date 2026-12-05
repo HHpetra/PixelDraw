@@ -3025,3 +3025,84 @@ fn stdio_save_image_preflights_an_explicit_collision_before_writing() {
         "the collision preflight leaves no partial file and no temp file"
     );
 }
+
+/// #43: `--version` / `-V` print `pixeldraw <version>` and exit 0 without a
+/// JSON-RPC handshake. The CLI decides the info commands before it resolves
+/// the default output directory, so `current_dir()` cannot affect them (the
+/// "current_dir() runs only on the default branch" fact is pinned by the unit
+/// tests in `src/main.rs`, which also drive these paths with a failing
+/// `current_dir`).
+#[test]
+fn cli_version_prints_the_version_without_a_handshake() {
+    let cwd = tempfile::tempdir().expect("working directory");
+    for flag in ["--version", "-V"] {
+        let mut version = Process::spawn(cwd.path(), &[std::ffi::OsStr::new(flag)]);
+        let line = version
+            .stdout
+            .recv_timeout(TIMEOUT)
+            .expect("version stdout timed out or closed")
+            .expect("read version");
+        assert_eq!(line, format!("pixeldraw {}", env!("CARGO_PKG_VERSION")));
+        assert!(version.wait().success(), "{flag} must exit 0");
+        // That line is everything the command says: no JSON-RPC follows.
+        assert!(
+            version.stdout.recv_timeout(TIMEOUT).is_err(),
+            "{flag} must not start a JSON-RPC handshake"
+        );
+    }
+}
+
+/// #43: an explicit `--output-dir` is used verbatim and never falls back to the
+/// default `<cwd>/output` branch: the exports land in the named directory and
+/// the working directory stays untouched (no `output` directory appears in
+/// it).
+#[test]
+fn explicit_output_dir_lands_exports_without_touching_the_working_directory() {
+    let cwd = tempfile::tempdir().expect("working directory");
+    let output = tempfile::tempdir().expect("explicit output directory");
+    assert_ne!(output.path(), cwd.path());
+    let mut process = Process::spawn(
+        cwd.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "explicit-output-dir-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let saved = process.request(
+        3,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"explicit-dir","output":"both"}}),
+    );
+    assert_ne!(saved["isError"], true, "{saved}");
+    for name in ["explicit-dir.png", "explicit-dir-pattern.png"] {
+        assert!(
+            output.path().join(name).is_file(),
+            "{name} must land in the explicit --output-dir"
+        );
+    }
+    assert!(
+        !cwd.path().join("output").exists(),
+        "the default <cwd>/output branch must not run for an explicit --output-dir"
+    );
+    assert_eq!(
+        std::fs::read_dir(cwd.path()).unwrap().count(),
+        0,
+        "the working directory stays untouched"
+    );
+}

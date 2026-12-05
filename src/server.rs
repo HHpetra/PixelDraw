@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -8,7 +8,6 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
-use tokio::sync::Mutex;
 
 use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, RegionOutcome};
 use crate::export::{
@@ -92,9 +91,14 @@ impl PixelDraw {
             }
         };
         let label = canvas.background_label();
-        let mut guard = self.canvas.lock().await;
-        *guard = Some(canvas);
-        let png = encode_or_internal(guard.as_ref().expect("canvas just stored"))?;
+        let frame = canvas.frame();
+        // The critical section only stores the new canvas; the preview encodes
+        // from the snapshot after the lock is gone.
+        {
+            let mut guard = self.lock_canvas();
+            *guard = Some(canvas);
+        }
+        let png = encode_preview(frame).await?;
         image_result(
             format!(
                 "已创建 {width}x{height} 像素图纸，背景为 {label}，已锁定 {} 色模式。直接用 draw_line / draw_rect / draw_triangle / draw_circle / draw_ellipse / draw_diamond / draw_curve / flood_fill / fill_background / draw_pixels / draw_motif / move_region / copy_region 画出图形；需要查色时再 list_colors。画完可查看返回的预览图，再继续修改和调整；画错可用 undo 撤回。绘制中途不能切换色表。fill_background 会把当前背景色更新为新的颜色。",
@@ -119,7 +123,7 @@ impl PixelDraw {
         Parameters(ListColorsRequest { palette }): Parameters<ListColorsRequest>,
     ) -> Result<CallToolResult, McpError> {
         let (mode, locked) = {
-            let guard = self.canvas.lock().await;
+            let guard = self.lock_canvas();
             match guard.as_ref() {
                 Some(canvas) => (canvas.mode(), true),
                 None => match PaletteMode::parse(palette.as_deref()) {
@@ -166,18 +170,21 @@ impl PixelDraw {
             }
         };
 
-        let mut guard = self.canvas.lock().await;
-        let Some(canvas) = guard.as_mut() else {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "尚未创建图纸。请先调用 create_canvas。",
-            )]));
+        let prepared = {
+            let mut guard = self.lock_canvas();
+            let Some(canvas) = guard.as_mut() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            match canvas.paint(&updates, brush) {
+                Ok(count) => Ok((count, canvas.frame(), canvas.width(), canvas.height())),
+                Err(err) => Err(err.to_string()),
+            }
         };
-
-        match canvas.paint(&updates, brush) {
-            Ok(count) => {
-                let png = encode_or_internal(canvas)?;
-                let width = canvas.width();
-                let height = canvas.height();
+        match prepared {
+            Ok((count, frame, width, height)) => {
+                let png = encode_preview(frame).await?;
                 let n = brush.size();
                 let stamps = updates.len();
                 image_result(
@@ -187,9 +194,7 @@ impl PixelDraw {
                     png,
                 )
             }
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
         }
     }
 
@@ -441,33 +446,41 @@ impl PixelDraw {
             }
             Some(steps) => steps as usize,
         };
-        let mut guard = self.canvas.lock().await;
-        let Some(canvas) = guard.as_mut() else {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "尚未创建图纸。请先调用 create_canvas。",
-            )]));
+        let outcome = {
+            let mut guard = self.lock_canvas();
+            let Some(canvas) = guard.as_mut() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            if canvas.undo_len() == 0 {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "没有可撤回的绘制步骤。",
+                )]));
+            }
+            let available = canvas.undo_len().min(steps);
+            match canvas.undo(steps) {
+                Ok(remaining) => Ok((
+                    available,
+                    remaining,
+                    canvas.frame(),
+                    canvas.width(),
+                    canvas.height(),
+                )),
+                Err(err) => Err(err.to_string()),
+            }
         };
-        if canvas.undo_len() == 0 {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "没有可撤回的绘制步骤。",
-            )]));
-        }
-        let available = canvas.undo_len().min(steps);
-        match canvas.undo(steps) {
-            Ok(remaining) => {
-                let png = encode_or_internal(canvas)?;
+        match outcome {
+            Ok((available, remaining, frame, width, height)) => {
+                let png = encode_preview(frame).await?;
                 image_result(
                     format!(
-                        "已撤回 {available} 步，剩余可撤回 {remaining} 步，当前图纸 {}x{}。",
-                        canvas.width(),
-                        canvas.height()
+                        "已撤回 {available} 步，剩余可撤回 {remaining} 步，当前图纸 {width}x{height}。"
                     ),
                     png,
                 )
             }
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
         }
     }
 
@@ -503,18 +516,27 @@ impl PixelDraw {
         &self,
         Parameters(FillBackgroundRequest { color }): Parameters<FillBackgroundRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let mut guard = self.canvas.lock().await;
-        let Some(canvas) = guard.as_mut() else {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "尚未创建图纸。请先调用 create_canvas。",
-            )]));
+        let outcome = {
+            let mut guard = self.lock_canvas();
+            let Some(canvas) = guard.as_mut() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            match canvas.fill_background(&color) {
+                Ok(count) => Ok((
+                    count,
+                    canvas.background_label(),
+                    canvas.frame(),
+                    canvas.width(),
+                    canvas.height(),
+                )),
+                Err(err) => Err(err.to_string()),
+            }
         };
-        match canvas.fill_background(&color) {
-            Ok(count) => {
-                let label = canvas.background_label();
-                let png = encode_or_internal(canvas)?;
-                let width = canvas.width();
-                let height = canvas.height();
+        match outcome {
+            Ok((count, label, frame, width, height)) => {
+                let png = encode_preview(frame).await?;
                 let area = width * height;
                 image_result(
                     format!(
@@ -523,9 +545,7 @@ impl PixelDraw {
                     png,
                 )
             }
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
         }
     }
 
@@ -577,25 +597,29 @@ impl PixelDraw {
         }: RegionRequest,
         erase_source: bool,
     ) -> Result<CallToolResult, McpError> {
-        let mut guard = self.canvas.lock().await;
-        let Some(canvas) = guard.as_mut() else {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "尚未创建图纸。请先调用 create_canvas。",
-            )]));
-        };
-        let outcome = if erase_source {
-            canvas.move_region(x0, y0, x1, y1, dx, dy, tx, ty)
-        } else {
-            canvas.copy_region(x0, y0, x1, y1, dx, dy, tx, ty)
+        let outcome = {
+            let mut guard = self.lock_canvas();
+            let Some(canvas) = guard.as_mut() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            let outcome = if erase_source {
+                canvas.move_region(x0, y0, x1, y1, dx, dy, tx, ty)
+            } else {
+                canvas.copy_region(x0, y0, x1, y1, dx, dy, tx, ty)
+            };
+            match outcome {
+                Ok(outcome) => Ok((outcome, canvas.frame())),
+                Err(err) => Err(err.to_string()),
+            }
         };
         match outcome {
-            Ok(outcome) => {
-                let png = encode_or_internal(canvas)?;
+            Ok((outcome, frame)) => {
+                let png = encode_preview(frame).await?;
                 image_result(region_message(&outcome, !erase_source), png)
             }
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
         }
     }
 
@@ -634,30 +658,31 @@ impl PixelDraw {
                 )]));
             }
         };
-        let mut guard = self.canvas.lock().await;
-        let Some(canvas) = guard.as_mut() else {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "尚未创建图纸。请先调用 create_canvas。",
-            )]));
-        };
-        canvas.begin_batch();
-        let mut total = 0usize;
-        for (index, op) in ops.iter().enumerate() {
-            match apply_draw_op(canvas, op, parsed[index].as_ref()) {
-                Ok(count) => total += count,
-                Err(err) => {
-                    canvas.abort_batch();
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                        "批量第 {} 步失败，整批已拒绝：{err}",
-                        index + 1
-                    ))]));
+        let (total, frame, width, height) = {
+            let mut guard = self.lock_canvas();
+            let Some(canvas) = guard.as_mut() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            canvas.begin_batch();
+            let mut total = 0usize;
+            for (index, op) in ops.iter().enumerate() {
+                match apply_draw_op(canvas, op, parsed[index].as_ref()) {
+                    Ok(count) => total += count,
+                    Err(err) => {
+                        canvas.abort_batch();
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                            "批量第 {} 步失败，整批已拒绝：{err}",
+                            index + 1
+                        ))]));
+                    }
                 }
             }
-        }
-        canvas.end_batch();
-        let png = encode_or_internal(canvas)?;
-        let width = canvas.width();
-        let height = canvas.height();
+            canvas.end_batch();
+            (total, canvas.frame(), canvas.width(), canvas.height())
+        };
+        let png = encode_preview(frame).await?;
         let steps = ops.len();
         image_result(
             format!("批量已执行 {steps} 步，共绘制 {total} 个像素，当前图纸 {width}x{height}。"),
@@ -665,29 +690,48 @@ impl PixelDraw {
         )
     }
 
+    /// The canvas lock: a plain [`std::sync::Mutex`], not an async one.
+    ///
+    /// Every critical section is purely synchronous in-memory canvas work
+    /// ending in a [`CanvasFrame`] snapshot — no `.await`, no PNG encoding and
+    /// no disk I/O — so the lock never needs to be held across a yield point
+    /// and a plain mutex is exactly the right tool. A poisoned lock is
+    /// recovered instead of failing the tool call.
+    fn lock_canvas(&self) -> MutexGuard<'_, Option<Canvas>> {
+        self.canvas.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run one drawing op under the canvas lock and answer with its preview.
+    ///
+    /// The critical section applies `op` to the canvas and copies a
+    /// [`CanvasFrame`]; only after the lock is released does the heavy PNG
+    /// encoding run (on a blocking thread, see [`encode_preview`]), so another
+    /// tool can take the canvas lock while this preview is still encoding.
     async fn with_canvas<F>(&self, op: F) -> Result<CallToolResult, McpError>
     where
         F: FnOnce(&mut Canvas) -> Result<usize, CanvasError>,
     {
-        let mut guard = self.canvas.lock().await;
-        let Some(canvas) = guard.as_mut() else {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "尚未创建图纸。请先调用 create_canvas。",
-            )]));
+        let prepared = {
+            let mut guard = self.lock_canvas();
+            let Some(canvas) = guard.as_mut() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            match op(canvas) {
+                Ok(count) => Ok((count, canvas.frame(), canvas.width(), canvas.height())),
+                Err(err) => Err(err.to_string()),
+            }
         };
-        match op(canvas) {
-            Ok(count) => {
-                let png = encode_or_internal(canvas)?;
-                let width = canvas.width();
-                let height = canvas.height();
+        match prepared {
+            Ok((count, frame, width, height)) => {
+                let png = encode_preview(frame).await?;
                 image_result(
                     format!("已绘制 {count} 个像素，当前图纸 {width}x{height}。"),
                     png,
                 )
             }
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
         }
     }
 
@@ -706,7 +750,7 @@ impl PixelDraw {
         Parameters(SaveImageRequest { filename, output }): Parameters<SaveImageRequest>,
     ) -> Result<CallToolResult, McpError> {
         let frame = {
-            let guard = self.canvas.lock().await;
+            let guard = self.lock_canvas();
             let Some(canvas) = guard.as_ref() else {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(
                     "尚未创建图纸。请先调用 create_canvas。",
@@ -728,24 +772,32 @@ impl PixelDraw {
         };
         // Validate the derived `-pattern` name and preflight collisions before
         // encoding any PNG, so an illegal name or an existing target fails fast.
-        let names = match plan_exports(&self.output_dir, &base, roles, filename.is_none()) {
+        let autogenerated = filename.is_none();
+        let names = match plan_exports(&self.output_dir, &base, roles, autogenerated) {
             Ok(names) => names,
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         };
+        // Each PNG encodes on a blocking thread from the frame snapshot taken
+        // above: the canvas lock is long gone and the async workers stay free.
         let mut exports = Vec::new();
         for (role, name) in roles.iter().zip(&names) {
             let png = match role {
-                ExportRole::Pixel => encode_frame_or_internal(&frame)?,
-                ExportRole::Pattern => pattern::encode_png(&frame).map_err(|err| {
-                    McpError::internal_error(format!("图纸 PNG 编码失败: {err}"), None)
-                })?,
+                ExportRole::Pixel => encode_preview(frame.clone()).await?,
+                ExportRole::Pattern => encode_pattern(frame.clone()).await?,
             };
             exports.push((name.clone(), png));
         }
-        let paths = match persist_exports(&self.output_dir, &exports, filename.is_none()) {
-            Ok(paths) => paths,
-            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
-        };
+        let images: Vec<String> = exports
+            .iter()
+            .map(|(_, png)| STANDARD.encode(png))
+            .collect();
+        // The write phase (directory creation, temp file, atomic no-clobber
+        // persist) is heavy blocking I/O and runs on a blocking thread too.
+        let paths =
+            match persist_exports_on_disk(self.output_dir.clone(), exports, autogenerated).await {
+                Ok(paths) => paths,
+                Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+            };
         let mut content = vec![ContentBlock::text(format!(
             "已保存 {}x{}，output={}：{}",
             frame.width(),
@@ -757,8 +809,8 @@ impl PixelDraw {
                 .collect::<Vec<_>>()
                 .join(", ")
         ))];
-        for (_, png) in exports {
-            content.push(ContentBlock::image(STANDARD.encode(png), "image/png"));
+        for image in images {
+            content.push(ContentBlock::image(image, "image/png"));
         }
         Ok(CallToolResult::success(content))
     }
@@ -934,16 +986,44 @@ fn curve_path(points: &[[u32; 2]]) -> Result<Vec<(u32, u32)>, String> {
     Ok(points.iter().map(|[x, y]| (*x, *y)).collect())
 }
 
-fn encode_or_internal(canvas: &Canvas) -> Result<Vec<u8>, McpError> {
-    canvas
-        .encode_png_8x()
+/// Encode the 8x pixel preview on a blocking thread.
+///
+/// The nearest-neighbor rasterization and the PNG compression are heavy
+/// synchronous work and never run on the async workers. Only the owned
+/// [`CanvasFrame`] snapshot crosses over — no guard and no borrow of the
+/// canvas — so no canvas lock is held while the encoding runs.
+async fn encode_preview(frame: CanvasFrame) -> Result<Vec<u8>, McpError> {
+    tokio::task::spawn_blocking(move || frame.encode_png_8x())
+        .await
+        .map_err(|err| McpError::internal_error(format!("PNG 编码失败: {err}"), None))?
         .map_err(|err| McpError::internal_error(format!("PNG 编码失败: {err}"), None))
 }
 
-fn encode_frame_or_internal(frame: &CanvasFrame) -> Result<Vec<u8>, McpError> {
-    frame
-        .encode_png_8x()
-        .map_err(|err| McpError::internal_error(format!("PNG 编码失败: {err}"), None))
+/// Encode the bead-pattern sheet on a blocking thread.
+///
+/// The sheet layout, glyph cache lookups and PNG compression are heavy
+/// synchronous work; as with [`encode_preview`] only the owned
+/// [`CanvasFrame`] snapshot crosses over.
+async fn encode_pattern(frame: CanvasFrame) -> Result<Vec<u8>, McpError> {
+    tokio::task::spawn_blocking(move || pattern::encode_png(&frame))
+        .await
+        .map_err(|err| McpError::internal_error(format!("图纸 PNG 编码失败: {err}"), None))?
+        .map_err(|err| McpError::internal_error(format!("图纸 PNG 编码失败: {err}"), None))
+}
+
+/// Land a planned export set on disk on a blocking thread.
+///
+/// Directory creation, the temp-file write and the atomic no-clobber persist
+/// are blocking I/O, so they run off the async workers with owned data only.
+/// Error strings reach the caller unchanged.
+async fn persist_exports_on_disk(
+    output_dir: PathBuf,
+    exports: Vec<(String, Vec<u8>)>,
+    autogenerated: bool,
+) -> Result<Vec<PathBuf>, String> {
+    tokio::task::spawn_blocking(move || persist_exports(&output_dir, &exports, autogenerated))
+        .await
+        .map_err(|err| format!("保存失败：{err}"))?
 }
 
 fn region_message(outcome: &RegionOutcome, copy: bool) -> String {
@@ -1201,7 +1281,7 @@ mod tests {
         let before = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .encode_png_8x()
@@ -1209,7 +1289,7 @@ mod tests {
         let before_codes = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .codes()
@@ -1241,14 +1321,14 @@ mod tests {
         let after = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .encode_png_8x()
             .unwrap();
         assert_eq!(before, after);
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().codes(),
+            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
             before_codes
         );
     }
@@ -1270,7 +1350,7 @@ mod tests {
         let blank = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .encode_png_8x()
@@ -1288,7 +1368,10 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(drawn.is_error, Some(true));
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
 
         let ellipse = server
             .draw_ellipse(Parameters(DrawEllipseRequest {
@@ -1303,7 +1386,10 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(ellipse.is_error, Some(true));
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 2);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            2
+        );
         // Same width and height as the circle, but a different anchor, so the
         // second step is visible. One undo removes only the ellipse.
         let undone = server
@@ -1311,12 +1397,15 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(undone.is_error, Some(true));
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
 
         let before = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .encode_png_8x()
@@ -1364,13 +1453,16 @@ mod tests {
         let after = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .encode_png_8x()
             .unwrap();
         assert_eq!(before, after);
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
         server
             .undo(Parameters(UndoRequest { steps: None }))
             .await
@@ -1379,7 +1471,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .encode_png_8x()
@@ -1436,11 +1528,14 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(drawn.is_error, Some(true));
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
         let before = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .encode_png_8x()
@@ -1448,7 +1543,7 @@ mod tests {
         let before_codes = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .codes()
@@ -1502,17 +1597,20 @@ mod tests {
         let after = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .encode_png_8x()
             .unwrap();
         assert_eq!(before, after);
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().codes(),
+            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
             before_codes
         );
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
 
         let batched = server
             .draw_batch(Parameters(DrawBatchRequest {
@@ -1540,7 +1638,10 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(batched.is_error, Some(true));
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 2);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            2
+        );
         server
             .undo(Parameters(UndoRequest { steps: Some(1) }))
             .await
@@ -1549,14 +1650,17 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .encode_png_8x()
                 .unwrap(),
             before
         );
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1612,11 +1716,14 @@ mod tests {
                 .text
                 .contains("已绘制 3 个像素")
         );
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
         let before = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .encode_png_8x()
@@ -1624,7 +1731,7 @@ mod tests {
         let before_codes = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .codes()
@@ -1632,7 +1739,7 @@ mod tests {
         let background = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .background_code();
@@ -1723,27 +1830,30 @@ mod tests {
         let after = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .encode_png_8x()
             .unwrap();
         assert_eq!(before, after);
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().codes(),
+            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
             before_codes
         );
         assert_eq!(
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
             background
         );
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
 
         let batched = server
             .draw_batch(Parameters(DrawBatchRequest {
@@ -1769,7 +1879,10 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(batched.is_error, Some(true));
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 2);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            2
+        );
         server
             .undo(Parameters(UndoRequest { steps: Some(1) }))
             .await
@@ -1778,14 +1891,17 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .encode_png_8x()
                 .unwrap(),
             before
         );
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1813,7 +1929,7 @@ mod tests {
             assert_ne!(drawn.is_error, Some(true), "{drawn:?}");
         }
         let (before, png) = {
-            let guard = server.canvas.lock().await;
+            let guard = server.canvas.lock().unwrap();
             let canvas = guard.as_ref().unwrap();
             assert_eq!(canvas.undo_len(), 64);
             (canvas.codes().to_vec(), canvas.encode_png_8x().unwrap())
@@ -1852,7 +1968,7 @@ mod tests {
             .unwrap();
         assert_ne!(batched.is_error, Some(true), "{batched:?}");
         {
-            let guard = server.canvas.lock().await;
+            let guard = server.canvas.lock().unwrap();
             let canvas = guard.as_ref().unwrap();
             assert_eq!(canvas.undo_len(), 64);
             assert_eq!(canvas.codes(), before.as_slice());
@@ -1860,7 +1976,10 @@ mod tests {
             assert_eq!(canvas.background_code(), Some("H2"));
         }
         canvas_undo_all(&server, 64).await;
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 0);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            0
+        );
 
         server
             .create_canvas(Parameters(CreateCanvasRequest {
@@ -1892,7 +2011,7 @@ mod tests {
                 .contains("已绘制 128 个像素")
         );
         {
-            let guard = server.canvas.lock().await;
+            let guard = server.canvas.lock().unwrap();
             let canvas = guard.as_ref().unwrap();
             assert_eq!(canvas.undo_len(), 1);
             assert_eq!(canvas.codes()[0], Some("H7"));
@@ -1984,7 +2103,10 @@ mod tests {
             .unwrap();
         assert_ne!(undone.is_error, Some(true));
         assert_eq!(response_png(&undone), blank);
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 0);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            0
+        );
 
         let again = server
             .undo(Parameters(UndoRequest { steps: Some(1) }))
@@ -2016,7 +2138,10 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
         let undone = server
             .undo(Parameters(UndoRequest { steps: None }))
             .await
@@ -2085,7 +2210,10 @@ mod tests {
         assert_ne!(drawn.is_error, Some(true), "{drawn:?}");
         let painted = response_png(&drawn);
         assert_ne!(painted, blank);
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
 
         let mut too_many = points;
         too_many.push([0, 0]);
@@ -2130,7 +2258,7 @@ mod tests {
         );
         assert!(tool_text(&batch).contains("1024"), "{}", tool_text(&batch));
 
-        let guard = server.canvas.lock().await;
+        let guard = server.canvas.lock().unwrap();
         let canvas = guard.as_ref().unwrap();
         assert_eq!(canvas.encode_png_8x().unwrap(), painted);
         assert_eq!(canvas.undo_len(), 1);
@@ -2161,7 +2289,10 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 2);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            2
+        );
 
         let bad = server
             .undo(Parameters(UndoRequest { steps: Some(0) }))
@@ -2177,14 +2308,17 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .encode_png_8x()
                 .unwrap(),
             second
         );
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 2);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            2
+        );
 
         let one = server
             .undo(Parameters(UndoRequest { steps: None }))
@@ -2192,14 +2326,20 @@ mod tests {
             .unwrap();
         assert_ne!(one.is_error, Some(true), "{one:?}");
         assert_eq!(response_png(&one), first);
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
 
         let rest = server
             .undo(Parameters(UndoRequest { steps: Some(2) }))
             .await
             .unwrap();
         assert_eq!(response_png(&rest), blank);
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 0);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -2242,7 +2382,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(result.is_error, Some(true));
-            let guard = server.canvas.lock().await;
+            let guard = server.canvas.lock().unwrap();
             let canvas = guard.as_ref().unwrap();
             assert_eq!(canvas.mode(), PaletteMode::Colors24);
             assert_eq!(canvas.encode_png_8x().unwrap(), expected);
@@ -2273,7 +2413,7 @@ mod tests {
                 server
                     .canvas
                     .lock()
-                    .await
+                    .unwrap()
                     .as_ref()
                     .unwrap()
                     .encode_png_8x()
@@ -2325,7 +2465,7 @@ mod tests {
             second
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .encode_png_8x()
@@ -2367,12 +2507,12 @@ mod tests {
         let before_codes = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .codes()
             .to_vec();
-        let undo_before = server.canvas.lock().await.as_ref().unwrap().undo_len();
+        let undo_before = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
 
         let rejected = server
             .fill_background(Parameters(FillBackgroundRequest {
@@ -2389,11 +2529,11 @@ mod tests {
                 .contains("未知颜色")
         );
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().codes(),
+            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
             before_codes
         );
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().undo_len(),
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
             undo_before
         );
 
@@ -2414,7 +2554,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .codes()
@@ -2425,7 +2565,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2433,7 +2573,7 @@ mod tests {
         );
         assert!(text.contains("当前背景色为 中国红（F5）"));
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().undo_len(),
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
             undo_before + 1
         );
 
@@ -2449,7 +2589,7 @@ mod tests {
                 .contains("改写 0 个")
         );
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().undo_len(),
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
             undo_before + 1
         );
 
@@ -2459,21 +2599,21 @@ mod tests {
             .unwrap();
         assert_eq!(response_png(&undone), painted_png);
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().codes(),
+            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
             before_codes
         );
         assert_eq!(
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
             Some("H2")
         );
 
-        let backup = server.canvas.lock().await.clone();
+        let backup = server.canvas.lock().unwrap().clone();
         let bad_batch = server
             .draw_batch(Parameters(DrawBatchRequest {
                 ops: vec![
@@ -2494,18 +2634,18 @@ mod tests {
             .unwrap();
         assert_eq!(bad_batch.is_error, Some(true));
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().codes(),
+            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
             backup.as_ref().unwrap().codes()
         );
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().undo_len(),
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
             backup.as_ref().unwrap().undo_len()
         );
         assert_eq!(
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2526,26 +2666,29 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 2);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            2
+        );
         assert_eq!(
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
             Some("A4")
         );
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().codes()[0],
+            server.canvas.lock().unwrap().as_ref().unwrap().codes()[0],
             Some("H7")
         );
         assert_eq!(
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .codes()
@@ -2563,7 +2706,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2580,12 +2723,15 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 0);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            0
+        );
         assert_eq!(
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2619,7 +2765,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2637,7 +2783,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2675,13 +2821,16 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
             Some("F2")
         );
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 0);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            0
+        );
 
         let white = server
             .create_canvas(Parameters(CreateCanvasRequest {
@@ -2704,7 +2853,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2733,7 +2882,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2762,7 +2911,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2791,7 +2940,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2812,7 +2961,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2829,7 +2978,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2853,7 +3002,7 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -2867,14 +3016,14 @@ mod tests {
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
             Some("F2")
         );
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().codes()[0],
+            server.canvas.lock().unwrap().as_ref().unwrap().codes()[0],
             Some("H7")
         );
     }
@@ -2933,16 +3082,16 @@ mod tests {
         let before_codes = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .codes()
             .to_vec();
-        let undo = server.canvas.lock().await.as_ref().unwrap().undo_len();
+        let undo = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
         let background = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .background_code();
@@ -2971,18 +3120,18 @@ mod tests {
             }
         }
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().codes(),
+            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
             before_codes
         );
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().undo_len(),
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
             undo
         );
         assert_eq!(
             server
                 .canvas
                 .lock()
-                .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .background_code(),
@@ -3016,7 +3165,10 @@ mod tests {
             "内容无变化：源区域与目标内容一致，未修改画布。"
         );
         assert!(unchanged.content[1].as_image().is_some());
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 3);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            3
+        );
     }
 
     #[tokio::test]
@@ -3031,7 +3183,10 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
 
         let batched = server
             .draw_batch(Parameters(DrawBatchRequest {
@@ -3058,7 +3213,7 @@ mod tests {
         let codes = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .codes()
@@ -3068,30 +3223,36 @@ mod tests {
         // pixels runs after the move, so it overwrites the transplanted 正红.
         assert_eq!(codes[2], Some("A4"));
         assert_eq!(codes[3], Some("H7"));
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 2);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            2
+        );
 
         server
             .undo(Parameters(UndoRequest { steps: Some(1) }))
             .await
             .unwrap();
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().codes()[0],
+            server.canvas.lock().unwrap().as_ref().unwrap().codes()[0],
             Some("F2")
         );
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().codes()[1],
+            server.canvas.lock().unwrap().as_ref().unwrap().codes()[1],
             Some("H7")
         );
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().codes()[2],
+            server.canvas.lock().unwrap().as_ref().unwrap().codes()[2],
             Some("H2")
         );
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
 
         let before = server
             .canvas
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .unwrap()
             .codes()
@@ -3119,8 +3280,14 @@ mod tests {
             .unwrap();
         assert_eq!(bad.is_error, Some(true));
         assert!(tool_text(&bad).contains("批量第 2 步失败"));
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().codes(), before);
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
+            before
+        );
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
 
         let bad_move = server
             .draw_batch(Parameters(DrawBatchRequest {
@@ -3145,8 +3312,14 @@ mod tests {
             .unwrap();
         assert_eq!(bad_move.is_error, Some(true));
         assert!(tool_text(&bad_move).contains("目标区域越界"));
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().codes(), before);
-        assert_eq!(server.canvas.lock().await.as_ref().unwrap().undo_len(), 1);
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
+            before
+        );
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -3164,7 +3337,7 @@ mod tests {
             .await
             .unwrap();
         let (blank, full) = {
-            let mut guard = server.canvas.lock().await;
+            let mut guard = server.canvas.lock().unwrap();
             let canvas = guard.as_mut().unwrap();
             let blank = canvas.codes();
             for i in 0..crate::canvas::MAX_UNDO {
@@ -3209,7 +3382,7 @@ mod tests {
         );
 
         {
-            let guard = server.canvas.lock().await;
+            let guard = server.canvas.lock().unwrap();
             let canvas = guard.as_ref().unwrap();
             // Cells and the remembered background color both rolled back to
             // the pre-batch state, and the failed batch added no undo step.
@@ -3224,7 +3397,7 @@ mod tests {
             .undo(Parameters(UndoRequest { steps: Some(64) }))
             .await
             .unwrap();
-        let guard = server.canvas.lock().await;
+        let guard = server.canvas.lock().unwrap();
         let canvas = guard.as_ref().unwrap();
         assert_eq!(canvas.codes(), blank);
         assert_eq!(canvas.undo_len(), 0);
@@ -3246,7 +3419,7 @@ mod tests {
             .await
             .unwrap();
         {
-            let mut guard = server.canvas.lock().await;
+            let mut guard = server.canvas.lock().unwrap();
             let canvas = guard.as_mut().unwrap();
             for i in 0..crate::canvas::MAX_UNDO {
                 let update = PixelUpdate {
@@ -3260,7 +3433,7 @@ mod tests {
         }
 
         let frame = {
-            let guard = server.canvas.lock().await;
+            let guard = server.canvas.lock().unwrap();
             guard.as_ref().unwrap().frame()
         };
         let result = server
@@ -3281,8 +3454,159 @@ mod tests {
         );
         // Export copies the current frame only; the history is untouched.
         assert_eq!(
-            server.canvas.lock().await.as_ref().unwrap().undo_len(),
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
             crate::canvas::MAX_UNDO
         );
+    }
+
+    /// #43: the canvas lock is a plain `std::sync::Mutex`. Every critical
+    /// section is synchronous in-memory canvas work plus a frame snapshot, so
+    /// the lock needs no async mutex semantics and cannot be held across an
+    /// `.await` — this compiles that fact into the type.
+    #[test]
+    fn the_canvas_lock_is_a_plain_std_mutex() {
+        fn assert_std_sync_mutex(_: &Mutex<Option<Canvas>>) {}
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        assert_std_sync_mutex(&server.canvas);
+    }
+
+    /// #43: heavy PNG encoding and disk writes run only inside the blocking
+    /// seam. Pinned as a structural fact over this file: in the production code
+    /// (everything above `#[cfg(test)]`) each heavy operation — the 8x preview
+    /// encode, the bead-pattern sheet encode and the export write phase — has
+    /// exactly one call site, spelled as the body of a `spawn_blocking`
+    /// closure, and no async canvas mutex remains. A canvas critical section
+    /// therefore cannot reach encoding or writing.
+    #[test]
+    fn heavy_encoding_and_writes_live_only_in_the_blocking_seam() {
+        let source = include_str!("server.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            !production.contains("tokio::sync::Mutex"),
+            "an async canvas mutex returned"
+        );
+        for heavy in ["encode_png_8x(", "pattern::encode_png(", "persist_exports("] {
+            assert_eq!(
+                production.matches(heavy).count(),
+                1,
+                "{heavy} must have exactly one call site"
+            );
+        }
+        for seam in [
+            "spawn_blocking(move || frame.encode_png_8x())",
+            "spawn_blocking(move || pattern::encode_png(&frame))",
+            "spawn_blocking(move || persist_exports(&output_dir, &exports, autogenerated))",
+        ] {
+            assert!(
+                production.contains(seam),
+                "{seam} missing — heavy work escaped the blocking seam"
+            );
+        }
+    }
+
+    /// #43: the canvas lock is free while a preview encodes. On a
+    /// current-thread runtime `tokio::join!` polls the drawing tool first, so
+    /// the second branch runs strictly after the draw painted and snapshotted
+    /// its frame while the preview is still being encoded on the blocking
+    /// thread: `try_lock` must succeed, and `save_image` then exports exactly
+    /// the picture the draw returned. The interleaving is the poll order of
+    /// `join!` — no sleeps and no timing assumptions.
+    #[tokio::test(flavor = "current_thread")]
+    async fn drawing_releases_the_canvas_lock_while_the_preview_encodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        let (drawn, saved) = tokio::join!(
+            server.draw_line(Parameters(DrawLineRequest {
+                x0: 0,
+                y0: 0,
+                x1: 2,
+                y1: 0,
+                color: "纯黑".into(),
+                brush: Some(1),
+            })),
+            async {
+                // Strictly after the draw's first poll: the paint and the frame
+                // snapshot are done and the preview encodes off-thread, so the
+                // canvas lock must already be free again.
+                assert!(
+                    server.canvas.try_lock().is_ok(),
+                    "the canvas lock is held while a preview encodes"
+                );
+                server
+                    .save_image(Parameters(SaveImageRequest {
+                        filename: Some("after-line".into()),
+                        output: ExportOutput::Pixel,
+                    }))
+                    .await
+            }
+        );
+        let drawn = drawn.unwrap();
+        let saved = saved.unwrap();
+        let drawn_png = response_png(&drawn);
+        assert_ne!(saved.is_error, Some(true));
+        // The export snapshotted after the draw painted, so the landed pixel
+        // file is byte-for-byte the preview the draw returned.
+        assert_eq!(
+            fs::read(dir.path().join("after-line.png")).unwrap(),
+            drawn_png
+        );
+    }
+
+    /// #43: the canvas lock is equally free while `save_image` encodes and
+    /// writes. `join!` polls the export first (frame snapshot, name preflight,
+    /// then the blocking encode and write), so the second branch runs while
+    /// that export is still in flight: the drawing tool gets the canvas lock
+    /// immediately and the landed files are exactly the pre-draw frame.
+    #[tokio::test(flavor = "current_thread")]
+    async fn saving_releases_the_canvas_lock_while_encoding_and_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        server
+            .draw_pixels(Parameters(DrawPixelsRequest {
+                pixels: "0 0 纯黑".into(),
+                brush: None,
+            }))
+            .await
+            .unwrap();
+        let before = {
+            let guard = server.canvas.lock().unwrap();
+            guard.as_ref().unwrap().frame()
+        };
+        let (saved, drawn) = tokio::join!(
+            server.save_image(Parameters(SaveImageRequest {
+                filename: Some("pair".into()),
+                output: ExportOutput::Both,
+            })),
+            async {
+                assert!(
+                    server.canvas.try_lock().is_ok(),
+                    "the canvas lock is held while an export encodes or writes"
+                );
+                server
+                    .draw_pixels(Parameters(DrawPixelsRequest {
+                        pixels: "3 3 正红".into(),
+                        brush: None,
+                    }))
+                    .await
+            }
+        );
+        let saved = saved.unwrap();
+        let drawn = drawn.unwrap();
+        assert_ne!(saved.is_error, Some(true));
+        // The export snapshotted before the second branch painted: the landed
+        // pair is exactly the pre-draw frame, while the draw's preview shows
+        // the added bead.
+        assert_eq!(
+            fs::read(dir.path().join("pair.png")).unwrap(),
+            before.encode_png_8x().unwrap()
+        );
+        assert_eq!(
+            fs::read(dir.path().join("pair-pattern.png")).unwrap(),
+            crate::pattern::encode_png(&before).unwrap()
+        );
+        assert_ne!(response_png(&drawn), before.encode_png_8x().unwrap());
     }
 }
