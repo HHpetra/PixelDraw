@@ -257,6 +257,146 @@ fn cli_help_and_unknown_argument_exit_without_a_handshake() {
     assert!(!unknown.wait().success());
 }
 
+/// #82 (T5)：`pixeldraw verify-log` 的 CLI 边界 —— 真实导出的 bfp 三件套重放
+/// 通过（退出码 0），正文被改一个字节后非 0 退出并报正文哈希与期望 / 实际值；
+/// 缺日志路径、未知选项、`--bfp` 缺值与日志缺失都非 0 退出，参数错误带可读
+/// 用法提示。
+#[test]
+fn verify_log_cli_replays_an_exported_trio_and_exits_nonzero_on_tampering() {
+    let output = tempfile::tempdir().expect("output directory");
+    let cwd = tempfile::tempdir().expect("separate working directory");
+    let mut process = Process::spawn(
+        cwd.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "verify-log-test", "version": "1.0.0"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{
+            "width":2,"height":2,"ops":[{"type":"pixels","pixels":"0 0 正红"}],"preview":"none"}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{
+            "ops":[{"type":"pixels","pixels":"1 1 纯黑"}],"preview":"none"}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let undone = process.request(
+        4,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":1}}),
+    );
+    assert_ne!(undone["isError"], true, "{undone}");
+    // `output` 省略走默认 bfp 三件套（线上的真实默认值路径）。
+    let saved = process.request(
+        5,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"session","return_preview":"none"}}),
+    );
+    assert_ne!(saved["isError"], true, "{saved}");
+
+    let binary = env!("CARGO_BIN_EXE_pixeldraw");
+    let zst = output.path().join("session.bflog.jsonl.zst");
+    let bfp = output.path().join("session.bfp");
+
+    // 三件套 + `--bfp` 全对：退出码 0，stdout 报校验通过。
+    let pass = std::process::Command::new(binary)
+        .args([
+            "verify-log",
+            zst.to_str().unwrap(),
+            "--bfp",
+            bfp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run verify-log");
+    assert!(
+        pass.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&pass.stdout).contains("校验通过"),
+        "{}",
+        String::from_utf8_lossy(&pass.stdout)
+    );
+
+    // 正文改一个字节（header 的时间年份首位）：非 0 退出 + 期望 / 实际哈希。
+    let mut body = zstd::decode_all(std::fs::read(&zst).unwrap().as_slice()).unwrap();
+    let marker = b"\"created_at_utc\":\"";
+    let at = body
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .expect("header 时间字段")
+        + marker.len();
+    assert_eq!(body[at], b'2', "年份首位应为 2");
+    body[at] = b'1';
+    let tampered = output.path().join("tampered.bflog.jsonl");
+    std::fs::write(&tampered, &body).unwrap();
+    let fail = std::process::Command::new(binary)
+        .args(["verify-log", tampered.to_str().unwrap()])
+        .output()
+        .expect("run verify-log");
+    assert!(!fail.status.success());
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("正文哈希不符"), "{stderr}");
+    assert!(
+        stderr.contains("期望") && stderr.contains("实际"),
+        "{stderr}"
+    );
+
+    // 参数错误：非 0 退出 + 同一行用法提示。
+    for args in [
+        vec!["verify-log"],
+        vec!["verify-log", "a.jsonl", "--bfp"],
+        vec!["verify-log", "a.jsonl", "--wtf"],
+    ] {
+        let bad = std::process::Command::new(binary)
+            .args(&args)
+            .output()
+            .expect("run verify-log");
+        assert!(!bad.status.success(), "{args:?}");
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&bad.stdout),
+            String::from_utf8_lossy(&bad.stderr)
+        );
+        assert!(
+            out.contains("用法：pixeldraw verify-log <log-path> [--bfp <bfp-path>]"),
+            "{args:?} → {out}"
+        );
+    }
+
+    // 日志缺失：非 0 退出 + 点名路径。
+    let missing = std::process::Command::new(binary)
+        .args([
+            "verify-log",
+            output.path().join("nope.jsonl").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run verify-log");
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("无法读取日志文件"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+}
+
 #[test]
 fn stdio_exports_both_with_empty_background_and_clear() {
     let output = tempfile::tempdir().unwrap();
