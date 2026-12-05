@@ -117,7 +117,7 @@ pub(crate) struct DrawRectRequest {
     pub(crate) x1: u32,
     /// 对角终点 Y
     pub(crate) y1: u32,
-    /// 颜色
+    /// 规范化色号（当前色表的中文名或 MARD 色号）
     pub(crate) color: String,
     /// true 为填充，false 为描边
     pub(crate) fill: bool,
@@ -142,7 +142,7 @@ pub(crate) struct DrawTriangleRequest {
     pub(crate) x2: u32,
     /// 顶点 C 的 Y
     pub(crate) y2: u32,
-    /// 颜色
+    /// 规范化色号（当前色表的中文名或 MARD 色号）
     pub(crate) color: String,
     /// true 为填充，false 为描边
     pub(crate) fill: bool,
@@ -162,7 +162,7 @@ pub(crate) struct DrawCircleRequest {
     /// 直径（格子数），必须 ≥ 1；超过 512 按 512。圆占据 diameter×diameter 格
     #[schemars(range(min = 1))]
     pub(crate) diameter: u32,
-    /// 颜色
+    /// 规范化色号（当前色表的中文名或 MARD 色号）
     pub(crate) color: String,
     /// true 为填充，false 为该填充的 1 格轮廓
     pub(crate) fill: bool,
@@ -185,7 +185,7 @@ pub(crate) struct DrawEllipseRequest {
     /// 高度（格子数），必须 ≥ 1；超过 512 按 512。宽高相等时与同直径的圆逐格相同
     #[schemars(range(min = 1))]
     pub(crate) height: u32,
-    /// 颜色
+    /// 规范化色号（当前色表的中文名或 MARD 色号）
     pub(crate) color: String,
     /// true 为填充，false 为该填充的 1 格轮廓
     pub(crate) fill: bool,
@@ -206,7 +206,7 @@ pub(crate) struct DrawDiamondRequest {
     pub(crate) rx: u32,
     /// 垂直菱形半轴（从中心格向一侧的格数）。高度为 2*ry+1。超过 255 按 255。不是已废止的椭圆 ry
     pub(crate) ry: u32,
-    /// 颜色
+    /// 规范化色号（当前色表的中文名或 MARD 色号）
     pub(crate) color: String,
     /// true 为填充，false 为该填充的 1 格轮廓
     pub(crate) fill: bool,
@@ -247,7 +247,7 @@ pub(crate) struct DrawCurveRequest {
     // bound can drift from the runtime limit (locked in `mod tests`).
     #[schemars(extend("minItems" = 2, "maxItems" = MAX_CURVE_POINTS))]
     pub(crate) points: Vec<[u32; 2]>,
-    /// 颜色
+    /// 规范化色号（当前色表的中文名或 MARD 色号）
     pub(crate) color: String,
     /// 线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 draw_pixels 一致），坐标不必对齐网格。
     #[serde(default)]
@@ -360,7 +360,7 @@ pub(crate) struct DrawBatchRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SaveImageRequest {
-    /// 可选文件名，例如 `cat.png`，不填则按时间戳自动命名，重名时最多尝试 100 个数字后缀。不覆盖已有文件。仅允许 ASCII 字母、数字、点、下划线和连字符；禁止路径、空名、尾点及 Windows 设备名，补全 .png 后最多 200 字节。
+    /// 可选文件名，例如 `cat.png`，不填则按时间戳自动命名。不覆盖已有文件。仅允许 ASCII 字母、数字、点、下划线和连字符；禁止路径、空名、尾点、空主干名（`.png`、`..png`）、以 `.` 或 `-` 开头的名字（`.hidden.png`、`-a.png`）、Windows 设备名，补全 .png 后最多 200 字节。自动命名重名时最多尝试 100 个数字后缀；`both` 的后缀插在 `-pattern` 之前（`<base>-<n>.png` + `<base>-<n>-pattern.png`）。
     pub(crate) filename: Option<String>,
     /// pixel（默认）：8 倍像素画；pattern：四边序号、逐格色号、计数线与色号数量图例的 PNG；both：两者。
     #[serde(default)]
@@ -541,40 +541,53 @@ impl BatchPixelsBudget {
     }
 }
 
-/// `draw_batch` pre-execution pass over its `pixels` ops: parse each payload
-/// exactly once with [`parse_pixels`] and enforce the aggregate budgets —
-/// [`MAX_BATCH_PIXEL_BYTES`] raw bytes summed over every `pixels` string and
-/// [`MAX_STAMPS`] stamps summed over every parsed triplet — before the first op
-/// runs. The result aligns with `ops`: `None` marks a non-`pixels` op and each
-/// `Some` carries that payload's parse outcome, so execution reuses this parse
-/// instead of tokenizing twice and still reports a malformed payload in op
-/// order with the original message (a payload that fails to parse contributes
-/// no triplets, and the batch is rejected at that op anyway).
+/// `draw_batch` pre-execution pass over its `pixels` ops: enforce the aggregate
+/// budgets — [`MAX_BATCH_PIXEL_BYTES`] raw bytes summed over every `pixels`
+/// string and [`MAX_STAMPS`] stamps summed over every parsed triplet — before
+/// the first op runs. The byte budget is checked first and needs no parsing, so
+/// an over-budget batch never allocates a parse result; the stamp budget is
+/// checked while parsing, short-circuiting on the op that crosses it. The result
+/// aligns with `ops`: `None` marks a non-`pixels` op and each `Some` carries that
+/// payload's parse outcome, so execution reuses this parse instead of tokenizing
+/// twice and still reports a malformed payload in op order with the original
+/// message (a payload that fails to parse contributes no triplets, and the batch
+/// is rejected at that op anyway).
 pub(crate) fn parse_batch_pixels(
     ops: &[DrawOp],
 ) -> Result<Vec<Option<ParsedPixels>>, BatchPixelsBudget> {
-    let parsed: Vec<Option<ParsedPixels>> = ops
-        .iter()
-        .map(|op| match op {
-            DrawOp::Pixels(DrawPixelsRequest { pixels, .. }) => Some(parse_pixels(pixels)),
-            _ => None,
-        })
-        .collect();
+    // Pass 1 sums the raw byte lengths only. Measuring needs no tokenizing, so
+    // an over-budget batch is rejected before a single `parse_pixels` allocation
+    // happens — the old order allocated every payload first and checked after.
     let mut bytes = 0usize;
-    let mut stamps = 0usize;
-    for (op, parsed) in ops.iter().zip(&parsed) {
+    for op in ops {
         if let DrawOp::Pixels(DrawPixelsRequest { pixels, .. }) = op {
             bytes += pixels.len();
-        }
-        if let Some(Ok(updates)) = parsed {
-            stamps += updates.len();
         }
     }
     if bytes > MAX_BATCH_PIXEL_BYTES {
         return Err(BatchPixelsBudget::Bytes(bytes));
     }
-    if stamps > MAX_STAMPS {
-        return Err(BatchPixelsBudget::Stamps(stamps));
+
+    // Pass 2 parses each payload exactly once and short-circuits the stamp
+    // budget on the op that crosses it, instead of finishing the whole batch
+    // first. The reported total is therefore the running sum at the crossing
+    // op, which is always above the cap by at least one.
+    let mut stamps = 0usize;
+    let mut parsed = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            DrawOp::Pixels(DrawPixelsRequest { pixels, .. }) => {
+                let outcome = parse_pixels(pixels);
+                if let Ok(updates) = &outcome {
+                    stamps += updates.len();
+                    if stamps > MAX_STAMPS {
+                        return Err(BatchPixelsBudget::Stamps(stamps));
+                    }
+                }
+                parsed.push(Some(outcome));
+            }
+            _ => parsed.push(None),
+        }
     }
     Ok(parsed)
 }
@@ -1003,6 +1016,58 @@ mod tests {
             "{parsed:?}"
         );
         assert_eq!(parsed[2].as_ref().unwrap().as_ref().unwrap().len(), 1);
+    }
+
+    /// #202: the byte budget is measured before any payload is parsed, so the
+    /// reported total is the complete byte sum even when a later payload is
+    /// malformed — measuring never depends on a parse outcome.
+    #[test]
+    fn batch_pixels_bytes_are_summed_before_any_payload_is_parsed() {
+        fn op(pixels: String) -> DrawOp {
+            DrawOp::Pixels(DrawPixelsRequest {
+                pixels,
+                brush: None,
+            })
+        }
+        let chunk = " ".repeat(700_000);
+        // Three 700 kB payloads plus a malformed tail total 2,100,003 bytes,
+        // above the 2 MiB (2,097,152 byte) cap. Every payload is under the
+        // per-call 1 MiB limit, and the tail's parse outcome must not influence
+        // the byte verdict.
+        let err = parse_batch_pixels(&[
+            op(chunk.clone()),
+            op(chunk.clone()),
+            op(chunk),
+            op("3 3".into()),
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(&err, BatchPixelsBudget::Bytes(total) if *total == 2_100_003),
+            "{err:?}"
+        );
+    }
+
+    /// #202: the stamp budget short-circuits on the op that crosses it, so the
+    /// reported total is the running sum at that op rather than the sum of the
+    /// whole batch (which would keep parsing and allocating every later op).
+    #[test]
+    fn batch_pixels_stamps_short_circuit_on_the_crossing_op() {
+        fn op(pixels: String) -> DrawOp {
+            DrawOp::Pixels(DrawPixelsRequest {
+                pixels,
+                brush: None,
+            })
+        }
+        // Each payload parses to 32,769 stamps: two are under the 65,536 cap,
+        // the second crosses it. A full-batch sum would report 98,307.
+        let chunk = "0 0 H2 ".repeat(MAX_STAMPS / 2 + 1);
+        assert_eq!(parse_pixels(&chunk).unwrap().len(), MAX_STAMPS / 2 + 1);
+        let err =
+            parse_batch_pixels(&[op(chunk.clone()), op(chunk.clone()), op(chunk)]).unwrap_err();
+        assert!(
+            matches!(&err, BatchPixelsBudget::Stamps(total) if *total == MAX_STAMPS + 2),
+            "{err:?}"
+        );
     }
 
     /// Every single-tool request body rejects unknown fields instead of
