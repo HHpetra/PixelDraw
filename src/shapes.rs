@@ -205,46 +205,67 @@ impl EllipseRaster {
     }
 }
 
-/// Per-row spans of a cell-anchored diamond, in absolute coordinates.
+/// Inclusive columns whose doubled center offset `|2*col + 1 - width|` is at
+/// most `max_dx`.
+///
+/// A direct offset bound (not a squared one): `col` runs over
+/// `ceil((width - 1 - max_dx) / 2)` ..= `floor((width - 1 + max_dx) / 2)`, so
+/// the parity of the cell centers falls out of the rounding instead of a
+/// second rule.
+fn offset_span(width: i64, max_dx: i64) -> Option<(i64, i64)> {
+    // ceil((width - 1 - max_dx) / 2).
+    let span_start = width - 1 - max_dx;
+    let col_min = (if span_start >= 0 {
+        (span_start + 1) / 2
+    } else {
+        span_start / 2
+    })
+    .max(0);
+    let col_max = ((width - 1 + max_dx) / 2).min(width - 1);
+    (col_min <= col_max).then_some((col_min, col_max))
+}
+
+/// Per-row spans of a top-left anchored pixel diamond, in absolute coordinates.
 struct DiamondRaster {
-    cx: i64,
-    cy: i64,
-    rx: i64,
-    ry: i64,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
 }
 
 impl DiamondRaster {
-    fn new(cx: i32, cy: i32, rx: i32, ry: i32) -> Self {
+    fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
         Self {
-            cx: i64::from(cx),
-            cy: i64::from(cy),
-            rx: i64::from(rx),
-            ry: i64::from(ry),
+            x: i64::from(x),
+            y: i64::from(y),
+            width: i64::from(width),
+            height: i64::from(height),
         }
     }
 
     /// Inclusive absolute rows the diamond occupies.
     fn rows(&self) -> (i64, i64) {
-        (self.cy - self.ry, self.cy + self.ry)
+        (self.y, self.y + self.height - 1)
     }
 
     /// Inclusive absolute column span of the fill on row `py`.
     ///
-    /// `|di|*ry + |dj|*rx <= rx*ry` solved for `di`, so the half-width on a
-    /// row is `rx * (ry - |dj|) / ry` floored. `ry = 0` is the axis row and
-    /// keeps the full width; `rx = 0` collapses every row to column 0.
+    /// A cell's doubled center offsets are `dx2 = |2*(gx-x)+1-w|` and
+    /// `dy2 = |2*(gy-y)+1-h|`, and the cell is filled when
+    /// `dx2*h + dy2*w <= w*h`. On one row `dy2` is fixed, so the rule solves to
+    /// `dx2 <= w*(h-dy2)/h` (floored) and [`offset_span`] turns that offset
+    /// bound into the inclusive column interval. `h - dy2` is always `>= 1`;
+    /// when the floored bound is `0` and the row has no cell center on the
+    /// axis (even width), the row is empty — exactly what the rule says.
     fn span(&self, py: i64) -> Option<(i64, i64)> {
-        let dj = py - self.cy;
-        if dj.abs() > self.ry {
+        let row = py - self.y;
+        if row < 0 || row >= self.height {
             return None;
         }
-        let half_width = if self.ry == 0 {
-            self.rx
-        } else {
-            self.rx * (self.ry - dj.abs()) / self.ry
-        };
-        let (lo, hi) = (self.cx - half_width, self.cx + half_width);
-        (lo <= hi).then_some((lo, hi))
+        let dy2 = (2 * row + 1 - self.height).abs();
+        let max_dx = self.width * (self.height - dy2) / self.height;
+        let (col_min, col_max) = offset_span(self.width, max_dx)?;
+        Some((self.x + col_min, self.x + col_max))
     }
 }
 
@@ -571,41 +592,45 @@ fn ellipse_fill_points_inner(
     fill_spans(raster.rows(), clip, |py| raster.span(py))
 }
 
-/// Filled pixel diamond centered on cell `(cx, cy)`.
+/// Filled pixel diamond inside the top-left anchored bounding box
+/// `[x, x + width) × [y, y + height)`.
 ///
-/// `rx` and `ry` are non-negative diamond half-axes: cells from the center to
-/// one side. The diamond occupies `(2*rx+1) × (2*ry+1)` cells. A cell
-/// `(x, y)` is inside when its center lies in the diamond, i.e.
-/// `|x-cx|*ry + |y-cy|*rx <= rx*ry`. There is no coverage test and no second
-/// rule. `rx = 0` is a vertical bar, `ry = 0` is a horizontal bar, and both
-/// 0 is the center cell — the same inequality, with no special case.
-/// Callers clamp half-axes above 255.
+/// A cell `(gx, gy)` is inside when its center satisfies the diamond rule over
+/// the box: with the doubled center offsets `dx2 = |2*(gx-x)+1-width|` and
+/// `dy2 = |2*(gy-y)+1-height|`, the cell is filled when
+/// `dx2 * height + dy2 * width <= width * height`. There is no coverage test
+/// and no second rule, so odd and even sides are both supported and the fill
+/// is strictly symmetric left/right and up/down. `width` and `height` must be
+/// >= 1. Callers clamp values above 512.
 ///
 /// The canvas always clips, so this unclipped form stays for tests.
 #[cfg(test)]
-pub fn diamond_fill_points(cx: i32, cy: i32, rx: i32, ry: i32) -> Vec<(i32, i32)> {
-    diamond_fill_points_inner(cx, cy, rx, ry, None)
+pub fn diamond_fill_points(x: i32, y: i32, width: i32, height: i32) -> Vec<(i32, i32)> {
+    diamond_fill_points_inner(x, y, width, height, None)
 }
 
 /// `diamond_fill_points` restricted to `clip`; no clipped-away cell is allocated.
 pub fn diamond_fill_points_clipped(
-    cx: i32,
-    cy: i32,
-    rx: i32,
-    ry: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
     clip: Clip,
 ) -> Vec<(i32, i32)> {
-    diamond_fill_points_inner(cx, cy, rx, ry, Some(clip))
+    diamond_fill_points_inner(x, y, width, height, Some(clip))
 }
 
 fn diamond_fill_points_inner(
-    cx: i32,
-    cy: i32,
-    rx: i32,
-    ry: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
     clip: Option<Clip>,
 ) -> Vec<(i32, i32)> {
-    let raster = DiamondRaster::new(cx, cy, rx, ry);
+    if width < 1 || height < 1 {
+        return Vec::new();
+    }
+    let raster = DiamondRaster::new(x, y, width, height);
     fill_spans(raster.rows(), clip, |py| raster.span(py))
 }
 
@@ -614,29 +639,32 @@ fn diamond_fill_points_inner(
 ///
 /// The canvas always clips, so this unclipped form stays for tests.
 #[cfg(test)]
-pub fn diamond_stroke_points(cx: i32, cy: i32, rx: i32, ry: i32) -> Vec<(i32, i32)> {
-    diamond_stroke_points_inner(cx, cy, rx, ry, None)
+pub fn diamond_stroke_points(x: i32, y: i32, width: i32, height: i32) -> Vec<(i32, i32)> {
+    diamond_stroke_points_inner(x, y, width, height, None)
 }
 
 /// `diamond_stroke_points` restricted to `clip`; no clipped-away cell is allocated.
 pub fn diamond_stroke_points_clipped(
-    cx: i32,
-    cy: i32,
-    rx: i32,
-    ry: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
     clip: Clip,
 ) -> Vec<(i32, i32)> {
-    diamond_stroke_points_inner(cx, cy, rx, ry, Some(clip))
+    diamond_stroke_points_inner(x, y, width, height, Some(clip))
 }
 
 fn diamond_stroke_points_inner(
-    cx: i32,
-    cy: i32,
-    rx: i32,
-    ry: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
     clip: Option<Clip>,
 ) -> Vec<(i32, i32)> {
-    let raster = DiamondRaster::new(cx, cy, rx, ry);
+    if width < 1 || height < 1 {
+        return Vec::new();
+    }
+    let raster = DiamondRaster::new(x, y, width, height);
     outline_spans(raster.rows(), clip, |py| raster.span(py))
 }
 
@@ -1437,47 +1465,61 @@ mod tests {
         }
     }
 
-    /// Cells whose centers lie in the L1 diamond `|di|*ry + |dj|*rx <= rx*ry`.
-    /// Independent of [`diamond_fill_points`].
-    fn oracle_diamond(cx: i32, cy: i32, rx: i32, ry: i32) -> HashSet<(i32, i32)> {
+    /// Cells whose centers satisfy the pixel diamond's bounding-box rule.
+    ///
+    /// For the box `[x, x + width) × [y, y + height)` and the doubled cell-center
+    /// offsets `dx2 = |2*(gx - x) + 1 - width|`, `dy2 = |2*(gy - y) + 1 - height|`,
+    /// cell `(gx, gy)` is filled when `dx2 * height + dy2 * width <= width * height`
+    /// (the `i128` products cannot overflow). Independent of
+    /// [`diamond_fill_points`]: it iterates the box cell by cell instead of
+    /// solving per-row column spans.
+    fn oracle_diamond(x: i32, y: i32, width: i32, height: i32) -> HashSet<(i32, i32)> {
+        let w = i128::from(width);
+        let h = i128::from(height);
         let mut cells = HashSet::new();
-        let limit = i64::from(rx) * i64::from(ry);
-        for y in (cy - ry)..=(cy + ry) {
-            for x in (cx - rx)..=(cx + rx) {
-                let di = i64::from(x - cx).abs();
-                let dj = i64::from(y - cy).abs();
-                if di * i64::from(ry) + dj * i64::from(rx) <= limit {
-                    cells.insert((x, y));
+        for row in 0..height {
+            for col in 0..width {
+                let dx2 = (2 * i128::from(col) + 1 - w).abs();
+                let dy2 = (2 * i128::from(row) + 1 - h).abs();
+                if dx2 * h + dy2 * w <= w * h {
+                    cells.insert((x + col, y + row));
                 }
             }
         }
         cells
     }
 
-    fn assert_diamond_extent(fill: &HashSet<(i32, i32)>, cx: i32, cy: i32, rx: i32, ry: i32) {
-        assert_eq!(fill.iter().map(|p| p.0).min(), Some(cx - rx));
-        assert_eq!(fill.iter().map(|p| p.0).max(), Some(cx + rx));
-        assert_eq!(fill.iter().map(|p| p.1).min(), Some(cy - ry));
-        assert_eq!(fill.iter().map(|p| p.1).max(), Some(cy + ry));
-        assert!(fill.iter().all(|&(x, y)| {
-            (cx - rx..=cx + rx).contains(&x) && (cy - ry..=cy + ry).contains(&y)
-        }));
-        assert!(fill.contains(&(cx + rx, cy)), "missing right tip");
-        assert!(fill.contains(&(cx - rx, cy)), "missing left tip");
-        assert!(fill.contains(&(cx, cy + ry)), "missing bottom tip");
-        assert!(fill.contains(&(cx, cy - ry)), "missing top tip");
+    /// Filled cells per row inside the bounding box, top to bottom.
+    fn box_row_widths(
+        fill: &HashSet<(i32, i32)>,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Vec<i32> {
+        (0..height)
+            .map(|row| row_width(fill, y + row, x, width))
+            .collect()
     }
 
-    fn assert_diamond_symmetry(fill: &HashSet<(i32, i32)>, cx: i32, cy: i32) {
-        for &(x, y) in fill {
-            let di = x - cx;
-            let dj = y - cy;
-            for (sx, sy) in [(di, dj), (-di, dj), (di, -dj), (-di, -dj)] {
+    /// Four-way symmetry inside the bounding box: mirroring a filled cell left
+    /// to right, top to bottom, or both lands on a filled cell again.
+    fn assert_box_symmetry(fill: &HashSet<(i32, i32)>, x: i32, y: i32, width: i32, height: i32) {
+        for &(px, py) in fill {
+            let col = px - x;
+            let row = py - y;
+            assert!(
+                (0..width).contains(&col) && (0..height).contains(&row),
+                "({px},{py}) left the {width}x{height} bounding box"
+            );
+            for (mirror_col, mirror_row) in [
+                (width - 1 - col, row),
+                (col, height - 1 - row),
+                (width - 1 - col, height - 1 - row),
+            ] {
                 assert!(
-                    fill.contains(&(cx + sx, cy + sy)),
-                    "symmetry broke at ({x},{y}) -> ({},{})",
-                    cx + sx,
-                    cy + sy
+                    fill.contains(&(x + mirror_col, y + mirror_row)),
+                    "symmetry broke at ({px},{py}) in {width}x{height}"
                 );
             }
         }
@@ -1485,111 +1527,125 @@ mod tests {
 
     #[test]
     fn diamond_matches_cell_center_oracle() {
-        for rx in 0..=32 {
-            for ry in 0..=32 {
-                let fill = unique(&diamond_fill_points(0, 0, rx, ry));
+        for width in 1..=24 {
+            for height in 1..=24 {
+                let fill = unique(&diamond_fill_points(-2, 3, width, height));
                 assert_eq!(
                     fill,
-                    oracle_diamond(0, 0, rx, ry),
-                    "rx={rx} ry={ry} drifted from the cell-center predicate"
+                    oracle_diamond(-2, 3, width, height),
+                    "{width}x{height} drifted from the cell-center predicate"
                 );
-                assert_diamond_extent(&fill, 0, 0, rx, ry);
-                assert_diamond_symmetry(&fill, 0, 0);
-                let turned = unique(&diamond_fill_points(0, 0, ry, rx));
+                assert_box_symmetry(&fill, -2, 3, width, height);
+                // Transposing the box swaps the roles of the anchor: the
+                // transposed fill of (x, y, width, height) is the fill of
+                // (y, x, height, width).
+                let turned = unique(&diamond_fill_points(3, -2, height, width));
                 let transpose: HashSet<(i32, i32)> = turned.iter().map(|&(x, y)| (y, x)).collect();
-                assert_eq!(fill, transpose, "rx={rx} ry={ry} is not the transpose");
-                if rx == ry {
-                    assert_eq!(fill, turned, "rx={rx} is not a square diamond");
-                    if rx >= 1 {
-                        assert!(
-                            !fill.contains(&(rx, ry)),
-                            "rx={rx} filled the bounding-box corner"
-                        );
-                    }
-                    for y in -rx..=rx {
-                        for x in -rx..=rx {
-                            assert_eq!(
-                                fill.contains(&(x, y)),
-                                x.abs() + y.abs() <= rx,
-                                "square diamond ({x},{y}) rx={rx}"
-                            );
-                        }
-                    }
-                }
-                if rx == 0 && ry == 0 {
-                    assert_eq!(fill, HashSet::from([(0, 0)]));
-                } else if rx == 0 {
-                    assert!(
-                        fill.iter().all(|&(x, _)| x == 0),
-                        "rx=0 is not a vertical bar"
+                assert_eq!(fill, transpose, "{width}x{height} is not the transpose");
+                if height % 2 == 1 {
+                    // The middle row of an odd height sits on the box center
+                    // line and spans the full box.
+                    assert_eq!(
+                        row_width(&fill, 3 + height / 2, -2, width),
+                        width,
+                        "{width}x{height} middle row"
                     );
-                    assert_eq!(fill.len(), (2 * ry + 1) as usize);
-                } else if ry == 0 {
-                    assert!(
-                        fill.iter().all(|&(_, y)| y == 0),
-                        "ry=0 is not a horizontal bar"
-                    );
-                    assert_eq!(fill.len(), (2 * rx + 1) as usize);
                 }
             }
         }
-        for &(cx, cy, rx, ry) in &[
-            (5, 7, 9, 4),
-            (1, 0, 0, 0),
-            (4, 4, 0, 6),
-            (3, 8, 11, 0),
+        for &(x, y, width, height) in &[
+            (5, 7, 9, 16),
+            (1, 0, 1, 1),
+            (4, 4, 2, 3),
+            (3, 8, 6, 2),
             (-3, 2, 15, 6),
-            (0, 0, 255, 255),
-            (0, 0, 255, 0),
-            (0, 0, 0, 255),
-            (2, 3, 255, 1),
-            (1, 1, 128, 64),
-            (8, 8, 64, 128),
+            (0, 0, 512, 3),
+            (0, 0, 3, 512),
+            (2, 2, 512, 512),
         ] {
-            let fill = unique(&diamond_fill_points(cx, cy, rx, ry));
+            let fill = unique(&diamond_fill_points(x, y, width, height));
             assert_eq!(
                 fill,
-                oracle_diamond(cx, cy, rx, ry),
-                "center ({cx},{cy}) rx={rx} ry={ry}"
+                oracle_diamond(x, y, width, height),
+                "anchor ({x},{y}) {width}x{height}"
             );
-            assert_diamond_extent(&fill, cx, cy, rx, ry);
-            assert_diamond_symmetry(&fill, cx, cy);
-            let swapped = unique(&diamond_fill_points(cx, cy, ry, rx));
-            let transpose: HashSet<(i32, i32)> = fill
-                .iter()
-                .map(|&(x, y)| (cx + (y - cy), cy + (x - cx)))
-                .collect();
-            assert_eq!(swapped, transpose, "transpose ({cx},{cy}) {rx},{ry}");
+            assert_box_symmetry(&fill, x, y, width, height);
         }
+        // Locked silhouettes: 1x1 is one cell, 3x3 is the plus shape, 2x2 is
+        // the full block, and odd/even mixes taper symmetrically on both axes.
+        assert_eq!(
+            unique(&diamond_fill_points(5, 5, 1, 1)),
+            HashSet::from([(5, 5)])
+        );
+        assert_eq!(
+            sorted(diamond_fill_points(5, 5, 3, 3)),
+            sorted(vec![(6, 5), (5, 6), (6, 6), (7, 6), (6, 7)])
+        );
+        assert_eq!(
+            sorted(diamond_fill_points(0, 0, 2, 2)),
+            sorted(vec![(0, 0), (1, 0), (0, 1), (1, 1)])
+        );
+        assert_eq!(
+            box_row_widths(&unique(&diamond_fill_points(0, 0, 4, 4)), 0, 0, 4, 4),
+            vec![2, 4, 4, 2]
+        );
+        assert_eq!(
+            box_row_widths(&unique(&diamond_fill_points(0, 0, 5, 3)), 0, 0, 5, 3),
+            vec![1, 5, 1]
+        );
+        assert_eq!(
+            box_row_widths(&unique(&diamond_fill_points(0, 0, 3, 5)), 0, 0, 3, 5),
+            vec![1, 1, 3, 1, 1]
+        );
     }
 
     #[test]
     fn diamond_stroke_is_the_outline_of_the_fill() {
-        for rx in 0..=16 {
-            for ry in 0..=16 {
-                let fill = unique(&diamond_fill_points(2, 3, rx, ry));
-                let stroke = unique(&diamond_stroke_points(2, 3, rx, ry));
+        for width in 1..=16 {
+            for height in 1..=16 {
+                let fill = unique(&diamond_fill_points(2, 3, width, height));
+                let stroke = unique(&diamond_stroke_points(2, 3, width, height));
                 assert_stroke_outline(&fill, &stroke);
-                if rx >= 4 && ry >= 4 {
+                assert_box_symmetry(&stroke, 2, 3, width, height);
+                if width >= 4 && height >= 4 {
+                    // Big enough to have interior cells: the outline stays
+                    // strictly thinner than the fill.
                     assert!(
-                        stroke.len() * 2 < fill.len(),
-                        "rx={rx} ry={ry} stroke looks filled: {} vs {}",
+                        stroke.len() < fill.len(),
+                        "{width}x{height} stroke looks filled: {} vs {}",
                         stroke.len(),
                         fill.len()
                     );
                 }
             }
         }
-        for &(cx, cy, rx, ry) in &[(1, 1, 8, 5), (0, 0, 12, 12), (4, 2, 6, 20), (3, 3, 20, 7)] {
-            let fill = unique(&diamond_fill_points(cx, cy, rx, ry));
-            let stroke = unique(&diamond_stroke_points(cx, cy, rx, ry));
+        // 1x1 fill and outline are the same single cell; the 3x3 plus has an
+        // interior center cell, so its outline is the four tips.
+        assert_eq!(
+            unique(&diamond_stroke_points(5, 5, 1, 1)),
+            HashSet::from([(5, 5)])
+        );
+        assert_eq!(
+            sorted(diamond_stroke_points(5, 5, 3, 3)),
+            sorted(vec![(6, 5), (5, 6), (7, 6), (6, 7)])
+        );
+        assert!(unique(&diamond_fill_points(5, 5, 3, 3)).contains(&(6, 6)));
+        // Large boxes keep the outline well under half of the fill.
+        for &(x, y, width, height) in &[
+            (1, 1, 17, 11),
+            (0, 0, 25, 25),
+            (4, 2, 13, 41),
+            (3, 3, 41, 15),
+        ] {
+            let fill = unique(&diamond_fill_points(x, y, width, height));
+            let stroke = unique(&diamond_stroke_points(x, y, width, height));
             assert_stroke_outline(&fill, &stroke);
             assert!(stroke.len() * 2 < fill.len());
         }
-        // rx = ry = 2 centered at (4, 4): the center cell is interior.
-        let stroke = unique(&diamond_stroke_points(4, 4, 2, 2));
+        // A 5x5 box diamond keeps its center cell out of the outline.
+        let stroke = unique(&diamond_stroke_points(2, 2, 5, 5));
         assert!(!stroke.contains(&(4, 4)));
-        let fill = unique(&diamond_fill_points(4, 4, 2, 2));
+        let fill = unique(&diamond_fill_points(2, 2, 5, 5));
         assert!(fill.contains(&(4, 4)));
     }
 
@@ -1811,51 +1867,54 @@ mod tests {
 
     #[test]
     fn row_convex_diamond_strokes_match_the_four_neighbor_oracle() {
-        for rx in 0..=20 {
-            for ry in 0..=20 {
-                let fill = unique(&diamond_fill_points(2, 3, rx, ry));
-                let stroke = unique(&diamond_stroke_points(2, 3, rx, ry));
+        for width in 1..=20 {
+            for height in 1..=20 {
+                let fill = unique(&diamond_fill_points(2, 3, width, height));
+                let stroke = unique(&diamond_stroke_points(2, 3, width, height));
                 assert_eq!(
                     stroke,
                     outline_oracle(&fill),
-                    "rx={rx} ry={ry} drifted from the 4-neighbor outline"
+                    "{width}x{height} drifted from the 4-neighbor outline"
                 );
             }
         }
-        for &(cx, cy, rx, ry) in &[
-            (0, 0, 255, 255),
-            (0, 0, 255, 0),
-            (0, 0, 0, 255),
-            (1, 2, 255, 1),
-            (3, 3, 128, 64),
-            (0, 0, 64, 128),
-            (5, 7, 0, 0),
+        for &(x, y, width, height) in &[
+            (0, 0, 511, 511),
+            (0, 0, 511, 1),
+            (0, 0, 1, 511),
+            (1, 2, 2, 5),
+            (3, 3, 256, 128),
+            (0, 0, 128, 256),
+            (5, 7, 1, 1),
             (-3, 2, 31, 17),
         ] {
-            let fill = unique(&diamond_fill_points(cx, cy, rx, ry));
-            let stroke = unique(&diamond_stroke_points(cx, cy, rx, ry));
+            let fill = unique(&diamond_fill_points(x, y, width, height));
+            let stroke = unique(&diamond_stroke_points(x, y, width, height));
             assert_eq!(
                 stroke,
                 outline_oracle(&fill),
-                "diamond ({cx},{cy}) rx={rx} ry={ry}"
+                "diamond ({x},{y}) {width}x{height}"
             );
         }
         // Chain the cell-center oracle straight into the outline definition.
-        for &(rx, ry) in &[
-            (0, 0),
-            (0, 255),
-            (255, 0),
+        for &(width, height) in &[
             (1, 1),
-            (2, 7),
-            (17, 11),
-            (255, 1),
-            (64, 128),
+            (1, 8),
+            (8, 1),
+            (2, 2),
+            (3, 12),
+            (12, 3),
+            (9, 16),
+            (16, 9),
+            (7, 4),
+            (31, 2),
+            (2, 31),
         ] {
-            let oracle = oracle_diamond(0, 0, rx, ry);
+            let oracle = oracle_diamond(0, 0, width, height);
             assert_eq!(
-                unique(&diamond_stroke_points(0, 0, rx, ry)),
+                unique(&diamond_stroke_points(0, 0, width, height)),
                 outline_oracle(&oracle),
-                "oracle diamond rx={rx} ry={ry}"
+                "oracle diamond {width}x{height}"
             );
         }
     }
@@ -1910,26 +1969,26 @@ mod tests {
                 );
             }
         }
-        for &(cx, cy, rx, ry) in &[
-            (2, 3, 0, 0),
-            (2, 3, 0, 9),
-            (2, 3, 9, 0),
+        for &(x, y, width, height) in &[
+            (2, 3, 1, 1),
+            (2, 3, 2, 9),
+            (2, 3, 9, 2),
             (2, 3, 17, 11),
-            (0, 0, 255, 255),
+            (0, 0, 511, 511),
             (-6, 4, 31, 17),
         ] {
-            let fill = unique(&diamond_fill_points(cx, cy, rx, ry));
-            let stroke = unique(&diamond_stroke_points(cx, cy, rx, ry));
+            let fill = unique(&diamond_fill_points(x, y, width, height));
+            let stroke = unique(&diamond_stroke_points(x, y, width, height));
             for clip in clips {
                 assert_eq!(
-                    unique(&diamond_fill_points_clipped(cx, cy, rx, ry, clip)),
+                    unique(&diamond_fill_points_clipped(x, y, width, height, clip)),
                     inside_clip(&fill, clip),
-                    "diamond fill ({cx},{cy}) {rx},{ry} clip {clip:?}"
+                    "diamond fill ({x},{y}) {width}x{height} clip {clip:?}"
                 );
                 assert_eq!(
-                    unique(&diamond_stroke_points_clipped(cx, cy, rx, ry, clip)),
+                    unique(&diamond_stroke_points_clipped(x, y, width, height, clip)),
                     inside_clip(&stroke, clip),
-                    "diamond stroke ({cx},{cy}) {rx},{ry} clip {clip:?}"
+                    "diamond stroke ({x},{y}) {width}x{height} clip {clip:?}"
                 );
             }
         }
@@ -1961,12 +2020,12 @@ mod tests {
         assert!(ellipse_fill_points_clipped(0, 0, 512, 512, visible).is_empty());
         assert!(ellipse_stroke_points_clipped(0, 0, 512, 512, visible).is_empty());
 
-        // Same bounds for a maximal diamond.
+        // Same bounds for a maximal diamond centered on the visible area.
         assert_eq!(
-            diamond_fill_points_clipped(0, 0, 255, 255, visible).len(),
+            diamond_fill_points_clipped(-127, -127, 255, 255, visible).len(),
             8 * 8
         );
-        let tip = Clip::new(248, 0, 255, 7);
+        let tip = Clip::new(248, 124, 255, 131);
         let edge = diamond_stroke_points_clipped(0, 0, 255, 255, tip);
         assert!(
             !edge.is_empty(),

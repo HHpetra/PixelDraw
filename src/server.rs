@@ -536,16 +536,16 @@ fn apply_draw_op(
             canvas.paint_ellipse(*x, *y, *width, *height, color, *fill, brush)
         }
         DrawOp::Diamond(DrawDiamondRequest {
-            cx,
-            cy,
-            rx,
-            ry,
+            x,
+            y,
+            width,
+            height,
             color,
             fill,
             brush,
         }) => {
             let brush = BrushSize::parse(*brush)?;
-            canvas.paint_diamond(*cx, *cy, *rx, *ry, color, *fill, brush)
+            canvas.paint_diamond(*x, *y, *width, *height, color, *fill, brush)
         }
         DrawOp::Curve(DrawCurveRequest {
             points,
@@ -1188,10 +1188,10 @@ mod tests {
             .draw_batch(Parameters(DrawBatchRequest {
                 preview: None,
                 ops: vec![DrawOp::Diamond(DrawDiamondRequest {
-                    cx: 1,
-                    cy: 1,
-                    rx: 1,
-                    ry: 1,
+                    x: 1,
+                    y: 1,
+                    width: 3,
+                    height: 3,
                     color: "纯黑".into(),
                     fill: true,
                     brush: None,
@@ -1224,10 +1224,10 @@ mod tests {
             .draw_batch(Parameters(DrawBatchRequest {
                 preview: None,
                 ops: vec![DrawOp::Diamond(DrawDiamondRequest {
-                    cx: 6,
-                    cy: 6,
-                    rx: 3,
-                    ry: 2,
+                    x: 3,
+                    y: 2,
+                    width: 7,
+                    height: 5,
                     color: "纯黑".into(),
                     fill: true,
                     brush: None,
@@ -1270,10 +1270,10 @@ mod tests {
                         brush: Some(1),
                     }),
                     DrawOp::Diamond(DrawDiamondRequest {
-                        cx: 16,
-                        cy: 0,
-                        rx: 2,
-                        ry: 2,
+                        x: 16,
+                        y: 0,
+                        width: 0,
+                        height: 4,
                         color: "纯黑".into(),
                         fill: true,
                         brush: None,
@@ -1294,10 +1294,10 @@ mod tests {
             .draw_batch(Parameters(DrawBatchRequest {
                 preview: None,
                 ops: vec![DrawOp::Diamond(DrawDiamondRequest {
-                    cx: 1,
-                    cy: 1,
-                    rx: 2,
-                    ry: 2,
+                    x: 1,
+                    y: 1,
+                    width: 5,
+                    height: 5,
                     color: "彩虹".into(),
                     fill: false,
                     brush: Some(4),
@@ -1329,19 +1329,19 @@ mod tests {
                 preview: None,
                 ops: vec![
                     DrawOp::Diamond(DrawDiamondRequest {
-                        cx: 2,
-                        cy: 2,
-                        rx: 0,
-                        ry: 2,
+                        x: 2,
+                        y: 2,
+                        width: 1,
+                        height: 5,
                         color: "中国红".into(),
                         fill: true,
                         brush: Some(8),
                     }),
                     DrawOp::Diamond(DrawDiamondRequest {
-                        cx: 12,
-                        cy: 4,
-                        rx: 2,
-                        ry: 0,
+                        x: 12,
+                        y: 4,
+                        width: 5,
+                        height: 1,
                         color: "明黄".into(),
                         fill: false,
                         brush: None,

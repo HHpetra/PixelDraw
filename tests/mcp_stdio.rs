@@ -1304,7 +1304,7 @@ fn stdio_circle_and_ellipse_use_diameter() {
 }
 
 #[test]
-fn stdio_diamond_uses_center_and_half_axes() {
+fn stdio_diamond_uses_the_bounding_box_with_odd_and_even_sizes() {
     let output = tempfile::tempdir().unwrap();
     let mut process = Process::spawn(
         output.path(),
@@ -1341,21 +1341,28 @@ fn stdio_diamond_uses_center_and_half_axes() {
         desc.push(' ');
         desc.push_str(property.1["description"].as_str().unwrap_or_default());
     }
-    assert!(desc.contains("中心格"), "{desc}");
-    assert!(desc.contains("菱形半轴"), "{desc}");
-    assert!(desc.contains("2*rx+1"), "{desc}");
-    assert!(desc.contains("2*ry+1"), "{desc}");
-    assert!(desc.contains("奇数"), "{desc}");
+    assert!(desc.contains("外接矩形"), "{desc}");
+    assert!(desc.contains("左上角"), "{desc}");
+    assert!(desc.contains("width"), "{desc}");
+    assert!(desc.contains("height"), "{desc}");
+    assert!(desc.contains("512"), "{desc}");
+    assert!(desc.contains("格心"), "{desc}");
+    assert!(desc.contains("奇数与偶数"), "{desc}");
     assert!(desc.contains("1 格轮廓"), "{desc}");
-    assert!(desc.contains("不是左上角"), "{desc}");
-    assert!(desc.contains("已废止的椭圆"), "{desc}");
-    assert!(desc.contains("必须在图纸内"), "{desc}");
+    assert!(desc.contains("废弃"), "{desc}");
     let props = &diamond["properties"];
-    for name in ["cx", "cy", "rx", "ry", "color", "fill", "brush"] {
+    for name in ["x", "y", "width", "height", "color", "fill", "brush"] {
         assert!(props[name].is_object(), "{name} missing from {props}");
     }
-    for retired in ["x", "y", "width", "height", "diameter", "radius"] {
+    for retired in ["cx", "cy", "rx", "ry", "diameter", "radius"] {
         assert!(props.get(retired).is_none(), "{retired} in {props}");
+    }
+    // The bounding-box sides publish machine-readable bounds: >= 1 and no
+    // maximum (sides above 512 clamp at runtime).
+    for name in ["width", "height"] {
+        let side = &props[name];
+        assert_eq!(side["minimum"], 1, "{name}: {side}");
+        assert!(side.get("maximum").is_none(), "{name}: {side}");
     }
     let ellipse_props = &op_variant(&ops, "ellipse")["properties"];
     for retired in ["cx", "cy", "rx", "ry"] {
@@ -1376,120 +1383,184 @@ fn stdio_diamond_uses_center_and_half_axes() {
         json!({"name":"save_image","arguments":{"filename":"diamond-blank","output":"pixel"}}),
     );
     let blank_png = response_png(&created);
+    let white = [254, 255, 255];
+    let black = [0, 0, 0];
 
-    let drawn = process.request(
+    // 1x1 is the single center cell and nothing else.
+    let dot = process.request(
         5,
         "tools/call",
         one_op(
             "diamond",
-            json!({"cx":3,"cy":3,"rx":2,"ry":2,"color":"H7","fill":true}),
+            json!({"x":3,"y":3,"width":1,"height":1,"color":"H7","fill":true}),
         ),
     );
-    let img = image::load_from_memory(&response_png(&drawn))
+    let dot_img = image::load_from_memory(&response_png(&dot))
         .unwrap()
         .to_rgb8();
-    let white = [254, 255, 255];
-    let black = [0, 0, 0];
-    for x in 0..8u32 {
-        for y in 0..8u32 {
-            let inside = (x as i32 - 3).abs() + (y as i32 - 3).abs() <= 2;
-            let expect = if inside { black } else { white };
-            assert_eq!(cell(&img, x, y), expect, "{x},{y}");
-        }
+    assert_eq!(cell(&dot_img, 3, 3), black);
+    for around in [(2, 3), (4, 3), (3, 2), (3, 4)] {
+        assert_eq!(cell(&dot_img, around.0, around.1), white, "{around:?}");
     }
-    assert_eq!(cell(&img, 3, 3), black);
-    assert_eq!(cell(&img, 5, 5), white);
-    assert_eq!(cell(&img, 1, 1), white);
 
     process.request(6, "tools/call", json!({"name":"undo","arguments":{}}));
-    let bar = process.request(
+    // Odd 5x3 anchored at (1, 1) reads 1,5,1 top to bottom.
+    let odd = process.request(
         7,
         "tools/call",
         one_op(
             "diamond",
-            json!({"cx":1,"cy":3,"rx":0,"ry":2,"color":"F5","fill":true}),
+            json!({"x":1,"y":1,"width":5,"height":3,"color":"H7","fill":true}),
         ),
     );
-    let bar_img = image::load_from_memory(&response_png(&bar))
+    let odd_img = image::load_from_memory(&response_png(&odd))
         .unwrap()
         .to_rgb8();
-    let red = [0xE7, 0x00, 0x2F];
-    for y in 1..=5u32 {
-        assert_eq!(cell(&bar_img, 1, y), red, "vertical bar y={y}");
+    let odd_cells = [(3, 1), (1, 2), (2, 2), (3, 2), (4, 2), (5, 2), (3, 3)];
+    for x in 0..8u32 {
+        for y in 0..8u32 {
+            let expect = if odd_cells.contains(&(x, y)) {
+                black
+            } else {
+                white
+            };
+            assert_eq!(cell(&odd_img, x, y), expect, "{x},{y}");
+        }
     }
-    assert_eq!(cell(&bar_img, 0, 3), white);
-    assert_eq!(cell(&bar_img, 2, 3), white);
 
     process.request(8, "tools/call", json!({"name":"undo","arguments":{}}));
-    let cleared = process.request(
+    // Even 4x4 anchored at (2, 2) reads 2,4,4,2 top to bottom — symmetric on
+    // both axes without a single center cell.
+    let even = process.request(
         9,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"diamond-cleared","output":"pixel"}}),
+        one_op(
+            "diamond",
+            json!({"x":2,"y":2,"width":4,"height":4,"color":"H7","fill":true}),
+        ),
     );
-    assert_eq!(response_png(&cleared), blank_png);
+    let even_img = image::load_from_memory(&response_png(&even))
+        .unwrap()
+        .to_rgb8();
+    let even_cells = [
+        (3, 2),
+        (4, 2),
+        (2, 3),
+        (3, 3),
+        (4, 3),
+        (5, 3),
+        (2, 4),
+        (3, 4),
+        (4, 4),
+        (5, 4),
+        (3, 5),
+        (4, 5),
+    ];
+    for x in 0..8u32 {
+        for y in 0..8u32 {
+            let expect = if even_cells.contains(&(x, y)) {
+                black
+            } else {
+                white
+            };
+            assert_eq!(cell(&even_img, x, y), expect, "{x},{y}");
+        }
+    }
 
+    process.request(10, "tools/call", json!({"name":"undo","arguments":{}}));
+    // fill=false is the 1-cell outline of the same 5x5 fill: the plus-diamond
+    // silhouette 1,3,5,3,1 minus its five interior cells.
+    let stroke = process.request(
+        11,
+        "tools/call",
+        one_op(
+            "diamond",
+            json!({"x":1,"y":1,"width":5,"height":5,"color":"H7","fill":false}),
+        ),
+    );
+    let stroke_img = image::load_from_memory(&response_png(&stroke))
+        .unwrap()
+        .to_rgb8();
+    let outline = [
+        (3, 1),
+        (2, 2),
+        (4, 2),
+        (1, 3),
+        (5, 3),
+        (2, 4),
+        (4, 4),
+        (3, 5),
+    ];
+    for x in 0..8u32 {
+        for y in 0..8u32 {
+            let expect = if outline.contains(&(x, y)) {
+                black
+            } else {
+                white
+            };
+            assert_eq!(cell(&stroke_img, x, y), expect, "{x},{y}");
+        }
+    }
+
+    // The old center/half-axis parameters are rejected and the canvas stays
+    // exactly as it was.
+    let retired = process.exchange(
+        12,
+        "tools/call",
+        one_op(
+            "diamond",
+            json!({"cx":3,"cy":3,"rx":2,"ry":1,"color":"H7","fill":true}),
+        ),
+    );
+    assert!(tool_failed(&retired), "{retired}");
+    let mixed = process.exchange(
+        13,
+        "tools/call",
+        one_op(
+            "diamond",
+            json!({"x":1,"y":1,"width":5,"height":5,"color":"H7","fill":true,"ry":1}),
+        ),
+    );
+    assert!(tool_failed(&mixed), "{mixed}");
+    let still = process.request(
+        14,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"diamond-still","output":"pixel"}}),
+    );
+    assert_eq!(response_png(&still), response_png(&stroke));
+
+    // One batch, one undo step: a filled diamond and a stroke bar.
     let batch = process.request(
-        10,
+        15,
         "tools/call",
         json!({
             "name": "draw_batch",
             "arguments": {"ops": [
-                {"type":"diamond","cx":4,"cy":2,"rx":1,"ry":0,"color":"H7","fill":false},
-                {"type":"line","x0":0,"y0":7,"x1":2,"y1":7,"color":"A4"}
+                {"type":"diamond","x":0,"y":6,"width":3,"height":1,"color":"H7","fill":true},
+                {"type":"line","x0":4,"y0":0,"x1":6,"y1":0,"color":"A4"}
             ]}
         }),
     );
     assert!(!tool_failed(&batch), "{batch}");
     let batch_png = response_png(&batch);
     let batch_img = image::load_from_memory(&batch_png).unwrap().to_rgb8();
-    // ry = 0 is a horizontal bar of length 2*rx+1 centered on (4, 2).
-    for x in 3..=5u32 {
-        assert_eq!(cell(&batch_img, x, 2), black, "horizontal bar x={x}");
+    // 3x1 is the full horizontal bar of three cells.
+    for x in 0..=2u32 {
+        assert_eq!(cell(&batch_img, x, 6), black, "bar x={x}");
     }
-    assert_eq!(cell(&batch_img, 4, 1), white);
-    assert_eq!(cell(&batch_img, 4, 3), white);
+    assert_eq!(cell(&batch_img, 3, 6), white);
     let yellow = [0xFB, 0xED, 0x56];
-    assert_eq!(cell(&batch_img, 0, 7), yellow);
-
-    let bad_batch = process.exchange(
-        11,
-        "tools/call",
-        json!({
-            "name": "draw_batch",
-            "arguments": {"ops": [
-                {"type":"line","x0":0,"y0":0,"x1":3,"y1":0,"color":"A4"},
-                {"type":"diamond","cx":8,"cy":0,"rx":2,"ry":2,"color":"H7","fill":true}
-            ]}
-        }),
-    );
-    assert!(tool_failed(&bad_batch), "{bad_batch}");
-    let unknown_field = process.exchange(
-        12,
-        "tools/call",
-        json!({
-            "name": "draw_batch",
-            "arguments": {"ops": [
-                {"type":"diamond","cx":1,"cy":1,"rx":2,"ry":2,"color":"H7","fill":true,"width":5,"height":5}
-            ]}
-        }),
-    );
-    assert!(tool_failed(&unknown_field), "{unknown_field}");
-    let direct = process.exchange(
-        13,
-        "tools/call",
-        one_op(
-            "diamond",
-            json!({"cx":3,"cy":3,"rx":2,"ry":1,"color":"H7","fill":true,"x":0,"diameter":4}),
-        ),
-    );
-    assert!(tool_failed(&direct), "{direct}");
-
-    let still = process.request(
-        14,
-        "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"diamond-still","output":"pixel"}}),
-    );
-    assert_eq!(response_png(&still), batch_png);
+    for x in 4..=6u32 {
+        assert_eq!(cell(&batch_img, x, 0), yellow, "line x={x}");
+    }
+    let undone = process.request(16, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), response_png(&stroke));
+    // The stroke was its own step: one more undo returns to the blank sheet
+    // and the history is empty again.
+    let blank = process.request(17, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&blank), blank_png);
+    let empty = process.exchange(18, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
 }
 
 #[test]
@@ -2103,7 +2174,7 @@ fn stdio_draw_batch_accepts_eleven_ops_and_rejects_removed_op_types() {
             {"type":"triangle","x0":4,"y0":0,"x1":7,"y1":0,"x2":4,"y2":3,"color":"A4","fill":false},
             {"type":"circle","x":0,"y":4,"diameter":4,"color":"H7","fill":true},
             {"type":"ellipse","x":4,"y":4,"width":4,"height":2,"color":"B5","fill":true},
-            {"type":"diamond","cx":6,"cy":6,"rx":1,"ry":1,"color":"C4","fill":false},
+            {"type":"diamond","x":5,"y":5,"width":3,"height":3,"color":"C4","fill":false},
             {"type":"curve","points":[[0,7],[3,6],[7,7]],"color":"H7"},
             {"type":"flood_fill","x":7,"y":7,"color":"A4"},
             {"type":"replace_color","from":"纯黑","to":"F5"},
@@ -2625,7 +2696,7 @@ fn stdio_tool_requests_reject_unknown_fields_without_touching_the_canvas() {
 
 /// `draw_batch` applies the same unknown-field rule to every op payload —
 /// including the retired circle/ellipse `cx`/`cy`/`radius`/`rx`/`ry` — while
-/// the diamond half-axes `rx`/`ry` stay legal, and a rejected batch touches
+/// the diamond bounding-box sides stay legal, and a rejected batch touches
 /// neither the canvas nor the undo history.
 #[test]
 fn stdio_batch_ops_reject_unknown_fields_without_touching_the_canvas() {
@@ -2679,7 +2750,7 @@ fn stdio_batch_ops_reject_unknown_fields_without_touching_the_canvas() {
         (&format!("{ellipse},\"rx\":2}}"), "rx"),
         (&format!("{ellipse},\"ry\":2}}"), "ry"),
         (
-            r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":1,"color":"正红","fill":true,"radius":1}"#,
+            r#"{"type":"diamond","x":2,"y":2,"width":3,"height":3,"color":"正红","fill":true,"radius":1}"#,
             "radius",
         ),
         (
@@ -2736,14 +2807,14 @@ fn stdio_batch_ops_reject_unknown_fields_without_touching_the_canvas() {
     id += 1;
     assert_eq!(response_png(&still), painted);
 
-    // The diamond half-axes rx/ry remain the legal parameters: one batch step.
+    // The diamond bounding-box sides remain the legal parameters: one batch step.
     let diamond = process.request(
         id,
         "tools/call",
         json!({
             "name": "draw_batch",
             "arguments": {"ops": [
-                {"type":"diamond","cx":4,"cy":4,"rx":1,"ry":0,"color":"A4","fill":true}
+                {"type":"diamond","x":4,"y":4,"width":3,"height":1,"color":"A4","fill":true}
             ]}
         }),
     );

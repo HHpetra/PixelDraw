@@ -228,17 +228,21 @@ pub(crate) struct DrawEllipseRequest {
     pub(crate) brush: Option<u32>,
 }
 
+/// The single `diamond` request and the `draw_batch` `diamond` op payload (the
+/// op wraps this very struct).
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawDiamondRequest {
-    /// 中心格 X，必须在图纸内。不是左上角锚点；越过边缘的部分裁剪
-    pub(crate) cx: u32,
-    /// 中心格 Y，必须在图纸内。不是左上角锚点；越过边缘的部分裁剪
-    pub(crate) cy: u32,
-    /// 水平菱形半轴（从中心格向一侧的格数）。宽度为 2*rx+1。超过 255 按 255。不是已废止的椭圆 rx
-    pub(crate) rx: u32,
-    /// 垂直菱形半轴（从中心格向一侧的格数）。高度为 2*ry+1。超过 255 按 255。不是已废止的椭圆 ry
-    pub(crate) ry: u32,
+    /// 外接矩形左上角 X。与 circle/ellipse 一样按左上角锚定；足迹越出画布的部分裁剪
+    pub(crate) x: i32,
+    /// 外接矩形左上角 Y。越出画布的部分裁剪
+    pub(crate) y: i32,
+    /// 外接矩形宽度（格子数），必须 ≥ 1；超过 512 按 512。奇数与偶数宽高的填充都严格左右、上下对称
+    #[schemars(range(min = 1))]
+    pub(crate) width: u32,
+    /// 外接矩形高度（格子数），必须 ≥ 1；超过 512 按 512。格心落在菱形内才计入
+    #[schemars(range(min = 1))]
+    pub(crate) height: u32,
     /// 规范化色号（当前色表的中文名或 MARD 色号）
     pub(crate) color: String,
     /// true 为填充，false 为该填充的 1 格轮廓
@@ -357,7 +361,7 @@ pub(crate) enum DrawOp {
     Circle(DrawCircleRequest),
     /// 椭圆。左上角 (x,y)，宽 width、高 height（≥1，超过 512 按 512）
     Ellipse(DrawEllipseRequest),
-    /// 像素菱形。中心格 (cx, cy) 与菱形半轴 rx、ry（宽高为 2*rx+1 与 2*ry+1，总是奇数；超过 255 按 255）
+    /// 像素菱形。左上角 (x, y) 与外接矩形宽 width、高 height（≥1，超过 512 按 512，奇数与偶数宽高都支持），格心落在菱形内才计入；fill=false 取该填充的 1 格轮廓。旧参数 cx、cy、rx、ry 已废弃，传入会报错
     Diamond(DrawDiamondRequest),
     /// 曲线：points 为 [x,y] 列表；2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条
     Curve(DrawCurveRequest),
@@ -613,31 +617,31 @@ mod tests {
     }
 
     #[test]
-    fn diamond_rejects_unknown_fields_and_keeps_half_axes() {
+    fn diamond_uses_the_bounding_box_and_rejects_unknown_fields() {
         let diamond: DrawDiamondRequest = serde_json::from_str(
-            r#"{"cx":3,"cy":4,"rx":2,"ry":5,"color":"纯黑","fill":true,"brush":2}"#,
+            r#"{"x":3,"y":4,"width":2,"height":5,"color":"纯黑","fill":true,"brush":2}"#,
         )
         .unwrap();
         assert_eq!(
             (
-                diamond.cx,
-                diamond.cy,
-                diamond.rx,
-                diamond.ry,
+                diamond.x,
+                diamond.y,
+                diamond.width,
+                diamond.height,
                 diamond.brush
             ),
             (3, 4, 2, 5, Some(2))
         );
         for json in [
-            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"x":0}"#,
-            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"y":0}"#,
-            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"width":5}"#,
-            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"height":5}"#,
-            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"diameter":5}"#,
-            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"radius":2}"#,
-            r#"{"x":0,"y":0,"width":5,"height":5,"color":"纯黑","fill":true}"#,
-            r#"{"cx":1,"cy":1,"color":"纯黑","fill":true}"#,
-            r#"{"cx":1,"cy":1,"rx":-1,"ry":2,"color":"纯黑","fill":true}"#,
+            r#"{"x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"cx":0}"#,
+            r#"{"x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"cy":0}"#,
+            r#"{"x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"rx":5}"#,
+            r#"{"x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"ry":5}"#,
+            r#"{"x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"diameter":5}"#,
+            r#"{"x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"radius":2}"#,
+            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true}"#,
+            r#"{"x":1,"y":1,"color":"纯黑","fill":true}"#,
+            r#"{"x":1,"y":1,"width":-2,"height":2,"color":"纯黑","fill":true}"#,
         ] {
             assert!(
                 serde_json::from_str::<DrawDiamondRequest>(json).is_err(),
@@ -645,7 +649,7 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<DrawOp>(
-            r#"{"type":"diamond","cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"width":4}"#
+            r#"{"type":"diamond","x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"width2":4}"#
         )
         .is_err());
         assert!(serde_json::from_str::<DrawOp>(
@@ -653,16 +657,16 @@ mod tests {
         )
         .is_err());
         let op: DrawOp = serde_json::from_str(
-            r#"{"type":"diamond","cx":4,"cy":5,"rx":0,"ry":3,"color":"纯黑","fill":false}"#,
+            r#"{"type":"diamond","x":4,"y":5,"width":1,"height":7,"color":"纯黑","fill":false}"#,
         )
         .unwrap();
         assert!(matches!(
             op,
             DrawOp::Diamond(DrawDiamondRequest {
-                cx: 4,
-                cy: 5,
-                rx: 0,
-                ry: 3,
+                x: 4,
+                y: 5,
+                width: 1,
+                height: 7,
                 fill: false,
                 ..
             })
@@ -938,10 +942,10 @@ mod tests {
         );
         assert_strict::<DrawDiamondRequest>(
             "draw_diamond",
-            r#"{"cx":2,"cy":2,"rx":1,"ry":1,"color":"纯黑","fill":true}"#,
+            r#"{"x":2,"y":2,"width":3,"height":3,"color":"纯黑","fill":true}"#,
             &[
-                r#"{"cx":2,"cy":2,"rx":1,"ry":1,"color":"纯黑","fill":true,"x":0}"#,
-                r#"{"cx":2,"cy":2,"rx":1,"ry":1,"color":"纯黑","fill":true,"radius":1}"#,
+                r#"{"x":2,"y":2,"width":3,"height":3,"color":"纯黑","fill":true,"radius":1}"#,
+                r#"{"x":2,"y":2,"width":3,"height":3,"color":"纯黑","fill":true,"diameter":2}"#,
             ],
         );
         assert_strict::<DrawCurveRequest>(
@@ -1162,8 +1166,8 @@ mod tests {
     }
 
     /// Every `draw_batch` op payload rejects unknown fields exactly like its
-    /// single-tool request, including the retired circle/ellipse parameters,
-    /// while the diamond half-axes `rx`/`ry` stay legal on `diamond`.
+    /// single-tool request, including the retired circle/ellipse parameters
+    /// and the retired diamond `cx`/`cy`/`rx`/`ry`.
     #[test]
     fn draw_batch_ops_reject_unknown_fields() {
         let valid = [
@@ -1172,7 +1176,7 @@ mod tests {
             r#"{"type":"triangle","x0":0,"y0":0,"x1":3,"y1":0,"x2":1,"y2":3,"color":"纯黑","fill":false}"#,
             r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true}"#,
             r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true}"#,
-            r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":0,"color":"纯黑","fill":false}"#,
+            r#"{"type":"diamond","x":2,"y":2,"width":1,"height":3,"color":"纯黑","fill":false}"#,
             r#"{"type":"curve","points":[[0,0],[4,4]],"color":"纯黑"}"#,
             r#"{"type":"flood_fill","x":0,"y":0,"color":"纯黑"}"#,
             r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2}"#,
@@ -1189,7 +1193,7 @@ mod tests {
             r#"{"type":"triangle","x0":0,"y0":0,"x1":3,"y1":0,"x2":1,"y2":3,"color":"纯黑","fill":false,"width":2}"#,
             r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"bg_color":"纯黑"}"#,
             r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"format":"png"}"#,
-            r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":0,"color":"纯黑","fill":false,"width":2}"#,
+            r#"{"type":"diamond","x":2,"y":2,"width":1,"height":3,"color":"纯黑","fill":false,"diameter":2}"#,
             r#"{"type":"curve","points":[[0,0],[4,4]],"color":"纯黑","width":2}"#,
             r#"{"type":"flood_fill","x":0,"y":0,"color":"纯黑","tolerance":2}"#,
             r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2,"offset_x":1}"#,
@@ -1208,8 +1212,8 @@ mod tests {
             r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"radius":2}"#,
             r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"rx":2}"#,
             r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"ry":2}"#,
-            // The diamond keeps its own rx/ry half-axes but nothing else.
-            r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":0,"color":"纯黑","fill":false,"radius":1}"#,
+            // The diamond keeps only its bounding-box sides and nothing else.
+            r#"{"type":"diamond","x":2,"y":2,"width":1,"height":3,"color":"纯黑","fill":false,"radius":1}"#,
         ];
         for json in bad {
             let err = serde_json::from_str::<DrawOp>(json)

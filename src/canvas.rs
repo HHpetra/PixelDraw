@@ -11,10 +11,8 @@ pub const MAX_SIZE: u32 = 128;
 pub const SCALE: u32 = 8;
 /// Diameters and ellipse axes larger than this are capped before rasterization.
 /// Same order of magnitude as the old radius cap of 256 (`diameter = 2×radius + 1`).
+/// The pixel diamond's bounding-box sides clamp to the same scale.
 pub const MAX_AXIS: u32 = 512;
-/// Diamond half-axes larger than this are capped before rasterization.
-/// Width and height are `2*r+1`, so 255 stays inside the 512 scale (max side 511).
-pub const MAX_DIAMOND_HALF_AXIS: u32 = 255;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum BrushSize {
@@ -1113,36 +1111,37 @@ impl Canvas {
         Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
-    /// Pixel diamond centered on cell `(cx, cy)`.
+    /// Pixel diamond in the top-left anchored `width`×`height` bounding box.
     ///
-    /// `rx` and `ry` are diamond half-axes. Values above [`MAX_DIAMOND_HALF_AXIS`]
-    /// are clamped. Width and height are `2*rx+1` and `2*ry+1`. The center must
-    /// lie on the canvas. Cells past any edge are clipped.
+    /// A cell is inside when its center satisfies the diamond rule over the
+    /// box, so odd and even sides are both supported and the fill is strictly
+    /// symmetric left/right and up/down; `fill: false` takes that fill's
+    /// 1-cell outline. `width` and `height` must be >= 1; values above
+    /// [`MAX_AXIS`] are clamped. The anchor may sit off the canvas: the
+    /// footprint is clipped at every edge.
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn paint_diamond(
         &mut self,
-        cx: u32,
-        cy: u32,
-        rx: u32,
-        ry: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
         color: &str,
         fill: bool,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        self.require_point(cx, cy)?;
+        if width == 0 || height == 0 {
+            return Err(CanvasError::InvalidOp {
+                message: "像素菱形外接矩形的宽和高必须是大于等于 1 的整数。".into(),
+            });
+        }
         let cell = self.resolve_cell(color)?;
-        let rx = rx.min(MAX_DIAMOND_HALF_AXIS) as i32;
-        let ry = ry.min(MAX_DIAMOND_HALF_AXIS) as i32;
+        let width = width.min(MAX_AXIS) as i32;
+        let height = height.min(MAX_AXIS) as i32;
         let points = if fill {
-            shapes::diamond_fill_points_clipped(cx as i32, cy as i32, rx, ry, self.fill_clip())
+            shapes::diamond_fill_points_clipped(x, y, width, height, self.fill_clip())
         } else {
-            shapes::diamond_stroke_points_clipped(
-                cx as i32,
-                cy as i32,
-                rx,
-                ry,
-                self.stroke_clip(brush),
-            )
+            shapes::diamond_stroke_points_clipped(x, y, width, height, self.stroke_clip(brush))
         };
         let brush = if fill { BrushSize::One } else { brush };
         Ok(self.stamp_points(&points, cell, brush.size()))
@@ -1651,7 +1650,7 @@ mod tests {
     fn diamond_keeps_bead_state() {
         for fill in [false, true] {
             assert_drawing_state(|c, color, brush| {
-                c.paint_diamond(4, 4, 3, 2, color, fill, brush).unwrap();
+                c.paint_diamond(2, 2, 7, 5, color, fill, brush).unwrap();
             });
         }
     }
@@ -3136,15 +3135,7 @@ mod tests {
         ));
         assert!(is_unknown_color(
             canvas
-                .paint_diamond(
-                    2,
-                    2,
-                    MAX_DIAMOND_HALF_AXIS,
-                    MAX_DIAMOND_HALF_AXIS,
-                    "彩虹",
-                    true,
-                    BrushSize::One,
-                )
+                .paint_diamond(2, 2, MAX_AXIS, MAX_AXIS, "彩虹", true, BrushSize::One)
                 .unwrap_err()
         ));
         assert!(is_unknown_color(
@@ -3182,13 +3173,10 @@ mod tests {
             .paint_ellipse(0, 0, 4, 0, "彩虹", true, BrushSize::One)
             .unwrap_err();
         assert!(matches!(extent, CanvasError::InvalidOp { .. }));
-        let center = canvas
-            .paint_diamond(4, 0, 2, 2, "彩虹", true, BrushSize::One)
+        let sides = canvas
+            .paint_diamond(4, 0, 0, 2, "彩虹", true, BrushSize::One)
             .unwrap_err();
-        assert!(matches!(
-            center,
-            CanvasError::OutOfBounds { x: 4, y: 0, .. }
-        ));
+        assert!(matches!(sides, CanvasError::InvalidOp { .. }));
         let too_short = canvas
             .paint_curve(&[(0, 0)], "彩虹", BrushSize::One)
             .unwrap_err();
@@ -3699,22 +3687,22 @@ mod tests {
         let mut canvas = Canvas::new(16, 16, PaletteMode::Colors24).unwrap();
         let before = canvas.clone();
         let err = canvas
-            .paint_diamond(4, 4, 3, 2, "彩虹", true, BrushSize::One)
+            .paint_diamond(2, 2, 7, 5, "彩虹", true, BrushSize::One)
             .unwrap_err();
         assert!(matches!(err, CanvasError::UnknownColor { .. }));
         assert_eq!(rgbs(&canvas), rgbs(&before));
         assert_eq!(canvas.codes(), before.codes());
         assert_eq!(canvas.undo_len(), 0);
 
-        let oob = canvas
-            .paint_diamond(16, 0, 2, 2, "纯黑", true, BrushSize::One)
+        let zero = canvas
+            .paint_diamond(2, 2, 0, 5, "纯黑", true, BrushSize::One)
             .unwrap_err();
-        assert!(matches!(oob, CanvasError::OutOfBounds { x: 16, y: 0, .. }));
+        assert!(matches!(zero, CanvasError::InvalidOp { .. }));
         assert_eq!(canvas.undo_len(), 0);
         assert_eq!(rgbs(&canvas), rgbs(&before));
 
         canvas
-            .paint_diamond(6, 5, 3, 2, "纯黑", true, BrushSize::Eight)
+            .paint_diamond(3, 2, 7, 5, "纯黑", true, BrushSize::Eight)
             .unwrap();
         assert_eq!(canvas.undo_len(), 1);
         let cells = cells_with(&canvas, black());
@@ -3732,21 +3720,20 @@ mod tests {
             crate::pattern::counts(&via_pixels.frame())
         );
 
-        let expected: HashSet<(u32, u32)> = shapes::diamond_fill_points(6, 5, 3, 2)
+        let expected: HashSet<(u32, u32)> = shapes::diamond_fill_points(3, 2, 7, 5)
             .into_iter()
-            .filter(|&(x, y)| (0..16).contains(&x) && (0..16).contains(&y))
             .map(|(x, y)| (x as u32, y as u32))
             .collect();
         assert_eq!(cells, expected);
         // Brush is ignored for fills: the same diamond with brush 1 matches.
         let mut thin = Canvas::new(16, 16, PaletteMode::Colors24).unwrap();
-        thin.paint_diamond(6, 5, 3, 2, "纯黑", true, BrushSize::One)
+        thin.paint_diamond(3, 2, 7, 5, "纯黑", true, BrushSize::One)
             .unwrap();
         assert_eq!(rgbs(&canvas), rgbs(&thin));
 
         let after = rgbs(&canvas);
         canvas
-            .paint_diamond(2, 2, 4, 4, "正红", false, BrushSize::One)
+            .paint_diamond(2, 2, 5, 5, "正红", false, BrushSize::One)
             .unwrap();
         assert_eq!(canvas.undo_len(), 2);
         canvas.undo(1).unwrap();
@@ -3755,84 +3742,66 @@ mod tests {
     }
 
     #[test]
-    fn diamond_clips_past_the_edge_and_caps_half_axes() {
+    fn diamond_clips_past_the_edges_and_caps_the_sides_at_512() {
+        // A bounding box leaving the canvas at the bottom right keeps only its
+        // on-canvas cells; the hand-computed 4x4 silhouette is 2,4,4,2.
         let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
         let written = canvas
-            .paint_diamond(0, 0, 3, 2, "纯黑", true, BrushSize::One)
+            .paint_diamond(5, 3, 4, 4, "纯黑", true, BrushSize::One)
             .unwrap();
         let cells = cells_with(&canvas, black());
-        let expected: HashSet<(u32, u32)> = shapes::diamond_fill_points(0, 0, 3, 2)
-            .into_iter()
-            .filter(|&(x, y)| (0..8).contains(&x) && (0..8).contains(&y))
-            .map(|(x, y)| (x as u32, y as u32))
-            .collect();
+        let expected: HashSet<(u32, u32)> = HashSet::from([
+            (6, 3),
+            (7, 3),
+            (5, 4),
+            (6, 4),
+            (7, 4),
+            (5, 5),
+            (6, 5),
+            (7, 5),
+            (6, 6),
+            (7, 6),
+        ]);
         assert_eq!(cells, expected);
         assert_eq!(written, expected.len());
-        assert!(
-            shapes::diamond_fill_points(0, 0, 3, 2)
-                .iter()
-                .any(|&(x, y)| x < 0 || y < 0),
-            "fixture should extend past the top-left"
-        );
-        assert!(cells.contains(&(0, 0)));
-        assert!(!cells.contains(&(3, 2)));
 
-        let mut right = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
-        right
-            .paint_diamond(7, 3, 3, 2, "纯黑", true, BrushSize::One)
+        // The same box over the top-left corner clips the other way and keeps
+        // the mirrored silhouette: rows 3,3,2 inside the canvas.
+        let mut corner = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        corner
+            .paint_diamond(-1, -1, 4, 4, "纯黑", true, BrushSize::One)
             .unwrap();
-        let right_cells = cells_with(&right, black());
-        let right_expected: HashSet<(u32, u32)> = shapes::diamond_fill_points(7, 3, 3, 2)
-            .into_iter()
-            .filter(|&(x, y)| (0..8).contains(&x) && (0..8).contains(&y))
-            .map(|(x, y)| (x as u32, y as u32))
-            .collect();
-        assert_eq!(right_cells, right_expected);
-        assert!(
-            shapes::diamond_fill_points(7, 3, 3, 2)
-                .iter()
-                .any(|&(x, _)| x >= 8)
+        let corner_cells = cells_with(&corner, black());
+        assert_eq!(
+            corner_cells,
+            HashSet::from([
+                (0, 0),
+                (1, 0),
+                (2, 0),
+                (0, 1),
+                (1, 1),
+                (2, 1),
+                (0, 2),
+                (1, 2)
+            ])
         );
 
+        // Sides above 512 clamp at 512; one side less stays distinguishable.
         let mut huge = Canvas::new(128, 128, PaletteMode::Colors24).unwrap();
         huge.paint_diamond(0, 0, u32::MAX, 200, "纯黑", true, BrushSize::One)
             .unwrap();
         let mut capped = Canvas::new(128, 128, PaletteMode::Colors24).unwrap();
         capped
-            .paint_diamond(
-                0,
-                0,
-                MAX_DIAMOND_HALF_AXIS,
-                200,
-                "纯黑",
-                true,
-                BrushSize::One,
-            )
+            .paint_diamond(0, 0, MAX_AXIS, 200, "纯黑", true, BrushSize::One)
             .unwrap();
         assert_eq!(rgbs(&huge), rgbs(&capped));
         let mut also = Canvas::new(128, 128, PaletteMode::Colors24).unwrap();
-        also.paint_diamond(
-            0,
-            0,
-            MAX_DIAMOND_HALF_AXIS + 1,
-            200,
-            "纯黑",
-            true,
-            BrushSize::One,
-        )
-        .unwrap();
+        also.paint_diamond(0, 0, MAX_AXIS + 1, 200, "纯黑", true, BrushSize::One)
+            .unwrap();
         assert_eq!(rgbs(&huge), rgbs(&also));
         let mut smaller = Canvas::new(128, 128, PaletteMode::Colors24).unwrap();
         smaller
-            .paint_diamond(
-                0,
-                0,
-                MAX_DIAMOND_HALF_AXIS - 1,
-                200,
-                "纯黑",
-                true,
-                BrushSize::One,
-            )
+            .paint_diamond(0, 0, MAX_AXIS - 1, 200, "纯黑", true, BrushSize::One)
             .unwrap();
         assert_ne!(rgbs(&huge), rgbs(&smaller));
 
@@ -3841,15 +3810,7 @@ mod tests {
             .unwrap();
         let mut tall_cap = Canvas::new(128, 128, PaletteMode::Colors24).unwrap();
         tall_cap
-            .paint_diamond(
-                0,
-                0,
-                200,
-                MAX_DIAMOND_HALF_AXIS,
-                "纯黑",
-                true,
-                BrushSize::One,
-            )
+            .paint_diamond(0, 0, 200, MAX_AXIS, "纯黑", true, BrushSize::One)
             .unwrap();
         assert_eq!(rgbs(&tall), rgbs(&tall_cap));
     }
@@ -3857,10 +3818,10 @@ mod tests {
     #[test]
     fn diamond_stroke_stays_hollow_and_brush_thickens_it() {
         let mut thin = Canvas::new(24, 24, PaletteMode::Colors24).unwrap();
-        thin.paint_diamond(10, 10, 6, 5, "纯黑", false, BrushSize::One)
+        thin.paint_diamond(4, 5, 13, 11, "纯黑", false, BrushSize::One)
             .unwrap();
         let thin_cells = cells_with(&thin, black());
-        let fill: HashSet<(u32, u32)> = shapes::diamond_fill_points(10, 10, 6, 5)
+        let fill: HashSet<(u32, u32)> = shapes::diamond_fill_points(4, 5, 13, 11)
             .into_iter()
             .map(|(x, y)| (x as u32, y as u32))
             .collect();
@@ -3875,7 +3836,7 @@ mod tests {
 
         let mut thick = Canvas::new(24, 24, PaletteMode::Colors24).unwrap();
         thick
-            .paint_diamond(10, 10, 6, 5, "纯黑", false, BrushSize::Two)
+            .paint_diamond(4, 5, 13, 11, "纯黑", false, BrushSize::Two)
             .unwrap();
         let thick_cells = cells_with(&thick, black());
         assert!(thin_cells.is_subset(&thick_cells));
@@ -4155,16 +4116,16 @@ mod tests {
                 "ellipse brush {brush:?}"
             );
 
-            // The diamond's left and top tips sit outside the canvas, so its
+            // The diamond's left and top sides sit outside the canvas, so its
             // stroke reaches negative coordinates; only the down-right brush
             // footprint lets those points touch the canvas.
             let mut diamond = Canvas::new(W, H, PaletteMode::Colors24).unwrap();
             diamond
-                .paint_diamond(1, 1, 6, 4, "纯黑", false, brush)
+                .paint_diamond(-4, -3, 10, 8, "纯黑", false, brush)
                 .unwrap();
             assert_eq!(
                 cells_with(&diamond, black()),
-                stamped(&shapes::diamond_stroke_points(1, 1, 6, 4), brush),
+                stamped(&shapes::diamond_stroke_points(-4, -3, 10, 8), brush),
                 "diamond brush {brush:?}"
             );
             assert_eq!(diamond.undo_len(), 1, "diamond brush {brush:?}");
@@ -4217,11 +4178,11 @@ mod tests {
     #[test]
     fn maximal_diamond_hits_the_canvas_only_when_filled() {
         let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
-        // A maximal diamond stroke hugs `|x| + |y| = 255`. The canvas corner
-        // lies inside that diamond, far from the outline, so no brush stamp
-        // reaches it and the fully clipped call records no undo step.
+        // A 255x255 diamond centered on the canvas: its 1-cell outline hugs the
+        // bounding box far outside the canvas, so no brush stamp reaches the
+        // canvas and the fully clipped call records no undo step.
         let written = canvas
-            .paint_diamond(0, 0, 255, 255, "纯黑", false, BrushSize::Eight)
+            .paint_diamond(-123, -123, 255, 255, "纯黑", false, BrushSize::Eight)
             .unwrap();
         assert_eq!(written, 0);
         assert_eq!(canvas.undo_len(), 0);
@@ -4230,9 +4191,9 @@ mod tests {
                 .iter()
                 .all(|pixel| *pixel == PaletteMode::Colors24.white_rgb())
         );
-        // The same shape as a fill covers the canvas corner.
+        // The same bounding box as a fill covers the canvas completely.
         let filled = canvas
-            .paint_diamond(0, 0, 255, 255, "纯黑", true, BrushSize::Eight)
+            .paint_diamond(-123, -123, 255, 255, "纯黑", true, BrushSize::Eight)
             .unwrap();
         assert_eq!(filled, 64);
         assert_eq!(canvas.undo_len(), 1);
