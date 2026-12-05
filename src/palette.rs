@@ -263,6 +263,10 @@ pub fn resolve(mode: PaletteMode, input: &str) -> Option<[u8; 3]> {
 }
 
 /// Resolve identity as well as RGB; different bead codes may share an RGB value.
+///
+/// Kept for tests: the canvas resolves a color once into a stored cell and reads
+/// its entry back, so production never converts a bead code to a color.
+#[cfg(test)]
 pub fn resolve_color(mode: PaletteMode, input: &str) -> Option<&'static Color> {
     resolve_index(mode, input).map(|(_, color)| color)
 }

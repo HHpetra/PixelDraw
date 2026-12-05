@@ -698,9 +698,9 @@ fn cubic_bezier_steps(p0: (i32, i32), c1: (i32, i32), c2: (i32, i32), p1: (i32, 
 ///
 /// The chord `p1..p2` alone is blind to the tangents, so two coincident
 /// waypoints with distant neighbors used to collapse to the floor. Uniform
-/// Catmull-Rom has tangent `(p2 - p0) / 2` at `p1` and `(p3 - p1) / 2` at
-/// `p2`; adding half of each tangent's Manhattan length keeps the segment
-/// smooth, while the 512 cap bounds what one segment may allocate.
+/// Catmull-Rom has half-tangents `(p2 - p0) / 2` at `p1` and `(p3 - p1) / 2` at
+/// `p2`; adding their two Manhattan lengths keeps the segment smooth, while the
+/// 512 cap bounds what one segment may allocate.
 fn catmull_rom_segment_steps(
     p0: (i32, i32),
     p1: (i32, i32),

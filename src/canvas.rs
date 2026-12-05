@@ -372,9 +372,10 @@ impl Canvas {
 
     /// One canonical bead code per cell, in row-major order.
     ///
-    /// Materializes the whole grid for unit tests. Production hot paths (8x
-    /// preview, pattern sheet, transplant write-back) read single cells through
-    /// [`Canvas::code_at`] and [`Canvas::rgb_at`], so they never pay for a copy.
+    /// Materializes the whole grid for unit tests. Production never copies it:
+    /// the 8x preview and the pattern sheet read single cells through
+    /// [`CanvasFrame::code_at`] / [`CanvasFrame::rgb_at`], and the transplant
+    /// writes its planned grid copy directly.
     #[cfg(test)]
     pub fn codes(&self) -> Vec<Option<&'static str>> {
         self.cells
@@ -419,18 +420,20 @@ impl Canvas {
     }
 
     /// Remembered background bead code, or `None` when the canvas is empty.
+    ///
+    /// Kept for tests: production reads the remembered background through
+    /// [`Canvas::background_label`] and [`CanvasFrame`], both of which go
+    /// straight to the stored palette entry.
+    #[cfg(test)]
     pub fn background_code(&self) -> Option<&'static str> {
         self.color_of(self.background).map(|color| color.code)
     }
 
     /// `雪白（H2）` for a bead background, or `空格` when none is set.
     pub fn background_label(&self) -> String {
-        match self.background_code() {
+        match self.color_of(self.background) {
             None => "空格".to_string(),
-            Some(code) => match palette::resolve_color(self.mode, code) {
-                Some(color) => format!("{}（{}）", color.name, color.code),
-                None => code.to_string(),
-            },
+            Some(color) => format!("{}（{}）", color.name, color.code),
         }
     }
 
@@ -2161,6 +2164,37 @@ mod tests {
         assert_eq!(moved.written, changed_cells);
         assert_eq!(moved.changed, moved.written > 0);
         assert_eq!(canvas.undo_len(), undo + 1);
+
+        // Overlapping move: the destination covers half of the source, so a cell
+        // is both erased and rewritten. It must count once, and only when its
+        // final bead differs from the pre-move grid.
+        let mut overlap = Canvas::new(6, 6, PaletteMode::Colors221).unwrap();
+        overlap
+            .paint(
+                &[
+                    stamp(1, 1, "正红"),
+                    stamp(2, 1, "正红"),
+                    stamp(1, 2, "正红"),
+                    stamp(2, 2, "正红"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let before_overlap = overlap.codes().to_vec();
+        let moved = overlap
+            .move_region(1, 1, 2, 2, Some(1), Some(0), None, None)
+            .unwrap();
+        // Left column falls back to H2, right column turns red, and the shared
+        // column (2, 1)/(2, 2) already held red after the move: four changes.
+        assert_eq!(moved.written, 4, "{moved:?}");
+        assert!(moved.changed);
+        let changed_cells = overlap
+            .codes()
+            .iter()
+            .zip(before_overlap.iter())
+            .filter(|(after, before)| after != before)
+            .count();
+        assert_eq!(moved.written, changed_cells);
     }
 
     #[test]
@@ -2847,6 +2881,51 @@ mod tests {
             .unwrap_err();
         let text = err.to_string();
         assert!(text.contains("(0..4, 8..12)"), "{text}");
+
+        // Brush 2 on a 9×9 canvas: (8, 0) is aligned and on the canvas, but the
+        // 2×2 footprint ends one cell past the right edge.
+        let mut narrow = Canvas::new(9, 9, PaletteMode::Colors24).unwrap();
+        let err = narrow
+            .paint(&[stamp(8, 0, "正红")], BrushSize::Two)
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            matches!(
+                err,
+                CanvasError::BrushFootprintOutOfCanvas {
+                    x: 8,
+                    y: 0,
+                    brush: 2,
+                    ..
+                }
+            ),
+            "{text}"
+        );
+        assert!(text.contains("2×2"), "{text}");
+        assert!(text.contains("(8..10, 0..2)"), "{text}");
+        assert!(text.contains("0..9 x 0..9"), "{text}");
+
+        // Brush 8 on the 10×10 canvas: aligned at (8, 0) with a footprint that
+        // overflows the right and bottom edges at once.
+        let err = canvas
+            .paint(&[stamp(8, 0, "正红")], BrushSize::Eight)
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            matches!(
+                err,
+                CanvasError::BrushFootprintOutOfCanvas {
+                    x: 8,
+                    y: 0,
+                    brush: 8,
+                    ..
+                }
+            ),
+            "{text}"
+        );
+        assert!(text.contains("8×8"), "{text}");
+        assert!(text.contains("(8..16, 0..8)"), "{text}");
+        assert!(text.contains("0..10 x 0..10"), "{text}");
 
         // Brush 1 keeps the short coordinate-only wording with no footprint.
         let err = canvas
