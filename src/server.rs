@@ -21,9 +21,9 @@ use crate::schema::{
     DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawOp, DrawPixelsRequest,
     DrawRectRequest, DrawTriangleRequest, ExportOutput, FloodFillRequest, GridRequest,
     ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, MirrorRequest, OutlineRequest,
-    ParsedPixels, PolygonRequest, PreviewMode, RegionRequest, ReplaceColorRequest, ReturnPreview,
-    RoundedRectRequest, SaveImageRequest, SpriteRequest, UndoRequest, check_grid_budget,
-    check_sprites, parse_batch_pixels,
+    PolygonRequest, PreparedOp, PreviewMode, RegionRequest, ReplaceColorRequest, ReturnPreview,
+    RoundedRectRequest, SaveImageRequest, SpriteRequest, SymmetryRequest, UndoRequest,
+    check_grid_budget, check_sprites, check_symmetry_depth, expanded_op_count, parse_batch_pixels,
 };
 use crate::shapes::SpriteDef;
 
@@ -45,7 +45,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "创建指定尺寸的像素图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明，不计豆数）。可选 background_color 为当前色表的中文名或 MARD 色号：整张铺该色豆；省略时与只传 background 相同。background 为 empty 时不能同时传 background_color。宽和高必须在 1 到 128 之间。(0,0) 为左上角。palette 为色表模式：\"24\"、\"144\" 或 \"221\"，默认 \"221\"。色表在创建时锁定，绘制中途不可更改；要换色表请重新 create_canvas（会覆盖当前图纸）。颜色非法时不创建、不覆盖已有图纸。可选 ops 携带初始绘制（与 draw_batch 的 ops 同构、含 grid 字符点阵、sprite 模板摆放、polygon 多边形、rounded_rect 圆角矩形、mirror 镜像复制与 outline 自动外轮廓在内的 17 种操作，1 到 1024 步、按顺序原子执行；任一步非法则整次失败，不覆盖已有图纸与历史），成功后初始 ops 就是初始画面、undo 从 0 步开始。curve 用 points 画曲线（2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点）：可选 fill=true 把采样折线首尾闭合后按格心奇偶规则填充内部（闭合填充至少需要 3 个路径点），填充忽略 brush，填充结果含采样轮廓经过的全部格子、防极细花瓣与尖端丢格，color 可用 - 清为空格（不是 H2 白豆）。polygon 用 points（3 到 1024 个 [x, y] 顶点，末点到首点自动闭合）画任意多边形：fill=true 按格心奇偶规则填充内部、fill=false 沿顶点连线首尾闭合描边（描边可用 brush），color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称，fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush），color 可用 - 清为空格（不是 H2 白豆）。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 取 horizontal（沿垂直中轴左右镜像复制）或 vertical（沿水平中轴上下镜像复制）；center 为 0.5 的整数倍中轴（如 15.0 或 15.5），省略默认几何中心 (width-1)/2.0 / (height-1)/2.0、奇偶宽高都对齐；可选源区域 x0/y0/x1/y1 必须 4 个全给或全省略；skip_empty 默认 true 不拿源空格覆盖目标已有格子。outline 自动外轮廓描边：connectivity 取 4（默认）或 8，background 指定视为外部底色的格（默认 - 空格，白豆底传 H2），对等于 background 且紧邻主体的格子改写为 color，操作前快照只包 1 格宽、绝不连锁蔓延；color 可用 - 清为空格（不是 H2 白豆）。可选 preview 取 pixel（8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）；带 ops 时省略默认 pixel，未传 ops 且省略时只返回文本。创建后用 draw_batch 作画，画错可用 undo 撤回；带 ops 的成功文本内含画布摘要。sprites 可带请求级局部模板：字典为模板名（非空、按原样精确匹配）→ {legend, rows}，最多 64 个，与 grid 共用字符解析（每行剔除 ASCII 空白、严格等宽、. 跳过不覆盖、- 清为空格（不是 H2 白豆））；legend 把单字符映射到规范化色号或 -，不得重定义 .、- 或空白字符。sprite op 用 name 引用模板、以 (x, y) 为左上角摆放，变换顺序固定：先 rotate（顺时针 0/90/180/270），再 flip_x/flip_y（作用于旋转后的矩阵），最后按 scale 1..=8 逐格铺成实心方块并裁剪；op 的 legend 为局部覆盖表，与模板同名键合并、op 侧优先。模板只在当次 create_canvas / draw_batch 调用内有效，不写入画布状态、不跨调用保留（下一次调用引用上次的模板名会报错），未被引用的模板同样校验格式与颜色。sprite 与 grid 共享预算：单个模板展开前（行数×列数）不超过 16384 格，单批所有 grid 与 sprite 摆放的非跳过单元（非 . 字符）总数不超过 65536（每次 sprite 摆放按模板的非跳过单元数计，展开前、不含 scale 放大），超出时执行前整批拒绝。",
+        description = "创建指定尺寸的像素图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明，不计豆数）。可选 background_color 为当前色表的中文名或 MARD 色号：整张铺该色豆；省略时与只传 background 相同。background 为 empty 时不能同时传 background_color。宽和高必须在 1 到 128 之间。(0,0) 为左上角。palette 为色表模式：\"24\"、\"144\" 或 \"221\"，默认 \"221\"。色表在创建时锁定，绘制中途不可更改；要换色表请重新 create_canvas（会覆盖当前图纸）。颜色非法时不创建、不覆盖已有图纸。可选 ops 携带初始绘制（与 draw_batch 的 ops 同构、含 grid 字符点阵、sprite 模板摆放、polygon 多边形、rounded_rect 圆角矩形、mirror 镜像复制、outline 自动外轮廓与 symmetry 对称绘制作用域在内的 18 种操作，1 到 1024 步、按顺序原子执行；任一步非法则整次失败，不覆盖已有图纸与历史），成功后初始 ops 就是初始画面、undo 从 0 步开始。curve 用 points 画曲线（2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点）：可选 fill=true 把采样折线首尾闭合后按格心奇偶规则填充内部（闭合填充至少需要 3 个路径点），填充忽略 brush，填充结果含采样轮廓经过的全部格子、防极细花瓣与尖端丢格，color 可用 - 清为空格（不是 H2 白豆）。polygon 用 points（3 到 1024 个 [x, y] 顶点，末点到首点自动闭合）画任意多边形：fill=true 按格心奇偶规则填充内部、fill=false 沿顶点连线首尾闭合描边（描边可用 brush），color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称，fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush），color 可用 - 清为空格（不是 H2 白豆）。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 取 horizontal（沿垂直中轴左右镜像复制）或 vertical（沿水平中轴上下镜像复制）；center 为 0.5 的整数倍中轴（如 15.0 或 15.5），省略默认几何中心 (width-1)/2.0 / (height-1)/2.0、奇偶宽高都对齐；可选源区域 x0/y0/x1/y1 必须 4 个全给或全省略（省略时取 sx <= floor(center) 的左半或上半画布为源）；skip_empty 默认 true 不拿源空格覆盖目标已有格子。outline 自动外轮廓描边：connectivity 取 4（默认）或 8，background 指定视为外部底色的格（默认 - 空格，白豆底传 H2），对等于 background 且紧邻主体的格子改写为 color，操作前快照只包 1 格宽、绝不连锁蔓延；color 可用 - 清为空格（不是 H2 白豆）。symmetry 对称绘制作用域：ops 为非空子操作数组（元素与 draw_batch 的 ops 同构，可再嵌 symmetry 但嵌套不超过 2 层），子操作按顺序执行、每步完成后立即同步——作用域内每个被写入的格子（含用 - 清为空格（不是 H2 白豆）的清除写入）都自动同步写到对称位置，grid/sprite/polygon/rounded_rect/curve/mirror/outline/pixels 等任何子操作都自动获得对称语义。axis 取 x（沿垂直中轴左右对称，写入格 (gx,gy) 同步到 (cx2-gx, gy)）、y（沿水平中轴上下对称，同步到 (gx, cy2-gy)）或 both（同时两个方向、四个象限），忽略首尾空白、大小写不敏感；center_x/center_y 为 0.5 的整数倍中轴（如 15.0 或 15.5），省略默认几何中心 (width-1)/2.0 与 (height-1)/2.0、奇偶宽高都对齐，设 cx2=round(center_x*2)、cy2=round(center_y*2)；越出画布的对称格自动裁剪，落在中轴上的格子只写一次；展开后的子操作计入整批 1024 步上限与 pixels/grid 预算，整批只记一步 undo。可选 preview 取 pixel（8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）；带 ops 时省略默认 pixel，未传 ops 且省略时只返回文本。创建后用 draw_batch 作画，画错可用 undo 撤回；带 ops 的成功文本内含画布摘要。sprites 可带请求级局部模板：字典为模板名（非空、按原样精确匹配）→ {legend, rows}，最多 64 个，与 grid 共用字符解析（每行剔除 ASCII 空白、严格等宽、. 跳过不覆盖、- 清为空格（不是 H2 白豆））；legend 把单字符映射到规范化色号或 -（- 清为空格，不是 H2 白豆），不得重定义 .、- 或空白字符，grid op 以 (x, y) 为左上角摆放、可选 scale 1..=8 逐格放大、flip_x/flip_y 先于 scale 做左右/上下翻转。sprite op 用 name 引用模板、以 (x, y) 为左上角摆放，变换顺序固定：先 rotate（顺时针 0/90/180/270），再 flip_x/flip_y（作用于旋转后的矩阵），最后按 scale 1..=8 逐格铺成实心方块并裁剪；op 的 legend 为局部覆盖表，与模板同名键合并、op 侧优先。模板只在当次 create_canvas / draw_batch 调用内有效，不写入画布状态、不跨调用保留（下一次调用引用上次的模板名会报错），未被引用的模板同样校验格式与颜色。sprite 与 grid 共享预算：单个模板展开前（行数×列数）不超过 16384 格，单批所有 grid 与 sprite 摆放的非跳过单元（非 . 字符）总数不超过 65536（每次 sprite 摆放按模板的非跳过单元数计，展开前、不含 scale 放大），超出时执行前整批拒绝。",
         annotations(
             title = "新建像素图纸",
             read_only_hint = false,
@@ -273,7 +273,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "批量绘制：多笔有序操作一次提交、原子执行，只返回最终一张预览。适合多笔绘制：需要多笔时一次画完，避免拆成多次调用打乱顺序。ops 数组按顺序执行，每项用 type 区分 17 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite（字段见各操作的 Schema 说明；grid 为字符点阵操作，与 preview 的 grid 网格预览模式互不相干）。任一步非法则整批拒绝且画布不变；成功时整批只记一次 undo。执行前预校验并聚合报错：一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。可选 preview 取 pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。成功文本内含画布摘要：宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数（空格不计）与按色表顺序的 code: count 列表。最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点；单个 grid 展开前（行数×列数）不超过 16384 格、单批所有 grid 与 sprite 摆放的非跳过单元（非 . 字符）总数不超过 65536（每次 sprite 摆放按模板的非跳过单元数计，展开前、不含 scale 放大），超出时执行前整批拒绝。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号，用 - 清为空格，不是 H2 白豆）；大面积再用图元。矩形、圆角矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边用 brush=1|2|4|8 控制线宽（向右下扩展 N×N，坐标不必对齐网格），填充与 flood_fill 忽略 brush；pixels 的粗笔刷同样从落点向右下涂满 N×N 并裁剪到画布，不要求网格对齐。8 个图元 line/rect/triangle/circle/ellipse/diamond/curve/polygon 的 color 可用 - 挖空为空格（不是 H2 白豆）。它们的坐标（curve 的全部路径点与 polygon 的全部顶点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。circle 用左上角 (x, y) 与直径 diameter；ellipse 用左上角 (x, y)、宽 width、高 height；diamond 用左上角 (x, y) 与外接矩形宽 width、高 height（三者的尺寸均为 ≥1 的整数，超过 512 按 512；ellipse 宽高相等时与同直径的圆逐格相同；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形。curve 用 points 画曲线：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条（最多 1024 个路径点）；可选 fill=true 把采样折线首尾闭合后按格心奇偶规则填充内部（闭合填充至少需要 3 个路径点），填充忽略 brush，填充结果含采样轮廓经过的全部格子、防极细花瓣与尖端丢格，color 可用 - 清为空格（不是 H2 白豆）。grid 用多行字符点阵一次画出图案（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到当前色表的规范化色号或 -；- 清为空格（不是 H2 白豆），. 固定跳过不覆盖已有格子；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行剔除后的列数必须一致，空行、行宽不一致或未知字符会报错并指明 1 基行列位置。x、y 为左上角（有界有符号整数 -128..=256，负坐标与右下越界自动裁剪出贴边图形）；可选 scale 为 1 到 8 的逐格放大倍数（默认 1，每格铺成 scale×scale 实心方块），可选 flip_x、flip_y 先于 scale 做左右/上下翻转；legend 的键必须恰好单个字符，不得重定义 .、- 或空白字符。polygon 用 points（3 到 1024 个 [x, y] 顶点，末点到首点自动闭合，顶点坐标同为有界有符号整数 -128..=256）画任意多边形：fill=true 在垂直包围盒内按格心 (x+0.5, y+0.5) 做确定性奇偶（even-odd）扫描线填充，水平边、重复顶点与首尾闭合边都不会重复计数；fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边，退化共线多边形也可正确画出，描边用 brush=1|2|4|8 向右下扩展 N×N 并裁剪、填充忽略 brush；polygon 的 color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）；rounded_rect 的 color 可用 - 清为空格（不是 H2 白豆）。flood_fill 从种子点四连通替换同色号区域。replace_color 换色有两种互斥写法：from 与 to 成对给定（把 from 的格子全部改写为 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、A→B 与 B→C 不串色，多个键解析为同一源却映射不同新值按冲突拒绝）；可选含端点区域 x0/y0/x1/y1（4 个坐标全给或全省略，反序归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 二选一），源区域端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空时产生非阻塞警告且不改画布。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 取 horizontal（沿垂直中轴左右镜像复制）或 vertical（沿水平中轴上下镜像复制），忽略首尾空白、大小写不敏感；center 为 0.5 的整数倍中轴（如 15.0 或 15.5），省略默认几何中心 (width-1)/2.0 / (height-1)/2.0、奇偶宽高都对齐，设 center2=round(center*2) 后源格 (sx,sy) 映射到 (center2-sx, sy) 或 (sx, center2-sy)、越出画布裁剪；可选源区域 x0/y0/x1/y1 必须 4 个全给或全省略（含端点、反序归一化、端点越界整次拒绝），省略取 sx <= floor(center) 的左半或上半；skip_empty 默认 true 不拿源空格覆盖目标已有格子、false 目标整块覆盖，源与目标重叠时先快照源区域再写目标；结果无变化不写画布、不记 undo，镜像目标全裁出画布时按全裁空警告提示。outline 自动外轮廓描边：connectivity 取 4（默认）或 8（含对角），background 指定视为外部底色的格目标（默认 - 空格，白豆底传 H2）；对扫描范围（可选区域 x0/y0/x1/y1 全给或全省略，省略整图）内等于 background 且 4/8 邻域内至少 1 格不等于 background 的格子改写为 color，操作前快照只包 1 格宽、绝不连锁蔓延（区域外的主体也算邻居）；color 与 background 相同或 0 格改写时不写画布、不记 undo；color 可用 - 清为空格（不是 H2 白豆）。颜色用当前色表的中文名或 MARD 色号；完整色表调用 list_colors。严格拒绝未知字段。sprites 可带请求级局部模板：字典为模板名（非空、按原样精确匹配）→ {legend, rows}，最多 64 个，与 grid 共用字符解析（每行剔除 ASCII 空白、严格等宽、. 跳过不覆盖、- 清为空格（不是 H2 白豆））；legend 把单字符映射到规范化色号或 -，不得重定义 .、- 或空白字符。sprite op 用 name 引用模板、以 (x, y) 为左上角摆放，变换顺序固定：先 rotate（顺时针 0/90/180/270），再 flip_x/flip_y（作用于旋转后的矩阵），最后按 scale 1..=8 逐格铺成实心方块并裁剪；op 的 legend 为局部覆盖表，与模板同名键合并、op 侧优先。模板只在当次 create_canvas / draw_batch 调用内有效，不写入画布状态、不跨调用保留（下一次调用引用上次的模板名会报错），未被引用的模板同样校验格式与颜色。sprite 与 grid 共享预算：单个模板展开前（行数×列数）不超过 16384 格，单批所有 grid 与 sprite 摆放的非跳过单元（非 . 字符）总数不超过 65536（每次 sprite 摆放按模板的非跳过单元数计，展开前、不含 scale 放大），超出时执行前整批拒绝。",
+        description = "批量绘制：多笔有序操作一次提交、原子执行，只返回最终一张预览。适合多笔绘制：需要多笔时一次画完，避免拆成多次调用打乱顺序。ops 数组按顺序执行，每项用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry（字段见各操作的 Schema 说明；grid 为字符点阵操作，与 preview 的 grid 网格预览模式互不相干）。任一步非法则整批拒绝且画布不变；成功时整批只记一次 undo。执行前预校验并聚合报错：一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。可选 preview 取 pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。成功文本内含画布摘要：宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数（空格不计）与按色表顺序的 code: count 列表。最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点；单个 grid 展开前（行数×列数）不超过 16384 格、单批所有 grid 与 sprite 摆放的非跳过单元（非 . 字符）总数不超过 65536（每次 sprite 摆放按模板的非跳过单元数计，展开前、不含 scale 放大），超出时执行前整批拒绝。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号，用 - 清为空格，不是 H2 白豆）；大面积再用图元。矩形、圆角矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边用 brush=1|2|4|8 控制线宽（向右下扩展 N×N，坐标不必对齐网格），填充与 flood_fill 忽略 brush；pixels 的粗笔刷同样从落点向右下涂满 N×N 并裁剪到画布，不要求网格对齐。8 个图元 line/rect/triangle/circle/ellipse/diamond/curve/polygon 的 color 可用 - 挖空为空格（不是 H2 白豆）。它们的坐标（curve 的全部路径点与 polygon 的全部顶点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。circle 用左上角 (x, y) 与直径 diameter；ellipse 用左上角 (x, y)、宽 width、高 height；diamond 用左上角 (x, y) 与外接矩形宽 width、高 height（三者的尺寸均为 ≥1 的整数，超过 512 按 512；ellipse 宽高相等时与同直径的圆逐格相同；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形。curve 用 points 画曲线：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条（最多 1024 个路径点）；可选 fill=true 把采样折线首尾闭合后按格心奇偶规则填充内部（闭合填充至少需要 3 个路径点），填充忽略 brush，填充结果含采样轮廓经过的全部格子、防极细花瓣与尖端丢格，color 可用 - 清为空格（不是 H2 白豆）。grid 用多行字符点阵一次画出图案（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到当前色表的规范化色号或 -；- 清为空格（不是 H2 白豆），. 固定跳过不覆盖已有格子；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行剔除后的列数必须一致，空行、行宽不一致或未知字符会报错并指明 1 基行列位置。x、y 为左上角（有界有符号整数 -128..=256，负坐标与右下越界自动裁剪出贴边图形）；可选 scale 为 1 到 8 的逐格放大倍数（默认 1，每格铺成 scale×scale 实心方块），可选 flip_x、flip_y 先于 scale 做左右/上下翻转；legend 的键必须恰好单个字符，不得重定义 .、- 或空白字符。polygon 用 points（3 到 1024 个 [x, y] 顶点，末点到首点自动闭合，顶点坐标同为有界有符号整数 -128..=256）画任意多边形：fill=true 在垂直包围盒内按格心 (x+0.5, y+0.5) 做确定性奇偶（even-odd）扫描线填充，水平边、重复顶点与首尾闭合边都不会重复计数；fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边，退化共线多边形也可正确画出，描边用 brush=1|2|4|8 向右下扩展 N×N 并裁剪、填充忽略 brush；polygon 的 color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）；rounded_rect 的 color 可用 - 清为空格（不是 H2 白豆）。flood_fill 从种子点四连通替换同色号区域，color 可用 - 清为空格（不是 H2 白豆）。replace_color 换色有两种互斥写法：from 与 to 成对给定（把 from 的格子全部改写为 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -（- 清为空格，不是 H2 白豆），单遍原子替换、A→B 与 B→C 不串色，多个键解析为同一源却映射不同新值按冲突拒绝）；可选含端点区域 x0/y0/x1/y1（4 个坐标全给或全省略，反序归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 二选一），源区域端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空时产生非阻塞警告且不改画布。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 取 horizontal（沿垂直中轴左右镜像复制）或 vertical（沿水平中轴上下镜像复制），忽略首尾空白、大小写不敏感；center 为 0.5 的整数倍中轴（如 15.0 或 15.5），省略默认几何中心 (width-1)/2.0 / (height-1)/2.0、奇偶宽高都对齐，设 center2=round(center*2) 后源格 (sx,sy) 映射到 (center2-sx, sy) 或 (sx, center2-sy)、越出画布裁剪；可选源区域 x0/y0/x1/y1 必须 4 个全给或全省略（含端点、反序归一化、端点越界整次拒绝），省略取 sx <= floor(center) 的左半或上半；skip_empty 默认 true 不拿源空格覆盖目标已有格子、false 目标整块覆盖，源与目标重叠时先快照源区域再写目标；结果无变化不写画布、不记 undo，镜像目标全裁出画布时按全裁空警告提示。outline 自动外轮廓描边：connectivity 取 4（默认）或 8（含对角），background 指定视为外部底色的格目标（默认 - 空格，白豆底传 H2）；对扫描范围（可选区域 x0/y0/x1/y1 全给或全省略，省略整图）内等于 background 且 4/8 邻域内至少 1 格不等于 background 的格子改写为 color，操作前快照只包 1 格宽、绝不连锁蔓延（区域外的主体也算邻居）；color 与 background 相同或 0 格改写时不写画布、不记 undo；color 可用 - 清为空格（不是 H2 白豆）。symmetry 对称绘制作用域：ops 为非空子操作数组（元素与本清单同构，可再嵌 symmetry 但嵌套不超过 2 层），子操作按顺序执行、每步完成后立即同步——作用域内每个被写入的格子（含用 - 清为空格（不是 H2 白豆）的清除写入）都自动同步写到对称位置，grid/sprite/polygon/rounded_rect/curve/mirror/outline/pixels 等任何子操作都自动获得对称语义。axis 取 x（沿垂直中轴左右对称，写入格 (gx,gy) 同步到 (cx2-gx, gy)）、y（沿水平中轴上下对称，同步到 (gx, cy2-gy)）或 both（同时两个方向、四个象限），忽略首尾空白、大小写不敏感；center_x/center_y 为 0.5 的整数倍中轴（如 15.0 或 15.5），省略默认几何中心 (width-1)/2.0 与 (height-1)/2.0、奇偶宽高都对齐，设 cx2=round(center_x*2)、cy2=round(center_y*2)；越出画布的对称格自动裁剪，落在中轴上的格子只写一次；展开后的子操作计入整批 1024 步上限与 pixels/grid 预算，整批只记一步 undo。颜色用当前色表的中文名或 MARD 色号；完整色表调用 list_colors。严格拒绝未知字段。sprites 可带请求级局部模板：字典为模板名（非空、按原样精确匹配）→ {legend, rows}，最多 64 个，与 grid 共用字符解析（每行剔除 ASCII 空白、严格等宽、. 跳过不覆盖、- 清为空格（不是 H2 白豆））；legend 把单字符映射到规范化色号或 -（- 清为空格，不是 H2 白豆），不得重定义 .、- 或空白字符，grid op 以 (x, y) 为左上角摆放、可选 scale 1..=8 逐格放大、flip_x/flip_y 先于 scale 做左右/上下翻转。sprite op 用 name 引用模板、以 (x, y) 为左上角摆放，变换顺序固定：先 rotate（顺时针 0/90/180/270），再 flip_x/flip_y（作用于旋转后的矩阵），最后按 scale 1..=8 逐格铺成实心方块并裁剪；op 的 legend 为局部覆盖表，与模板同名键合并、op 侧优先。模板只在当次 create_canvas / draw_batch 调用内有效，不写入画布状态、不跨调用保留（下一次调用引用上次的模板名会报错），未被引用的模板同样校验格式与颜色。sprite 与 grid 共享预算：单个模板展开前（行数×列数）不超过 16384 格，单批所有 grid 与 sprite 摆放的非跳过单元（非 . 字符）总数不超过 65536（每次 sprite 摆放按模板的非跳过单元数计，展开前、不含 scale 放大），超出时执行前整批拒绝。",
         annotations(
             title = "批量有序绘制",
             read_only_hint = false,
@@ -343,7 +343,7 @@ impl PixelDraw {
                 canvas.height(),
             )
         };
-        let steps = ops.len();
+        let steps = expanded_op_count(&ops);
         // The success text embeds the canvas summary with the batch's
         // non-blocking warning list; an empty list renders no warning section.
         let text = format!(
@@ -487,18 +487,20 @@ impl ServerHandler for PixelDraw {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "PixelDraw：用强约束像素指令绘图，不要直接文生图。共 5 个工具。流程：create_canvas(width, height, palette?, background?, background_color?, ops?, sprites?, preview?) 建图并锁定色表（ops 可带初始绘制，与 draw_batch 的 ops 同构、按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸；初始 ops 就是初始画面，undo 从 0 步开始；preview 取 pixel/grid/none，带 ops 时默认 pixel，未传 ops 且省略时只回文本）→ draw_batch 多笔一次提交作画（ops 有序数组，原子执行；preview 可选 pixel（默认）/grid/none，成功文本内含画布摘要；多笔请合并进一次调用，禁止并行调用多个工具，会打乱顺序）→ 看 8 倍预览继续修改调整（画错用 undo 撤回）→ save_image 保存。需要查色时用 list_colors（可按 series 过滤色系）。draw_batch 的 ops 用 type 区分 17 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite（grid 为字符点阵操作，与 preview 的 grid 网格预览模式互不相干）。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号；用 - 清为空格，不是 H2 白豆），大面积再用图元；9 个几何图元的 color 同样可用 - 挖空为空格。矩形、圆角矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N 并裁剪；pixels 的粗笔刷同样向右下扩展 N×N 并裁剪到画布，不要求网格对齐）。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y)、宽 width 与高 height，diamond 用左上角 (x,y) 与外接矩形宽 width、高 height（尺寸均为 ≥1 的整数，超过 512 按 512；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，fill=false 取该填充的 1 格轮廓；diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形）。9 个图元 line/rect/rounded_rect/triangle/circle/ellipse/diamond/curve/polygon 的坐标（curve 的全部路径点与 polygon 的全部顶点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点；可选 fill=true 把采样折线首尾闭合后按格心奇偶规则填充内部（闭合填充至少需要 3 个路径点），填充忽略 brush，填充结果含采样轮廓经过的全部格子、防极细花瓣与尖端丢格，color 可用 - 清为空格（不是 H2 白豆）。polygon 用 points 画任意多边形：3 到 1024 个 [x, y] 顶点，末点到首点自动闭合；fill=true 在垂直包围盒内按格心 (x+0.5, y+0.5) 做确定性奇偶（even-odd）扫描线填充，水平边、重复顶点与首尾闭合边不会重复计数；fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边，退化共线多边形也可正确画出；描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush；polygon 的 color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）；rounded_rect 的 color 可用 - 清为空格（不是 H2 白豆）。grid 用多行字符点阵一次画出图案（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到当前色表的规范化色号或 -；- 清为空格（不是 H2 白豆），. 固定跳过不覆盖已有格子；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行列数必须一致，空行、行宽不一致或未知字符会报错并指明 1 基行列位置。x、y 为左上角（有界有符号整数 -128..=256，负坐标与右下越界自动裁剪）；可选 scale 为 1 到 8 的逐格放大倍数（默认 1，每格铺成 scale×scale 实心方块），可选 flip_x、flip_y 先于 scale 做左右/上下翻转；legend 的键必须恰好单个字符，不得重定义 .、- 或空白字符。flood_fill 从种子点四连通替换同色号区域。replace_color 无状态换色有两种互斥写法：from 与 to 成对给定（把 from 在整张图纸或可选含端点区域 (x0,y0)-(x1,y1)（4 个坐标全给或全省略，反序归一化）内全部改成 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、不串色，同源不同目标按冲突拒绝）；恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域到 dx/dy 或 tx/ty 指定的位置（两组寻址只能给一组），源端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空产生非阻塞警告且不改画布。所有操作严格拒绝未知字段；颜色非法、坐标超出 -128..=256 范围时整批拒绝、画布不变；执行前预校验并聚合报错，一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。draw_batch 最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；单个 grid 展开前（行数×列数）不超过 16384 格、单批所有 grid 的非跳过单元（非 . 字符）总数不超过 65536，超出时同样执行前整批拒绝。每次成功的 draw_batch 记一步 undo，create_canvas 清空历史，undo 历史最多保留 16 步且撤回后无法再恢复；undo({ steps? }) 撤回最近步骤（默认 1，0 报错）。颜色只用当前锁定色表的中文名或 MARD 色号；完整色表用 list_colors（每行「中文名 色号 #RRGGBB」，series 取 A、B、C、D、E、F、G、H、M）。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both，不覆盖已有文件；return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（output 为 pattern 或 both 时也不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 取 horizontal/vertical（大小写不敏感、忽略首尾空白），center 为 0.5 的整数倍中轴、省略默认几何中心，skip_empty 默认 true 不拿源空格覆盖目标已有格子。outline 自动外轮廓描边：connectivity 取 4（默认）或 8，background 指定视为外部底色的格（默认 - 空格，白豆底传 H2），对等于 background 且紧邻主体的格子改写为 color，操作前快照只包 1 格宽、绝不连锁蔓延；color 可用 - 清为空格（不是 H2 白豆）。tools/list 的 JSON Schema 带枚举/范围/长度约束，各工具带标准 MCP Tool Annotations。sprites 定义请求级局部模板（模板名 → {legend, rows}，最多 64 个，与 grid 共用字符解析、- 清为空格（不是 H2 白豆）），sprite op 用 name 引用模板摆放：变换顺序固定先 rotate（顺时针 0/90/180/270）、再 flip_x/flip_y、最后 scale 1..=8 放大裁剪，op 的 legend 为局部覆盖（op 侧优先）；模板只在当次 create_canvas / draw_batch 调用内有效、不跨调用保留，未被引用的模板同样校验，sprite 与 grid 共享 16384/65536 预算，超出执行前整批拒绝。",
+                "PixelDraw：用强约束像素指令绘图，不要直接文生图。共 5 个工具。流程：create_canvas(width, height, palette?, background?, background_color?, ops?, sprites?, preview?) 建图并锁定色表（ops 可带初始绘制，与 draw_batch 的 ops 同构、按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸；初始 ops 就是初始画面，undo 从 0 步开始；preview 取 pixel/grid/none，带 ops 时默认 pixel，未传 ops 且省略时只回文本）→ draw_batch 多笔一次提交作画（ops 有序数组，原子执行；preview 可选 pixel（默认）/grid/none，成功文本内含画布摘要；多笔请合并进一次调用，禁止并行调用多个工具，会打乱顺序）→ 看 8 倍预览继续修改调整（画错用 undo 撤回）→ save_image 保存。需要查色时用 list_colors（可按 series 过滤色系）。draw_batch 的 ops 用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry（grid 为字符点阵操作，与 preview 的 grid 网格预览模式互不相干）。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号；用 - 清为空格，不是 H2 白豆），大面积再用图元；9 个几何图元的 color 同样可用 - 挖空为空格。矩形、圆角矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N 并裁剪；pixels 的粗笔刷同样向右下扩展 N×N 并裁剪到画布，不要求网格对齐）。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y)、宽 width 与高 height，diamond 用左上角 (x,y) 与外接矩形宽 width、高 height（尺寸均为 ≥1 的整数，超过 512 按 512；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，fill=false 取该填充的 1 格轮廓；diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形）。9 个图元 line/rect/rounded_rect/triangle/circle/ellipse/diamond/curve/polygon 的坐标（curve 的全部路径点与 polygon 的全部顶点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点；可选 fill=true 把采样折线首尾闭合后按格心奇偶规则填充内部（闭合填充至少需要 3 个路径点），填充忽略 brush，填充结果含采样轮廓经过的全部格子、防极细花瓣与尖端丢格，color 可用 - 清为空格（不是 H2 白豆）。polygon 用 points 画任意多边形：3 到 1024 个 [x, y] 顶点，末点到首点自动闭合；fill=true 在垂直包围盒内按格心 (x+0.5, y+0.5) 做确定性奇偶（even-odd）扫描线填充，水平边、重复顶点与首尾闭合边不会重复计数；fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边，退化共线多边形也可正确画出；描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush；polygon 的 color 可用 - 清为空格（不是 H2 白豆）。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius 画圆角矩形：radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，radius 超过短边一半时自动钳位到短边一半（不报错）；radius 大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）；rounded_rect 的 color 可用 - 清为空格（不是 H2 白豆）。grid 用多行字符点阵一次画出图案（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到当前色表的规范化色号或 -；- 清为空格（不是 H2 白豆），. 固定跳过不覆盖已有格子；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行列数必须一致，空行、行宽不一致或未知字符会报错并指明 1 基行列位置。x、y 为左上角（有界有符号整数 -128..=256，负坐标与右下越界自动裁剪）；可选 scale 为 1 到 8 的逐格放大倍数（默认 1，每格铺成 scale×scale 实心方块），可选 flip_x、flip_y 先于 scale 做左右/上下翻转；legend 的键必须恰好单个字符，不得重定义 .、- 或空白字符。flood_fill 从种子点四连通替换同色号区域，color 可用 - 清为空格（不是 H2 白豆）。replace_color 无状态换色有两种互斥写法：from 与 to 成对给定（把 from 在整张图纸或可选含端点区域 (x0,y0)-(x1,y1)（4 个坐标全给或全省略，反序归一化）内全部改成 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -（- 清为空格，不是 H2 白豆），单遍原子替换、不串色，同源不同目标按冲突拒绝）；恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域到 dx/dy 或 tx/ty 指定的位置（两组寻址只能给一组），源端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空产生非阻塞警告且不改画布。所有操作严格拒绝未知字段；颜色非法、坐标超出 -128..=256 范围时整批拒绝、画布不变；执行前预校验并聚合报错，一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。draw_batch 最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；单个 grid 展开前（行数×列数）不超过 16384 格、单批所有 grid 的非跳过单元（非 . 字符）总数不超过 65536，超出时同样执行前整批拒绝。每次成功的 draw_batch 记一步 undo，create_canvas 清空历史，undo 历史最多保留 16 步且撤回后无法再恢复；undo({ steps? }) 撤回最近步骤（默认 1，0 报错）。颜色只用当前锁定色表的中文名或 MARD 色号；完整色表用 list_colors（每行「中文名 色号 #RRGGBB」，series 取 A、B、C、D、E、F、G、H、M）。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both，不覆盖已有文件；return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（output 为 pattern 或 both 时也不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 取 horizontal/vertical（大小写不敏感、忽略首尾空白），center 为 0.5 的整数倍中轴、省略默认几何中心（可选源区域省略时取 sx <= floor(center) 的左半或上半画布为源），skip_empty 默认 true 不拿源空格覆盖目标已有格子。outline 自动外轮廓描边：connectivity 取 4（默认）或 8，background 指定视为外部底色的格（默认 - 空格，白豆底传 H2），对等于 background 且紧邻主体的格子改写为 color，操作前快照只包 1 格宽、绝不连锁蔓延；color 可用 - 清为空格（不是 H2 白豆）。symmetry 对称绘制作用域：ops 非空（元素与上列 18 种操作同构，可再嵌 symmetry 但嵌套不超过 2 层），作用域内每个被写入的格子（含 - 清为空格（不是 H2 白豆）的清除写入）都自动同步写到对称位置，任何子操作都自动获得对称语义；axis 取 x/y/both（x 左右对称、y 上下对称、both 四向对称，忽略首尾空白、大小写不敏感），center_x/center_y 为 0.5 的整数倍中轴（如 15.0 或 15.5）、省略默认几何中心 (width-1)/2.0 与 (height-1)/2.0、奇偶宽高都对齐，越出画布的对称格裁剪、落在中轴上的格子只写一次；展开后的子操作计入整批 1024 步与 pixels/grid 预算，整批只记一步 undo。tools/list 的 JSON Schema 带枚举/范围/长度约束，各工具带标准 MCP Tool Annotations。sprites 定义请求级局部模板（模板名 → {legend, rows}，最多 64 个，与 grid 共用字符解析、- 清为空格（不是 H2 白豆）），sprite op 用 name 引用模板摆放：变换顺序固定先 rotate（顺时针 0/90/180/270）、再 flip_x/flip_y、最后 scale 1..=8 放大裁剪，op 的 legend 为局部覆盖（op 侧优先）；模板只在当次 create_canvas / draw_batch 调用内有效、不跨调用保留，未被引用的模板同样校验，sprite 与 grid 共享 16384/65536 预算，超出执行前整批拒绝。",
             )
     }
 }
 
 /// Pre-execution validation of one `ops` batch, shared by `draw_batch` and
-/// `create_canvas`'s initial `ops`: the step-count limits, the whole-batch
-/// `pixels` budgets (raw bytes and stamps), the `grid` budgets (per-matrix
-/// expansion cells and the batch non-skip total shared with `sprite`
-/// placements) and the request-scoped `sprites` template definitions are
-/// enforced before any canvas work, and every `pixels` payload is parsed
-/// exactly once so execution replays the parse instead of tokenizing twice.
+/// `create_canvas`'s initial `ops`: the step-count limit over the expanded op
+/// tree (`symmetry` sub-operations included), the `symmetry` nesting cap, the
+/// whole-batch `pixels` budgets (raw bytes and stamps, children included), the
+/// `grid` budgets (per-matrix expansion cells and the batch non-skip total
+/// shared with `sprite` placements, children included) and the request-scoped
+/// `sprites` template definitions are enforced before any canvas work, and
+/// every `pixels` payload is parsed exactly once so execution replays the parse
+/// instead of tokenizing twice.
 ///
 /// `mode` is the locked palette mode the `sprites` legend values resolve
 /// against; it is required whenever `sprites` is non-empty and unused
@@ -507,16 +509,17 @@ fn prepare_ops(
     ops: &[DrawOp],
     sprites: &BTreeMap<String, SpriteDef>,
     mode: Option<PaletteMode>,
-) -> Result<Vec<Option<ParsedPixels>>, String> {
-    if ops.len() > MAX_BATCH_OPS {
+) -> Result<Vec<PreparedOp>, String> {
+    let steps = expanded_op_count(ops);
+    if steps > MAX_BATCH_OPS {
         return Err(format!(
-            "批量操作不能超过 {MAX_BATCH_OPS} 步，当前 {} 步。",
-            ops.len()
+            "批量操作不能超过 {MAX_BATCH_OPS} 步，当前 {steps} 步。"
         ));
     }
     if ops.is_empty() {
         return Err("ops 不能为空。".into());
     }
+    check_symmetry_depth(ops)?;
     let parsed = parse_batch_pixels(ops).map_err(|budget| budget.message())?;
     // The `grid` budgets are a layer of their own over the `pixels` ones and
     // run before any canvas work as well.
@@ -559,6 +562,7 @@ fn op_name(op: &DrawOp) -> &'static str {
         DrawOp::CopyRegion(_) => "copy_region",
         DrawOp::Mirror(_) => "mirror",
         DrawOp::Outline(_) => "outline",
+        DrawOp::Symmetry(_) => "symmetry",
         DrawOp::Pixels(_) => "pixels",
     }
 }
@@ -586,11 +590,14 @@ fn aggregated_error_message(errors: &[(usize, &'static str, String)]) -> String 
     text
 }
 
-/// What one applied op step did: how many cells it wrote, and whether the step
-/// clipped down to zero canvas cells and deserves the non-blocking warning.
+/// What one applied op step did: how many cells it wrote, whether the step
+/// clipped down to zero canvas cells and deserves the non-blocking warning,
+/// and the clip notes of a `symmetry` scope's children — already in the nested
+/// `子操作第 k 步（op）…` wording relative to this step.
 struct StepOutcome {
     written: usize,
     clipped_empty: bool,
+    clip_notes: Vec<String>,
 }
 
 impl StepOutcome {
@@ -600,6 +607,7 @@ impl StepOutcome {
         Self {
             written,
             clipped_empty: written == 0,
+            clip_notes: Vec::new(),
         }
     }
 
@@ -609,7 +617,26 @@ impl StepOutcome {
         Self {
             written,
             clipped_empty: false,
+            clip_notes: Vec::new(),
         }
+    }
+}
+
+/// One applied step's failure: the step itself, or the named child steps of a
+/// `symmetry` scope. Child failures are kept separate so each one joins the
+/// aggregated batch answer as its own `- 第 n 步（symmetry）：子操作第 k 步（op）：
+/// 原因` line at every nesting level.
+enum ApplyError {
+    /// The step itself failed with this reason.
+    Step(CanvasError),
+    /// One or more `symmetry` sub-operations failed: 1-based child step, child
+    /// wire name, reason (already nested for deeper scopes).
+    Children(Vec<(usize, &'static str, String)>),
+}
+
+impl From<CanvasError> for ApplyError {
+    fn from(err: CanvasError) -> Self {
+        Self::Step(err)
     }
 }
 
@@ -628,7 +655,7 @@ impl StepOutcome {
 fn apply_ops(
     canvas: &mut Canvas,
     ops: &[DrawOp],
-    parsed: &[Option<ParsedPixels>],
+    prepared: &[PreparedOp],
     sprites: &BTreeMap<String, SpriteDef>,
 ) -> Result<(usize, Vec<String>), String> {
     canvas.begin_batch();
@@ -636,8 +663,14 @@ fn apply_ops(
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     for (index, op) in ops.iter().enumerate() {
-        match apply_draw_op(canvas, op, parsed[index].as_ref(), sprites) {
+        match apply_draw_op(canvas, op, &prepared[index], sprites) {
             Ok(step) => {
+                // A `symmetry` scope's clipped children warn in the nested
+                // `子操作第 k 步（op）` wording before the scope's own stamped
+                // warning.
+                for note in &step.clip_notes {
+                    warnings.push(format!("第 {} 步（{}）：{note}", index + 1, op_name(op)));
+                }
                 if step.clipped_empty
                     && let Some(name) = clip_warned_op_name(op)
                 {
@@ -648,7 +681,18 @@ fn apply_ops(
                 }
                 total += step.written;
             }
-            Err(err) => errors.push((index + 1, op_name(op), err.to_string())),
+            Err(ApplyError::Step(err)) => {
+                errors.push((index + 1, op_name(op), err.to_string()));
+            }
+            Err(ApplyError::Children(children)) => {
+                for (child_step, child_name, reason) in children {
+                    errors.push((
+                        index + 1,
+                        op_name(op),
+                        format!("子操作第 {child_step} 步（{child_name}）：{reason}"),
+                    ));
+                }
+            }
         }
     }
     if !errors.is_empty() {
@@ -662,9 +706,9 @@ fn apply_ops(
 fn apply_draw_op(
     canvas: &mut Canvas,
     op: &DrawOp,
-    pixels: Option<&ParsedPixels>,
+    prepared: &PreparedOp,
     sprites: &BTreeMap<String, SpriteDef>,
-) -> Result<StepOutcome, CanvasError> {
+) -> Result<StepOutcome, ApplyError> {
     match op {
         DrawOp::Line(DrawLineRequest {
             x0,
@@ -678,6 +722,7 @@ fn apply_draw_op(
             canvas
                 .paint_line(*x0, *y0, *x1, *y1, color, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::Rect(DrawRectRequest {
             x0,
@@ -692,6 +737,7 @@ fn apply_draw_op(
             canvas
                 .paint_rect(*x0, *y0, *x1, *y1, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::Triangle(DrawTriangleRequest {
             x0,
@@ -708,6 +754,7 @@ fn apply_draw_op(
             canvas
                 .paint_triangle(*x0, *y0, *x1, *y1, *x2, *y2, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::Circle(DrawCircleRequest {
             x,
@@ -721,6 +768,7 @@ fn apply_draw_op(
             canvas
                 .paint_circle(*x, *y, *diameter, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::Ellipse(DrawEllipseRequest {
             x,
@@ -735,6 +783,7 @@ fn apply_draw_op(
             canvas
                 .paint_ellipse(*x, *y, *width, *height, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::Diamond(DrawDiamondRequest {
             x,
@@ -749,6 +798,7 @@ fn apply_draw_op(
             canvas
                 .paint_diamond(*x, *y, *width, *height, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::Curve(DrawCurveRequest {
             points,
@@ -762,10 +812,12 @@ fn apply_draw_op(
                 canvas
                     .paint_curve_fill(&path, color, brush)
                     .map(StepOutcome::stamped)
+                    .map_err(ApplyError::from)
             } else {
                 canvas
                     .paint_curve(&path, color, brush)
                     .map(StepOutcome::stamped)
+                    .map_err(ApplyError::from)
             }
         }
         DrawOp::Grid(GridRequest {
@@ -784,6 +836,7 @@ fn apply_draw_op(
             Ok(StepOutcome {
                 written: outcome.written,
                 clipped_empty: outcome.written == 0 && outcome.requested > 0,
+                clip_notes: Vec::new(),
             })
         }
         DrawOp::Sprite(SpriteRequest {
@@ -812,6 +865,7 @@ fn apply_draw_op(
             Ok(StepOutcome {
                 written: outcome.written,
                 clipped_empty: outcome.written == 0 && outcome.requested > 0,
+                clip_notes: Vec::new(),
             })
         }
         DrawOp::Polygon(PolygonRequest {
@@ -825,6 +879,7 @@ fn apply_draw_op(
             canvas
                 .paint_polygon(&vertices, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
         DrawOp::RoundedRect(RoundedRectRequest {
             x0,
@@ -840,10 +895,12 @@ fn apply_draw_op(
             canvas
                 .paint_rounded_rect(*x0, *y0, *x1, *y1, *radius, color, *fill, brush)
                 .map(StepOutcome::stamped)
+                .map_err(ApplyError::from)
         }
-        DrawOp::FloodFill(FloodFillRequest { x, y, color }) => {
-            canvas.flood_fill(*x, *y, color).map(StepOutcome::quiet)
-        }
+        DrawOp::FloodFill(FloodFillRequest { x, y, color }) => canvas
+            .flood_fill(*x, *y, color)
+            .map(StepOutcome::quiet)
+            .map_err(ApplyError::from),
         DrawOp::ReplaceColor(ReplaceColorRequest {
             from,
             to,
@@ -862,7 +919,8 @@ fn apply_draw_op(
                 *x1,
                 *y1,
             )
-            .map(|outcome| StepOutcome::quiet(outcome.written)),
+            .map(|outcome| StepOutcome::quiet(outcome.written))
+            .map_err(ApplyError::from),
         DrawOp::CopyRegion(RegionRequest {
             x0,
             y0,
@@ -878,7 +936,9 @@ fn apply_draw_op(
             .map(|outcome| StepOutcome {
                 written: outcome.written,
                 clipped_empty: outcome.dest_clipped_empty,
-            }),
+                clip_notes: Vec::new(),
+            })
+            .map_err(ApplyError::from),
         DrawOp::Mirror(MirrorRequest {
             x0,
             y0,
@@ -900,7 +960,9 @@ fn apply_draw_op(
             .map(|outcome| StepOutcome {
                 written: outcome.written,
                 clipped_empty: outcome.dest_clipped_empty,
-            }),
+                clip_notes: Vec::new(),
+            })
+            .map_err(ApplyError::from),
         DrawOp::Outline(OutlineRequest {
             color,
             connectivity,
@@ -919,12 +981,82 @@ fn apply_draw_op(
                 *x1,
                 *y1,
             )
-            .map(|outcome| StepOutcome::quiet(outcome.written)),
+            .map(|outcome| StepOutcome::quiet(outcome.written))
+            .map_err(ApplyError::from),
+        DrawOp::Symmetry(SymmetryRequest {
+            axis,
+            center_x,
+            center_y,
+            ops,
+        }) => {
+            // Empty scope: nothing to mirror, an ordinary step error.
+            if ops.is_empty() {
+                return Err(CanvasError::InvalidOp {
+                    message: "symmetry 的 ops 不能为空：至少给 1 个子操作。".into(),
+                }
+                .into());
+            }
+            canvas.begin_symmetry(axis, *center_x, *center_y)?;
+            debug_assert_eq!(ops.len(), prepared.children.len());
+            let mut children_errors: Vec<(usize, &'static str, String)> = Vec::new();
+            let mut clip_notes: Vec<String> = Vec::new();
+            for (child_step, (child, child_prepared)) in
+                ops.iter().zip(&prepared.children).enumerate()
+            {
+                let child_step = child_step + 1;
+                match apply_draw_op(canvas, child, child_prepared, sprites) {
+                    Ok(outcome) => {
+                        // Deeper scopes rewrap their notes on the way out, so
+                        // every note carries its full `子操作` chain.
+                        for note in outcome.clip_notes {
+                            clip_notes.push(format!(
+                                "子操作第 {child_step} 步（{}）：{note}",
+                                op_name(child)
+                            ));
+                        }
+                        if outcome.clipped_empty
+                            && let Some(name) = clip_warned_op_name(child)
+                        {
+                            clip_notes.push(format!(
+                                "子操作第 {child_step} 步（{name}）参数合法，但裁剪后没有格子落入画布，该子操作未写入任何格子。"
+                            ));
+                        }
+                    }
+                    Err(ApplyError::Step(err)) => {
+                        children_errors.push((child_step, op_name(child), err.to_string()));
+                    }
+                    Err(ApplyError::Children(grand_children)) => {
+                        for (grand_step, grand_name, reason) in grand_children {
+                            children_errors.push((
+                                child_step,
+                                op_name(child),
+                                format!("子操作第 {grand_step} 步（{grand_name}）：{reason}"),
+                            ));
+                        }
+                    }
+                }
+                // Each child syncs its captured writes before the next one
+                // runs, so later children see the symmetric picture.
+                canvas.sync_symmetry();
+            }
+            let written = canvas.end_symmetry();
+            if !children_errors.is_empty() {
+                return Err(ApplyError::Children(children_errors));
+            }
+            Ok(StepOutcome {
+                written,
+                clipped_empty: written == 0,
+                clip_notes,
+            })
+        }
         DrawOp::Pixels(DrawPixelsRequest { brush, .. }) => {
             // `draw_batch` parses every payload once before the first op runs
             // and always hands the matching outcome in, so there is no second
             // parse here — only the stored result is replayed.
-            let parsed = pixels.expect("draw_batch pre-parses every pixels payload");
+            let parsed = prepared
+                .pixels
+                .as_ref()
+                .expect("draw_batch pre-parses every pixels payload");
             let updates = parsed.as_ref().map_err(|message| CanvasError::InvalidOp {
                 message: message.clone(),
             })?;
@@ -935,6 +1067,7 @@ fn apply_draw_op(
             Ok(StepOutcome {
                 written,
                 clipped_empty: written == 0 && !updates.is_empty(),
+                clip_notes: Vec::new(),
             })
         }
     }
@@ -4031,5 +4164,378 @@ mod tests {
             crate::pattern::encode_png(&before).unwrap()
         );
         assert_ne!(response_png(&drawn), before.encode_png_8x().unwrap());
+    }
+
+    /// #70 (T7): a `symmetry` step's sub-operation errors join the aggregated
+    /// batch answer in the nested wording — `第 n 步（symmetry）：子操作第 k 步
+    /// （op）：原因`, one line per bad child at every nesting level, unknown
+    /// colors carrying their candidates — and the batch stays atomic with its
+    /// history untouched. Twelve bad children still stop at the ten reported
+    /// lines and name the total.
+    #[tokio::test]
+    async fn symmetry_steps_aggregate_child_errors_in_the_nested_wording() {
+        fn pixels(text: &str) -> DrawOp {
+            DrawOp::Pixels(DrawPixelsRequest {
+                pixels: text.into(),
+                brush: None,
+            })
+        }
+        fn symmetry(axis: &str, children: Vec<DrawOp>) -> DrawOp {
+            DrawOp::Symmetry(SymmetryRequest {
+                axis: axis.into(),
+                center_x: None,
+                center_y: None,
+                ops: children,
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        let blank = server.canvas.lock().unwrap().as_ref().unwrap().codes();
+        let undo = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
+
+        let rejected = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    symmetry(
+                        "x",
+                        vec![
+                            pixels("0 0 纯黑"),
+                            DrawOp::Rect(DrawRectRequest {
+                                x0: 0,
+                                y0: 0,
+                                x1: 1,
+                                y1: 1,
+                                color: "彩虹".into(),
+                                fill: true,
+                                brush: None,
+                            }),
+                            DrawOp::Line(DrawLineRequest {
+                                x0: 0,
+                                y0: 0,
+                                x1: 1,
+                                y1: 0,
+                                color: "纯黑".into(),
+                                brush: Some(3),
+                            }),
+                        ],
+                    ),
+                    DrawOp::Line(DrawLineRequest {
+                        x0: 400,
+                        y0: 0,
+                        x1: 1,
+                        y1: 0,
+                        color: "纯黑".into(),
+                        brush: None,
+                    }),
+                    symmetry("y", vec![symmetry("x", vec![pixels("0 400 F2")])]),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+        let assert_line = |text: &str, step: usize, op: &str, reason: &str| {
+            let line = format!("- 第 {step} 步（{op}）：");
+            let at = text
+                .find(&line)
+                .unwrap_or_else(|| panic!("{line} missing from {text}"));
+            assert!(text[at..].contains(reason), "{reason} missing from {text}");
+        };
+        let text = tool_text(&rejected);
+        assert_line(text, 1, "symmetry", "子操作第 2 步（rect）：未知颜色");
+        assert_line(text, 1, "symmetry", "最接近的候选");
+        assert_line(text, 1, "symmetry", "子操作第 3 步（line）：笔刷大小无效");
+        assert_line(text, 2, "line", "坐标超出允许范围");
+        assert_line(
+            text,
+            3,
+            "symmetry",
+            "子操作第 1 步（symmetry）：子操作第 1 步（pixels）：无效的 Y 坐标「400」",
+        );
+        assert!(
+            text.starts_with("批量预校验未通过，整批已拒绝，画布与 undo 历史不变："),
+            "{text}"
+        );
+
+        // The rejected batch rolled back completely: same picture, same
+        // history.
+        {
+            let guard = server.canvas.lock().unwrap();
+            let canvas = guard.as_ref().unwrap();
+            assert_eq!(canvas.codes(), blank);
+            assert_eq!(canvas.undo_len(), undo);
+        }
+
+        // Twelve bad children report the first ten lines and name the total.
+        let flooded = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![symmetry(
+                    "x",
+                    (0..12)
+                        .map(|_| {
+                            DrawOp::Rect(DrawRectRequest {
+                                x0: 0,
+                                y0: 0,
+                                x1: 0,
+                                y1: 0,
+                                color: "彩虹".into(),
+                                fill: true,
+                                brush: None,
+                            })
+                        })
+                        .collect(),
+                )],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(flooded.is_error, Some(true));
+        let text = tool_text(&flooded);
+        assert_line(text, 1, "symmetry", "子操作第 10 步（rect）");
+        assert!(!text.contains("子操作第 11 步"), "{text}");
+        assert!(
+            text.contains("（共 12 条错误，仅显示前 10 条。）"),
+            "{text}"
+        );
+    }
+
+    /// #70 (T7): fully clipped `symmetry` children warn in the nested wording
+    /// while the scope itself stays the stamped family — a scope that ends up
+    /// writing nothing carries its own 1-based warning and records no undo
+    /// step, and a successful symmetric batch is still exactly one undo step
+    /// that restores the whole picture.
+    #[tokio::test]
+    async fn symmetry_children_warn_when_clipped_and_the_scope_undoes_as_one() {
+        fn pixels(text: &str) -> DrawOp {
+            DrawOp::Pixels(DrawPixelsRequest {
+                pixels: text.into(),
+                brush: None,
+            })
+        }
+        fn symmetry(axis: &str, children: Vec<DrawOp>) -> DrawOp {
+            DrawOp::Symmetry(SymmetryRequest {
+                axis: axis.into(),
+                center_x: None,
+                center_y: None,
+                ops: children,
+            })
+        }
+        fn grid(x: i32, y: i32) -> DrawOp {
+            DrawOp::Grid(GridRequest {
+                x,
+                y,
+                legend: std::collections::BTreeMap::from([("a".to_string(), "纯黑".to_string())]),
+                rows: vec![String::from("a")],
+                scale: None,
+                flip_x: false,
+                flip_y: false,
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+
+        // Child 1 clips away entirely and warns; child 2 writes one bead (and
+        // its mirror), so the scope itself stays quiet.
+        let drawn = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![symmetry("x", vec![grid(10, 10), pixels("0 0 纯黑")])],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(drawn.is_error, Some(true), "{drawn:?}");
+        let text = tool_text(&drawn).to_string();
+        assert!(
+            text.contains(
+                "- 第 1 步（symmetry）：子操作第 1 步（grid）参数合法，但裁剪后没有格子落入画布，该子操作未写入任何格子。"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("第 1 步（symmetry）参数合法"), "{text}");
+
+        // A scope whose only child clips away warns as a whole step too and
+        // records no undo step — zero writes stay zero steps.
+        let undo = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
+        let empty = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![symmetry("x", vec![pixels("20 20 纯黑")])],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(empty.is_error, Some(true), "{empty:?}");
+        let text = tool_text(&empty).to_string();
+        assert!(
+            text.contains(
+                "- 第 1 步（symmetry）：子操作第 1 步（pixels）参数合法，但裁剪后没有格子落入画布，该子操作未写入任何格子。"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "- 第 1 步（symmetry）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
+            undo
+        );
+
+        // One successful batch with a `symmetry` step is exactly one undo step
+        // that restores the whole picture.
+        let before = server
+            .canvas
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .codes()
+            .to_vec();
+        let undo_before = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
+        let drawn = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![symmetry("x", vec![pixels("1 1 正红")]), pixels("0 0 纯黑")],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(drawn.is_error, Some(true), "{drawn:?}");
+        {
+            let guard = server.canvas.lock().unwrap();
+            let canvas = guard.as_ref().unwrap();
+            let codes = canvas.codes();
+            assert_eq!(canvas.undo_len(), undo_before + 1);
+            // Hand-derived 4×4 rows at cx2 = 3: (1, 1) → index 5 and its
+            // mirror (2, 1) → index 6.
+            assert_eq!(codes[5], Some("F2"));
+            assert_eq!(codes[6], Some("F2"));
+            assert_eq!(codes[0], Some("H7"));
+        }
+        let undone = server
+            .undo(Parameters(UndoRequest { steps: Some(1) }))
+            .await
+            .unwrap();
+        assert_ne!(undone.is_error, Some(true), "{undone:?}");
+        let guard = server.canvas.lock().unwrap();
+        assert_eq!(guard.as_ref().unwrap().codes(), before);
+    }
+
+    /// #70 (T7): the structural `symmetry` rules run in the pre-execution pass
+    /// on both entry points — nesting deeper than `MAX_SYMMETRY_DEPTH` and a
+    /// batch whose expanded step count crosses `MAX_BATCH_OPS` reject before a
+    /// single step runs (the children count toward the shared cap), while an
+    /// empty `symmetry.ops` is an ordinary aggregated step error.
+    #[tokio::test]
+    async fn symmetry_structure_and_expanded_caps_reject_on_both_entry_points() {
+        fn pixels() -> DrawOp {
+            DrawOp::Pixels(DrawPixelsRequest {
+                pixels: "0 0 纯黑".into(),
+                brush: None,
+            })
+        }
+        fn symmetry(axis: &str, children: Vec<DrawOp>) -> DrawOp {
+            DrawOp::Symmetry(SymmetryRequest {
+                axis: axis.into(),
+                center_x: None,
+                center_y: None,
+                ops: children,
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+
+        // Three levels of nesting: rejected before anything runs.
+        let deep = vec![symmetry(
+            "x",
+            vec![symmetry("y", vec![symmetry("both", vec![pixels()])])],
+        )];
+        let over_batch = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: deep.clone(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(over_batch.is_error, Some(true));
+        let text = tool_text(&over_batch);
+        assert!(text.contains("symmetry 嵌套过深"), "{text}");
+        assert!(text.contains("第 3 层"), "{text}");
+        let over_create = server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                sprites: None,
+                ops: Some(deep),
+                preview: Some(PreviewMode::None),
+                width: 8,
+                height: 8,
+                palette: Some("24".into()),
+                background: Background::White,
+                background_color: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(over_create.is_error, Some(true));
+        assert!(tool_text(&over_create).contains("symmetry 嵌套过深"));
+
+        // 1 top-level scope + 1024 children = 1025 expanded steps: rejected
+        // naming the expanded count; 1023 children fit the shared cap exactly.
+        let over = vec![symmetry("x", (0..1024).map(|_| pixels()).collect())];
+        let rejected = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: over,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+        assert!(
+            tool_text(&rejected).contains("批量操作不能超过 1024 步，当前 1025 步。"),
+            "{}",
+            tool_text(&rejected)
+        );
+        let fits = vec![symmetry("x", (0..1023).map(|_| pixels()).collect())];
+        let accepted = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: fits,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(accepted.is_error, Some(true), "{accepted:?}");
+        assert!(
+            tool_text(&accepted).contains("批量已执行 1024 步"),
+            "{}",
+            tool_text(&accepted)
+        );
+
+        // An empty sub-operation list is an ordinary aggregated step error.
+        let empty = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![symmetry("x", vec![])],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(empty.is_error, Some(true));
+        assert!(
+            tool_text(&empty).contains("- 第 1 步（symmetry）：symmetry 的 ops 不能为空"),
+            "{}",
+            tool_text(&empty)
+        );
     }
 }
