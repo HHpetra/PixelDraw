@@ -225,27 +225,6 @@ pub(crate) struct DrawDiamondRequest {
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DrawMotifRequest {
-    /// 图形名。32 个预置小图形之一；骰子面再用 face 选 1–6。完整清单见工具描述
-    pub(crate) name: String,
-    /// 占据矩形（放大后即放大矩形）的左上角 X，必须在图纸内；右侧超出部分裁剪
-    pub(crate) x: u32,
-    /// 占据矩形的左上角 Y，必须在图纸内；下方超出部分裁剪
-    pub(crate) y: u32,
-    /// 一种规范化色号（当前色表的中文名或 MARD 色号）。用 - 清为空格（不是 H2 白豆）
-    pub(crate) color: String,
-    /// 逐格放大倍数，1–8 的整数。省略表示 1。显式 null 非法。每一占用格铺成 scale×scale 实心方块
-    #[serde(default, deserialize_with = "deserialize_motif_scale")]
-    #[schemars(with = "u32", range(min = 1, max = 8))]
-    pub(crate) scale: Option<u32>,
-    /// 仅「骰子面」接受，取 1–6。省略表示不指定。显式 null 仍算传入，非法
-    #[serde(default, deserialize_with = "deserialize_motif_face")]
-    #[schemars(with = "u32", range(min = 1, max = 6))]
-    pub(crate) face: Option<u32>,
-}
-
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct DrawCurveRequest {
     /// 路径点列表，每项为 [x, y]，至少 2 个点、最多 1024 个点，且都必须在图纸内。
     /// 2 点画直线；3 点为二次贝塞尔（中点为控制点）；4 点为三次贝塞尔（中间两点为控制点）；5 点及以上为过点平滑样条（Catmull-Rom，曲线经过每个点）。
@@ -271,15 +250,6 @@ pub(crate) struct UndoRequest {
     pub(crate) steps: Option<u32>,
 }
 
-#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RedoRequest {
-    /// 重做步数，必须是大于等于 1 的整数，默认 1。重做最近被 undo 撤回的步骤，一并恢复格子与记住的背景色；超出可用步数时重做全部可用步骤。
-    #[serde(default)]
-    #[schemars(with = "u32", range(min = 1))]
-    pub(crate) steps: Option<u32>,
-}
-
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FloodFillRequest {
@@ -288,13 +258,6 @@ pub(crate) struct FloodFillRequest {
     /// 种子点 Y
     pub(crate) y: u32,
     /// 填充颜色；替换与种子点相连的同色号区域（四连通），空格与白豆分开处理；可用 - 清为空格
-    pub(crate) color: String,
-}
-
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FillBackgroundRequest {
-    /// 背景颜色（当前色表的中文名或 MARD 色号）。覆盖整张图纸的每一个格子。
     pub(crate) color: String,
 }
 
@@ -319,24 +282,6 @@ pub(crate) struct ReplaceColorRequest {
     /// 可选区域终点 Y。与 x0/y0/x1 同时给出或同时省略
     #[serde(default)]
     pub(crate) y1: Option<u32>,
-}
-
-/// The single `flip_region` request and the `draw_batch` `flip_region` op
-/// payload (the op wraps this very struct).
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FlipRegionRequest {
-    /// 区域起点 X，含端点，可大于 x1，自动归一化；两个端点都必须在图纸内
-    pub(crate) x0: u32,
-    /// 区域起点 Y。空格与豆子一起翻转
-    pub(crate) y0: u32,
-    /// 区域终点 X
-    pub(crate) x1: u32,
-    /// 区域终点 Y
-    pub(crate) y1: u32,
-    /// 翻转轴向：`horizontal` 沿垂直中轴左右翻转、`vertical` 沿水平中轴上下翻转（忽略首尾空白、大小写不敏感）
-    #[schemars(with = "String", extend("enum" = ["horizontal", "vertical"]))]
-    pub(crate) axis: String,
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
@@ -364,33 +309,6 @@ pub(crate) struct RegionRequest {
     pub(crate) ty: Option<i32>,
 }
 
-/// The read-only `inspect_canvas` request: an optional inclusive region and the
-/// grid-preview toggle.
-#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct InspectCanvasRequest {
-    /// 可选区域起点 X，0 基坐标、含端点。x0/y0/x1/y1 必须 4 个全给或全省略（部分给出报错），省略时只返回整图概览；反序端点自动归一化。范围 0..=127，面积最多 1024 格，超限报错并提示缩小范围
-    #[serde(default)]
-    #[schemars(with = "u32", range(min = 0, max = MAX_SIZE - 1))]
-    pub(crate) x0: Option<u32>,
-    /// 可选区域起点 Y。与 x0/x1/y1 同时给出或同时省略
-    #[serde(default)]
-    #[schemars(with = "u32", range(min = 0, max = MAX_SIZE - 1))]
-    pub(crate) y0: Option<u32>,
-    /// 可选区域终点 X。与 x0/y0/y1 同时给出或同时省略
-    #[serde(default)]
-    #[schemars(with = "u32", range(min = 0, max = MAX_SIZE - 1))]
-    pub(crate) x1: Option<u32>,
-    /// 可选区域终点 Y。与 x0/y0/x1 同时给出或同时省略
-    #[serde(default)]
-    #[schemars(with = "u32", range(min = 0, max = MAX_SIZE - 1))]
-    pub(crate) y1: Option<u32>,
-    /// 是否附加带 1px 细网格线与外围 0 基坐标标注的 PNG 预览，默认 false。给定区域时预览该区域并标注绝对坐标，省略时预览全图；只供查看，不影响普通绘制预览与 save_image 导出
-    #[serde(default)]
-    #[schemars(extend("default" = false))]
-    pub(crate) grid_preview: bool,
-}
-
 /// One drawing step inside `draw_batch`. Discriminated by `type`.
 // Each variant wraps the matching single-tool request struct, so a drawing
 // operation's parameter set is declared exactly once and the two layers can
@@ -413,26 +331,18 @@ pub(crate) enum DrawOp {
     Circle(DrawCircleRequest),
     /// 椭圆。左上角 (x,y)，宽 width、高 height（≥1，超过 512 按 512）
     Ellipse(DrawEllipseRequest),
-    /// 像素菱形。中心格 (cx, cy) 与菱形半轴 rx、ry（宽高为 2*r+1，超过 255 按 255）
+    /// 像素菱形。中心格 (cx, cy) 与菱形半轴 rx、ry（宽高为 2*rx+1 与 2*ry+1，总是奇数；超过 255 按 255）
     Diamond(DrawDiamondRequest),
     /// 曲线：points 为 [x,y] 列表；2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条
     Curve(DrawCurveRequest),
     /// 油漆桶
     FloodFill(FloodFillRequest),
-    /// 填充背景：用 color 覆盖每一个格子，强行替换已有内容
-    FillBackground(FillBackgroundRequest),
     /// 无状态换色：把 from 目标的格子整图或区域内替换为 to，不改变记住的背景色
     ReplaceColor(ReplaceColorRequest),
-    /// 无状态区域镜像：把含端点矩形区域（含空格）沿 axis 指定的中轴原地镜像，不改变记住的背景色
-    FlipRegion(FlipRegionRequest),
-    /// 移动区域：源矩形整块搬到目标，源区域改回当前背景色
-    MoveRegion(RegionRequest),
     /// 复制区域：源矩形整块覆盖目标，源区域保留
     CopyRegion(RegionRequest),
-    /// 与 draw_pixels 相同的点阵/方块笔刷落点
+    /// 散点/方块笔刷落点，与 `x y 颜色` 三元组文本同义
     Pixels(DrawPixelsRequest),
-    /// 小图形。左上角 (x,y)，scale 1–8 默认 1；face 仅骰子面
-    Motif(DrawMotifRequest),
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
@@ -453,115 +363,6 @@ pub(crate) struct SaveImageRequest {
     /// pixel（默认）：8 倍像素画；pattern：四边序号、逐格色号、计数线与色号数量图例的 PNG；both：两者。
     #[serde(default)]
     pub(crate) output: ExportOutput,
-}
-
-fn deserialize_motif_scale<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_bounded_integer(deserializer, 1, 8, "scale")
-}
-
-fn deserialize_motif_face<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_bounded_integer(deserializer, 1, 6, "face")
-}
-
-/// Present optional integers. Omission is handled by `#[serde(default)]` and
-/// never reaches here. JSON `null` is present and rejected, as are non-integers
-/// and values outside `min..=max`.
-fn deserialize_bounded_integer<'de, D>(
-    deserializer: D,
-    min: u32,
-    max: u32,
-    field: &'static str,
-) -> Result<Option<u32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct Bounded {
-        min: u32,
-        max: u32,
-        field: &'static str,
-    }
-
-    impl<'de> serde::de::Visitor<'de> for Bounded {
-        type Value = Option<u32>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(
-                formatter,
-                "an integer from {} to {} for {}",
-                self.min, self.max, self.field
-            )
-        }
-
-        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-            let value = u32::try_from(value).map_err(E::custom)?;
-            if (self.min..=self.max).contains(&value) {
-                Ok(Some(value))
-            } else {
-                Err(E::custom(format!(
-                    "{field} 必须是 {min} 到 {max} 的整数，当前为 {value}。",
-                    field = self.field,
-                    min = self.min,
-                    max = self.max
-                )))
-            }
-        }
-
-        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-            if value < 0 {
-                return Err(E::custom(format!(
-                    "{field} 必须是 {min} 到 {max} 的整数，当前为 {value}。",
-                    field = self.field,
-                    min = self.min,
-                    max = self.max
-                )));
-            }
-            self.visit_u64(value as u64)
-        }
-
-        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-            Err(E::custom(format!(
-                "{field} 必须是 {min} 到 {max} 的整数，当前为小数 {value}。",
-                field = self.field,
-                min = self.min,
-                max = self.max
-            )))
-        }
-
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            Err(E::custom(format!(
-                "{field} 必须是 {min} 到 {max} 的整数，当前为字符串「{value}」。",
-                field = self.field,
-                min = self.min,
-                max = self.max
-            )))
-        }
-
-        fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
-            Err(E::custom(format!(
-                "{field} 必须是 {min} 到 {max} 的整数，当前为布尔值 {value}。",
-                field = self.field,
-                min = self.min,
-                max = self.max
-            )))
-        }
-
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Err(E::custom(format!(
-                "{field} 不能为 null。省略该字段；传入时必须是 {min} 到 {max} 的整数。",
-                field = self.field,
-                min = self.min,
-                max = self.max
-            )))
-        }
-    }
-
-    deserializer.deserialize_any(Bounded { min, max, field })
 }
 
 /// Parse `x y color` triplets separated by any whitespace, including newlines.
@@ -706,10 +507,8 @@ mod tests {
             .is_err()
         );
         let op: DrawOp =
-            serde_json::from_str(r#"{"type":"fill_background","color":"正红"}"#).unwrap();
-        assert!(
-            matches!(op, DrawOp::FillBackground(FillBackgroundRequest { color }) if color == "正红")
-        );
+            serde_json::from_str(r#"{"type":"flood_fill","x":1,"y":1,"color":"正红"}"#).unwrap();
+        assert!(matches!(op, DrawOp::FloodFill(FloodFillRequest { color, .. }) if color == "正红"));
     }
 
     #[test]
@@ -838,142 +637,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    #[test]
-    fn motif_rejects_unknown_fields_and_defaults_scale() {
-        let motif: DrawMotifRequest =
-            serde_json::from_str(r#"{"name":"十字","x":1,"y":2,"color":"纯黑"}"#).unwrap();
-        assert_eq!(motif.name, "十字");
-        assert_eq!((motif.x, motif.y), (1, 2));
-        assert!(motif.scale.is_none());
-        assert!(motif.face.is_none());
-        let dice: DrawMotifRequest =
-            serde_json::from_str(r#"{"name":"骰子面","x":0,"y":0,"color":"-","scale":3,"face":6}"#)
-                .unwrap();
-        assert_eq!((dice.scale, dice.face), (Some(3), Some(6)));
-        for json in [
-            r#"{"name":"十字","x":0,"y":0,"color":"纯黑","brush":1}"#,
-            r#"{"name":"十字","x":0,"y":0,"color":"纯黑","fill":true}"#,
-            r#"{"x":0,"y":0,"color":"纯黑"}"#,
-            r#"{"name":"十字","y":0,"color":"纯黑"}"#,
-            r#"{"name":"十字","x":-1,"y":0,"color":"纯黑"}"#,
-        ] {
-            assert!(
-                serde_json::from_str::<DrawMotifRequest>(json).is_err(),
-                "{json}"
-            );
-        }
-        assert!(
-            serde_json::from_str::<DrawOp>(
-                r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"纯黑","brush":2}"#
-            )
-            .is_err()
-        );
-        let op: DrawOp = serde_json::from_str(
-            r#"{"type":"motif","name":"骰子面","x":4,"y":5,"color":"H7","face":1}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            op,
-            DrawOp::Motif(DrawMotifRequest {
-                ref name,
-                x: 4,
-                y: 5,
-                face: Some(1),
-                scale: None,
-                ..
-            }) if name == "骰子面"
-        ));
-
-        let scaled: DrawMotifRequest =
-            serde_json::from_str(r#"{"name":"斜线-短","x":0,"y":0,"color":"H7","scale":8}"#)
-                .unwrap();
-        assert_eq!(scaled.scale, Some(8));
-        assert!(scaled.face.is_none());
-        let dice_face: DrawOp = serde_json::from_str(
-            r#"{"type":"motif","name":"骰子面","x":0,"y":0,"color":"H7","face":6,"scale":1}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            dice_face,
-            DrawOp::Motif(DrawMotifRequest {
-                face: Some(6),
-                scale: Some(1),
-                ..
-            })
-        ));
-
-        for json in [
-            r#"{"name":"十字","x":0,"y":0,"color":"H7","scale":null}"#,
-            r#"{"name":"十字","x":0,"y":0,"color":"H7","scale":0}"#,
-            r#"{"name":"十字","x":0,"y":0,"color":"H7","scale":9}"#,
-            r#"{"name":"十字","x":0,"y":0,"color":"H7","scale":-1}"#,
-            r#"{"name":"十字","x":0,"y":0,"color":"H7","scale":1.5}"#,
-            r#"{"name":"十字","x":0,"y":0,"color":"H7","scale":"2"}"#,
-            r#"{"name":"十字","x":0,"y":0,"color":"H7","scale":true}"#,
-            r#"{"name":"十字","x":0,"y":0,"color":"H7","face":null}"#,
-            r#"{"name":"骰子面","x":0,"y":0,"color":"H7","face":null}"#,
-            r#"{"name":"骰子面","x":0,"y":0,"color":"H7","face":0}"#,
-            r#"{"name":"骰子面","x":0,"y":0,"color":"H7","face":7}"#,
-            r#"{"name":"骰子面","x":0,"y":0,"color":"H7","face":-1}"#,
-            r#"{"name":"骰子面","x":0,"y":0,"color":"H7","face":1.5}"#,
-            r#"{"name":"骰子面","x":0,"y":0,"color":"H7","face":"6"}"#,
-            r#"{"name":"骰子面","x":0,"y":0,"color":"H7","face":false}"#,
-        ] {
-            assert!(
-                serde_json::from_str::<DrawMotifRequest>(json).is_err(),
-                "{json}"
-            );
-        }
-        // face 1 on 十字 is a legal integer; the name check happens later.
-        let stray: DrawMotifRequest =
-            serde_json::from_str(r#"{"name":"十字","x":0,"y":0,"color":"H7","face":1}"#).unwrap();
-        assert_eq!(stray.face, Some(1));
-        for json in [
-            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"H7","scale":null}"#,
-            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"H7","scale":0}"#,
-            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"H7","scale":9}"#,
-            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"H7","scale":-1}"#,
-            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"H7","scale":1.5}"#,
-            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"H7","scale":"8"}"#,
-            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"H7","scale":false}"#,
-            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"H7","face":null}"#,
-            r#"{"type":"motif","name":"骰子面","x":0,"y":0,"color":"H7","face":null}"#,
-            r#"{"type":"motif","name":"骰子面","x":0,"y":0,"color":"H7","face":0}"#,
-            r#"{"type":"motif","name":"骰子面","x":0,"y":0,"color":"H7","face":9}"#,
-            r#"{"type":"motif","name":"骰子面","x":0,"y":0,"color":"H7","face":1.5}"#,
-            r#"{"type":"motif","name":"骰子面","x":0,"y":0,"color":"H7","face":"1"}"#,
-            r#"{"type":"motif","name":"骰子面","x":0,"y":0,"color":"H7","face":true}"#,
-        ] {
-            assert!(serde_json::from_str::<DrawOp>(json).is_err(), "{json}");
-        }
-
-        let request = serde_json::to_value(schemars::schema_for!(DrawMotifRequest)).unwrap();
-        assert_optional_integer(&request, "scale", 1, 8);
-        assert_optional_integer(&request, "face", 1, 6);
-        let op = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
-        assert_optional_integer(&op, "scale", 1, 8);
-        assert_optional_integer(&op, "face", 1, 6);
-    }
-
-    fn assert_optional_integer(schema: &serde_json::Value, name: &str, min: i64, max: i64) {
-        let owner = find_properties_with(schema, name)
-            .unwrap_or_else(|| panic!("{name} missing from {schema}"));
-        let field = &owner["properties"][name];
-        assert_eq!(field["type"], "integer", "{name}: {field}");
-        assert!(
-            field.get("type").and_then(|ty| ty.as_array()).is_none(),
-            "{name} must not be nullable: {field}"
-        );
-        assert_eq!(field["minimum"], min, "{name}: {field}");
-        assert_eq!(field["maximum"], max, "{name}: {field}");
-        if let Some(required) = owner["required"].as_array() {
-            assert!(
-                required.iter().all(|item| item != name),
-                "{name} should be optional in {required:?}"
-            );
-        }
     }
 
     fn find_properties_with<'a>(
@@ -1251,14 +914,6 @@ mod tests {
                 r#"{"cx":2,"cy":2,"rx":1,"ry":1,"color":"纯黑","fill":true,"radius":1}"#,
             ],
         );
-        assert_strict::<DrawMotifRequest>(
-            "draw_motif",
-            r#"{"name":"十字","x":0,"y":0,"color":"纯黑","scale":2,"face":1}"#,
-            &[
-                r#"{"name":"十字","x":0,"y":0,"color":"纯黑","brush":1}"#,
-                r#"{"name":"十字","x":0,"y":0,"color":"纯黑","width":2}"#,
-            ],
-        );
         assert_strict::<DrawCurveRequest>(
             "draw_curve",
             r#"{"points":[[0,0],[4,4]],"color":"纯黑","brush":2}"#,
@@ -1272,25 +927,12 @@ mod tests {
             r#"{"steps":1}"#,
             &[r#"{"count":1}"#, r#"{"format":"png"}"#],
         );
-        assert_strict::<RedoRequest>(
-            "redo",
-            r#"{"steps":1}"#,
-            &[r#"{"count":1}"#, r#"{"format":"png"}"#],
-        );
         assert_strict::<FloodFillRequest>(
             "flood_fill",
             r#"{"x":0,"y":0,"color":"纯黑"}"#,
             &[
                 r#"{"x":0,"y":0,"color":"纯黑","tolerance":2}"#,
                 r#"{"x":0,"y":0,"color":"纯黑","fill":true}"#,
-            ],
-        );
-        assert_strict::<FillBackgroundRequest>(
-            "fill_background",
-            r#"{"color":"纯黑"}"#,
-            &[
-                r#"{"color":"纯黑","bg_color":"纯黑"}"#,
-                r#"{"colour":"纯黑"}"#,
             ],
         );
         assert_strict::<ReplaceColorRequest>(
@@ -1302,34 +944,10 @@ mod tests {
                 r#"{"from":"正红","to":"-","brush":1}"#,
             ],
         );
-        assert_strict::<FlipRegionRequest>(
-            "flip_region",
-            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal"}"#,
-            &[
-                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","brush":1}"#,
-                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","direction":"left"}"#,
-            ],
-        );
-        assert_strict::<RegionRequest>(
-            "move_region",
-            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0}"#,
-            &[
-                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}"#,
-                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"radius":1}"#,
-            ],
-        );
         assert_strict::<RegionRequest>(
             "copy_region",
             r#"{"x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2}"#,
             &[r#"{"x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2,"offset_x":1}"#],
-        );
-        assert_strict::<InspectCanvasRequest>(
-            "inspect_canvas",
-            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"grid_preview":true}"#,
-            &[
-                r#"{"x0":0,"grid":true}"#,
-                r#"{"grid_preview":true,"preview":true}"#,
-            ],
         );
         assert_strict::<SaveImageRequest>(
             "save_image",
@@ -1385,38 +1003,6 @@ mod tests {
         );
         let description = series["description"].as_str().unwrap_or_default();
         assert!(!description.is_empty(), "{series}");
-        assert!(
-            description
-                .chars()
-                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
-            "{description}"
-        );
-    }
-
-    /// #47: `RedoRequest` mirrors `UndoRequest`: optional `steps` declared as an
-    /// integer `>= 1` with a Chinese field description, `deny_unknown_fields`
-    /// kept, and a typo such as `count` rejected.
-    #[test]
-    fn redo_declares_the_steps_bound() {
-        let request: RedoRequest = serde_json::from_str(r#"{"steps":2}"#).unwrap();
-        assert_eq!(request.steps, Some(2));
-        let request: RedoRequest = serde_json::from_str(r#"{}"#).unwrap();
-        assert_eq!(request.steps, None);
-        for json in [r#"{"steps":1,"count":1}"#, r#"{"steps":1,"format":"png"}"#] {
-            let err = serde_json::from_str::<RedoRequest>(json)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("unknown field"), "{json}: {err}");
-        }
-
-        let schema = serde_json::to_value(schemars::schema_for!(RedoRequest)).unwrap();
-        assert_eq!(schema["additionalProperties"], false, "{schema}");
-        let steps = &schema["properties"]["steps"];
-        assert_eq!(steps["type"], "integer", "{steps}");
-        assert_eq!(steps["minimum"], 1, "{steps}");
-        assert!(steps.get("maximum").is_none(), "{steps}");
-        let description = steps["description"].as_str().unwrap_or_default();
-        assert!(!description.is_empty(), "{steps}");
         assert!(
             description
                 .chars()
@@ -1545,190 +1131,6 @@ mod tests {
         }
     }
 
-    /// #49: `FlipRegionRequest` takes the four required inclusive region
-    /// coordinates plus a required `axis` limited to the two mirror spellings.
-    /// It keeps `deny_unknown_fields`, and the JSON Schema publishes Chinese
-    /// field descriptions with every field required and the `axis` enum.
-    #[test]
-    fn flip_region_declares_the_region_and_the_axis_enum() {
-        let request: FlipRegionRequest =
-            serde_json::from_str(r#"{"x0":3,"y0":1,"x1":0,"y1":2,"axis":"horizontal"}"#).unwrap();
-        assert_eq!(
-            (request.x0, request.y0, request.x1, request.y1),
-            (3, 1, 0, 2)
-        );
-        assert_eq!(request.axis, "horizontal");
-        let request: FlipRegionRequest =
-            serde_json::from_str(r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"vertical"}"#).unwrap();
-        assert_eq!(request.axis, "vertical");
-        for json in [
-            r#"{"x0":0,"y0":0,"x1":1,"y1":1}"#,
-            r#"{"x0":0,"y0":0,"x1":1,"axis":"horizontal"}"#,
-            r#"{}"#,
-            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":5}"#,
-            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":null}"#,
-            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":["horizontal"]}"#,
-            r#"{"x0":-1,"y0":0,"x1":1,"y1":1,"axis":"horizontal"}"#,
-            r#"{"x0":0,"y0":0,"x1":1,"y1":1.5,"axis":"horizontal"}"#,
-            r#"{"x0":0,"y0":0,"x1":1,"y1":"1","axis":"horizontal"}"#,
-        ] {
-            assert!(
-                serde_json::from_str::<FlipRegionRequest>(json).is_err(),
-                "{json}"
-            );
-        }
-
-        let schema = serde_json::to_value(schemars::schema_for!(FlipRegionRequest)).unwrap();
-        assert_eq!(schema["additionalProperties"], false, "{schema}");
-        let required = schema["required"].as_array().expect("required");
-        for name in ["x0", "y0", "x1", "y1", "axis"] {
-            let field = &schema["properties"][name];
-            let description = field["description"].as_str().unwrap_or_default();
-            assert!(!description.is_empty(), "{name}: {field}");
-            assert!(
-                description
-                    .chars()
-                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
-                "{name}: {description}"
-            );
-            assert!(
-                required.iter().any(|item| item == name),
-                "{name} must be required: {required:?}"
-            );
-        }
-        for name in ["x0", "y0", "x1", "y1"] {
-            let field = &schema["properties"][name];
-            assert_eq!(field["type"], "integer", "{name}: {field}");
-        }
-        let axis = &schema["properties"]["axis"];
-        assert_eq!(axis["type"], "string", "{axis}");
-        assert_eq!(
-            axis["enum"],
-            serde_json::json!(["horizontal", "vertical"]),
-            "{axis}"
-        );
-    }
-
-    /// #49: the `draw_batch` `flip_region` op wraps the single-tool request
-    /// struct — same fields, same strict unknown-field rejection with the same
-    /// error text — and the JSON Schema variant carries the same per-field
-    /// Chinese descriptions and `axis` enum under the `flip_region`
-    /// discriminator.
-    #[test]
-    fn flip_region_op_reuses_the_request_struct_with_matching_errors() {
-        let op: DrawOp = serde_json::from_str(
-            r#"{"type":"flip_region","x0":2,"y0":0,"x1":0,"y1":1,"axis":"vertical"}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            op,
-            DrawOp::FlipRegion(FlipRegionRequest {
-                x0: 2,
-                y0: 0,
-                x1: 0,
-                y1: 1,
-                ref axis,
-            }) if axis == "vertical"
-        ));
-
-        let single = serde_json::from_value::<FlipRegionRequest>(serde_json::json!({
-            "x0": 0, "y0": 0, "x1": 1, "y1": 1, "axis": "horizontal", "brush": 1
-        }))
-        .unwrap_err()
-        .to_string();
-        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
-            "type": "flip_region", "x0": 0, "y0": 0, "x1": 1, "y1": 1, "axis": "horizontal", "brush": 1
-        }))
-        .unwrap_err()
-        .to_string();
-        assert!(single.contains("unknown field"), "{single}");
-        assert_eq!(batch, single);
-
-        let request = serde_json::to_value(schemars::schema_for!(FlipRegionRequest)).unwrap();
-        let op = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
-        let owner = find_properties_with(&op, "axis").expect("flip_region op");
-        assert_eq!(
-            owner["properties"]["type"]["const"], "flip_region",
-            "{owner}"
-        );
-        for name in ["x0", "y0", "x1", "y1", "axis"] {
-            assert_eq!(
-                owner["properties"][name]["description"],
-                request["properties"][name]["description"],
-                "{name}"
-            );
-        }
-        assert_eq!(
-            owner["properties"]["axis"]["enum"],
-            serde_json::json!(["horizontal", "vertical"]),
-            "{owner}"
-        );
-    }
-
-    /// #50: `InspectCanvasRequest` takes the optional all-or-none region and
-    /// the `grid_preview` toggle (default `false`), keeps
-    /// `deny_unknown_fields`, and the JSON Schema publishes Chinese field
-    /// descriptions with 0..=127 region coordinates and the boolean default.
-    #[test]
-    fn inspect_canvas_declares_the_optional_region_and_grid_preview() {
-        let request: InspectCanvasRequest =
-            serde_json::from_str(r#"{"x0":0,"y0":1,"x1":2,"y1":3,"grid_preview":true}"#).unwrap();
-        assert_eq!(
-            (request.x0, request.y0, request.x1, request.y1),
-            (Some(0), Some(1), Some(2), Some(3))
-        );
-        assert!(request.grid_preview);
-        let request: InspectCanvasRequest = serde_json::from_str(r#"{}"#).unwrap();
-        assert_eq!(
-            (request.x0, request.y0, request.x1, request.y1),
-            (None, None, None, None)
-        );
-        assert!(!request.grid_preview);
-        for json in [
-            r#"{"x0":0,"left":0}"#,
-            r#"{"grid_preview":true,"preview":true}"#,
-            r#"{"grid":true}"#,
-        ] {
-            let err = serde_json::from_str::<InspectCanvasRequest>(json)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("unknown field"), "{json}: {err}");
-        }
-
-        let schema = serde_json::to_value(schemars::schema_for!(InspectCanvasRequest)).unwrap();
-        assert_eq!(schema["additionalProperties"], false, "{schema}");
-        let required = schema.get("required").and_then(|value| value.as_array());
-        assert!(
-            required.is_none_or(Vec::is_empty),
-            "every inspect_canvas field is optional: {schema}"
-        );
-        for name in ["x0", "y0", "x1", "y1"] {
-            let field = &schema["properties"][name];
-            assert_eq!(field["type"], "integer", "{name}: {field}");
-            assert_eq!(field["minimum"], 0, "{name}: {field}");
-            assert_eq!(field["maximum"], 127, "{name}: {field}");
-            let description = field["description"].as_str().unwrap_or_default();
-            assert!(!description.is_empty(), "{name}: {field}");
-            assert!(
-                description
-                    .chars()
-                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
-                "{description}"
-            );
-        }
-        let grid = &schema["properties"]["grid_preview"];
-        assert_eq!(grid["type"], "boolean", "{grid}");
-        assert_eq!(grid["default"], false, "{grid}");
-        let description = grid["description"].as_str().unwrap_or_default();
-        assert!(!description.is_empty(), "{grid}");
-        assert!(
-            description
-                .chars()
-                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
-            "{description}"
-        );
-    }
-
     /// Every `draw_batch` op payload rejects unknown fields exactly like its
     /// single-tool request, including the retired circle/ellipse parameters,
     /// while the diamond half-axes `rx`/`ry` stay legal on `diamond`.
@@ -1743,15 +1145,10 @@ mod tests {
             r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":0,"color":"纯黑","fill":false}"#,
             r#"{"type":"curve","points":[[0,0],[4,4]],"color":"纯黑"}"#,
             r#"{"type":"flood_fill","x":0,"y":0,"color":"纯黑"}"#,
-            r#"{"type":"fill_background","color":"纯黑"}"#,
-            r#"{"type":"move_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0}"#,
             r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2}"#,
             r#"{"type":"pixels","pixels":"0 0 纯黑"}"#,
             r#"{"type":"replace_color","from":"正红","to":"-"}"#,
             r#"{"type":"replace_color","from":"-","to":"纯黑","x0":0,"y0":0,"x1":1,"y1":1}"#,
-            r#"{"type":"flip_region","x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal"}"#,
-            r#"{"type":"flip_region","x0":1,"y0":1,"x1":0,"y1":0,"axis":"vertical"}"#,
-            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"纯黑"}"#,
         ];
         for json in valid {
             assert!(serde_json::from_str::<DrawOp>(json).is_ok(), "{json}");
@@ -1765,15 +1162,10 @@ mod tests {
             r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":0,"color":"纯黑","fill":false,"width":2}"#,
             r#"{"type":"curve","points":[[0,0],[4,4]],"color":"纯黑","width":2}"#,
             r#"{"type":"flood_fill","x":0,"y":0,"color":"纯黑","tolerance":2}"#,
-            r#"{"type":"fill_background","color":"纯黑","bg_color":"纯黑"}"#,
-            r#"{"type":"move_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}"#,
             r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2,"offset_x":1}"#,
             r#"{"type":"pixels","pixels":"0 0 纯黑","width":2}"#,
             r#"{"type":"replace_color","from":"正红","to":"纯黑","tolerance":2}"#,
             r#"{"type":"replace_color","from":"正红","to":"纯黑","colour":"纯黑"}"#,
-            r#"{"type":"flip_region","x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","brush":1}"#,
-            r#"{"type":"flip_region","x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","direction":"left"}"#,
-            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"纯黑","brush":1}"#,
             // Retired circle parameters: the whole batch is rejected.
             r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"cx":0}"#,
             r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"cy":0}"#,
@@ -1804,9 +1196,7 @@ mod tests {
     /// (1) an unknown field in a newtype payload is strictly rejected even
     /// though the enum-level `deny_unknown_fields` does not reach newtype
     /// payloads, (2) the `type` tag is consumed by the enum and never leaks
-    /// into the payload, (3) both layers report the same error text, and
-    /// (4) `DrawMotifRequest` keeps its explicit-`null` rejection for
-    /// `scale`/`face` byte-identical in both layers.
+    /// into the payload, and (3) both layers report the same error text.
     #[test]
     fn batch_payloads_reuse_request_structs_with_matching_errors() {
         let single = serde_json::from_value::<DrawLineRequest>(serde_json::json!({
@@ -1824,57 +1214,16 @@ mod tests {
 
         // The tag is stripped before the payload is parsed: a valid op carries
         // no trace of `type`, and only the wrapped request fields are read.
-        let op: DrawOp = serde_json::from_str(
-            r#"{"type":"motif","name":"骰子面","x":4,"y":5,"color":"H7","face":2}"#,
-        )
-        .unwrap();
+        let op: DrawOp =
+            serde_json::from_str(r#"{"type":"flood_fill","x":4,"y":5,"color":"H7"}"#).unwrap();
         assert!(matches!(
             op,
-            DrawOp::Motif(DrawMotifRequest {
-                ref name,
+            DrawOp::FloodFill(FloodFillRequest {
                 x: 4,
                 y: 5,
                 ref color,
-                scale: None,
-                face: Some(2),
-            }) if name == "骰子面" && color == "H7"
+            }) if color == "H7"
         ));
-
-        for (field, value) in [
-            ("scale", serde_json::json!(null)),
-            ("scale", serde_json::json!(0)),
-            ("scale", serde_json::json!(9)),
-            ("scale", serde_json::json!(1.5)),
-            ("face", serde_json::json!(null)),
-            ("face", serde_json::json!(7)),
-        ] {
-            let mut arguments = serde_json::json!({"name":"骰子面","x":0,"y":0,"color":"H7"});
-            arguments[field] = value;
-            let single = serde_json::from_value::<DrawMotifRequest>(arguments.clone())
-                .unwrap_err()
-                .to_string();
-            let mut tagged = arguments;
-            tagged["type"] = serde_json::json!("motif");
-            let batch = serde_json::from_value::<DrawOp>(tagged)
-                .unwrap_err()
-                .to_string();
-            assert_eq!(batch, single, "{field}");
-        }
-        for json in [
-            serde_json::json!({"name":"十字","x":0,"y":0,"color":"H7","scale":null}),
-            serde_json::json!({"name":"十字","x":0,"y":0,"color":"H7","face":null}),
-        ] {
-            let single = serde_json::from_value::<DrawMotifRequest>(json.clone())
-                .unwrap_err()
-                .to_string();
-            assert!(single.contains("不能为 null"), "{single}");
-            let mut tagged = json;
-            tagged["type"] = serde_json::json!("motif");
-            let batch = serde_json::from_value::<DrawOp>(tagged)
-                .unwrap_err()
-                .to_string();
-            assert_eq!(batch, single);
-        }
     }
 
     /// Field-level Chinese descriptions must survive into the generated JSON
@@ -1884,7 +1233,7 @@ mod tests {
     fn draw_batch_schema_describes_every_operation_field() {
         let schema = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
         let variants = schema["oneOf"].as_array().expect("oneOf variants");
-        assert_eq!(variants.len(), 15, "{schema}");
+        assert_eq!(variants.len(), 11, "{schema}");
         let mut tags = Vec::new();
         for variant in variants {
             let description = variant["description"].as_str().unwrap_or_default();
@@ -1910,12 +1259,8 @@ mod tests {
                 "curve",
                 "diamond",
                 "ellipse",
-                "fill_background",
-                "flip_region",
                 "flood_fill",
                 "line",
-                "motif",
-                "move_region",
                 "pixels",
                 "rect",
                 "replace_color",
@@ -2023,11 +1368,6 @@ mod tests {
 
         let undo = serde_json::to_value(schemars::schema_for!(UndoRequest)).unwrap();
         let steps = &undo["properties"]["steps"];
-        assert_eq!(steps["type"], "integer", "{steps}");
-        assert_eq!(steps["minimum"], 1, "{steps}");
-        assert!(steps.get("maximum").is_none(), "{steps}");
-        let redo = serde_json::to_value(schemars::schema_for!(RedoRequest)).unwrap();
-        let steps = &redo["properties"]["steps"];
         assert_eq!(steps["type"], "integer", "{steps}");
         assert_eq!(steps["minimum"], 1, "{steps}");
         assert!(steps.get("maximum").is_none(), "{steps}");
