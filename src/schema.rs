@@ -148,6 +148,11 @@ pub(crate) struct CreateCanvasRequest {
     #[schemars(with = "String", extend("enum" = ["pixel", "grid", "none"]))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) preview: Option<PreviewMode>,
+    /// 可选私有创作上下文（如 `model`、`prompt`、`note`）：键与值都是字符串，只写入作画日志的 header 行、不参与绘制与重放。不传时 header 与调用体验不多出任何字段。
+    #[serde(default)]
+    #[schemars(extend("additionalProperties" = {"type": "string"}))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) context: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]

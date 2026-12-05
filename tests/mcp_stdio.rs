@@ -2625,6 +2625,7 @@ fn stdio_tool_surface_is_exactly_the_six_tools() {
             &[
                 "background",
                 "background_color",
+                "context",
                 "height",
                 "ops",
                 "palette",

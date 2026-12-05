@@ -26,11 +26,15 @@ use crate::schema::{
     RoundedRectRequest, SaveImageRequest, SpriteRequest, SymmetryRequest, UndoRequest,
     check_grid_budget, check_sprites, check_symmetry_depth, expanded_op_count, parse_batch_pixels,
 };
+use crate::session_log::{self, BuildStamp, LogArgs, SessionLog, StartSession};
 use crate::shapes::{self, SpriteDef};
 
 #[derive(Clone)]
 pub struct PixelDraw {
     canvas: Arc<Mutex<Option<Canvas>>>,
+    /// #80 (T3)：随当前画布保存的只追加作画日志，与画布成对替换（见
+    /// [`Self::lock_session`]）。
+    log: Arc<Mutex<Option<SessionLog>>>,
     output_dir: PathBuf,
     tool_router: ToolRouter<Self>,
 }
@@ -40,6 +44,7 @@ impl PixelDraw {
     pub fn new(output_dir: PathBuf) -> Self {
         Self {
             canvas: Arc::new(Mutex::new(None)),
+            log: Arc::new(Mutex::new(None)),
             output_dir,
             tool_router: Self::tool_router(),
         }
@@ -66,6 +71,7 @@ impl PixelDraw {
             ops,
             sprites,
             preview,
+            context,
         }): Parameters<CreateCanvasRequest>,
     ) -> Result<CallToolResult, McpError> {
         let pack = match palette::parse_pack_choice(palette.as_deref()) {
@@ -106,6 +112,7 @@ impl PixelDraw {
         let sprites = sprites.unwrap_or_default();
         let ops_used = ops.is_some();
         let mut warnings = Vec::new();
+        let mut initial_writes = 0usize;
         if let Some(ops) = &ops {
             let parsed = match prepare_ops(ops, &sprites, Some(pack)) {
                 Ok(parsed) => parsed,
@@ -114,7 +121,10 @@ impl PixelDraw {
                 }
             };
             match apply_ops(&mut canvas, ops, &parsed, &sprites) {
-                Ok((_, batch_warnings)) => warnings = batch_warnings,
+                Ok((total, batch_warnings)) => {
+                    initial_writes = total;
+                    warnings = batch_warnings;
+                }
                 Err(message) => {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
                 }
@@ -139,11 +149,41 @@ impl PixelDraw {
             .inspect(None, None, None, None)
             .expect("a whole-canvas inspect cannot fail");
         let frame = canvas.frame();
-        // The critical section only stores the new canvas; the preview encodes
-        // from the snapshot after the lock is gone.
+        // #80 (T3)：成功安装新画布即开一份新会话日志（唯一 `session_id`），
+        // `seq=1` 的 `op` 行自足记录尺寸、初始铺色、初始 `ops`（颜色归一为规范
+        // 化色号）与随行内联的模板；`changed_cells` = 初始铺色 W×H + 初始 ops
+        // 的写入数。归一在执行成功之后做（那时颜色必然可解析）；失败的
+        // `create_canvas` 都在上面提前返回，旧画布与旧日志一动不动。
+        let ts_ms = session_log::now_ms();
+        let args = LogArgs::for_create_canvas(
+            width,
+            height,
+            background,
+            background_color,
+            ops.as_deref(),
+            &sprites,
+            pack,
+        )
+        .expect("成功创建的画布参数必然可归一（颜色已在同一次执行中解析成功）");
+        let mut log = SessionLog::start(StartSession {
+            session_id: session_log::new_session_id(ts_ms),
+            created_ts_ms: ts_ms,
+            stamp: BuildStamp::current(),
+            pack,
+            context,
+        });
+        log.record(
+            ts_ms,
+            args,
+            u64::from(width) * u64::from(height) + initial_writes as u64,
+            session_log::frame_sha256(&frame).expect("画布快照的格子数等于 width×height"),
+        );
+        // The critical section only stores the new canvas and its log; the
+        // preview encodes from the snapshot after the lock is gone.
         {
-            let mut guard = self.lock_canvas();
-            *guard = Some(canvas);
+            let (mut canvas_guard, mut log_guard) = self.lock_session();
+            *canvas_guard = Some(canvas);
+            *log_guard = Some(log);
         }
         let mut text = format!(
             "已创建 {width}x{height} 像素图纸，已锁定色卡包 {}（pack_id={}）。多笔绘制请用 draw_batch 一次提交（原子、顺序执行，只回最终预览），尽量用 pixels 散点落豆、大面积再用图元；需要查色时再 list_colors（可按 series 过滤色系）。画完可查看返回的预览图，再继续修改和调整；画错可用 undo 撤回。绘制中途不能切换色卡包。",
@@ -322,8 +362,8 @@ impl PixelDraw {
             Some(steps) => steps as usize,
         };
         let outcome = {
-            let mut guard = self.lock_canvas();
-            let Some(canvas) = guard.as_mut() else {
+            let (mut canvas_guard, mut log_guard) = self.lock_session();
+            let Some(canvas) = canvas_guard.as_mut() else {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(
                     "尚未创建图纸。请先调用 create_canvas。",
                 )]));
@@ -334,14 +374,23 @@ impl PixelDraw {
                 )]));
             }
             let available = canvas.undo_len().min(steps);
+            let before = canvas.frame();
             match canvas.undo(steps) {
-                Ok(remaining) => Ok((
-                    available,
-                    remaining,
-                    canvas.frame(),
-                    canvas.width(),
-                    canvas.height(),
-                )),
+                Ok(remaining) => {
+                    let frame = canvas.frame();
+                    // #80 (T3)：成功的 `undo` 记一行 `op` —— 即使被撤回的步没改
+                    // 变任何格值，它仍改变了撤回栈，必须入日志才能重放一致。
+                    // `args.steps` 是实际生效的撤回步数（重放器按它从栈尾回退），
+                    // `changed_cells` 是撤回前后逐格值差异。
+                    log_guard.as_mut().expect("画布与会话日志同进同出").record(
+                        session_log::now_ms(),
+                        LogArgs::for_undo(available as u64),
+                        session_log::frame_diff_cells(&before, &frame) as u64,
+                        session_log::frame_sha256(&frame)
+                            .expect("画布快照的格子数等于 width×height"),
+                    );
+                    Ok((available, remaining, frame, canvas.width(), canvas.height()))
+                }
                 Err(err) => Err(err.to_string()),
             }
         };
@@ -404,8 +453,8 @@ impl PixelDraw {
             }
         };
         let (total, warnings, frame, outcome, width, height) = {
-            let mut guard = self.lock_canvas();
-            let Some(canvas) = guard.as_mut() else {
+            let (mut canvas_guard, mut log_guard) = self.lock_session();
+            let Some(canvas) = canvas_guard.as_mut() else {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(
                     "尚未创建图纸。请先调用 create_canvas。",
                 )]));
@@ -421,10 +470,24 @@ impl PixelDraw {
             let outcome = canvas
                 .inspect(None, None, None, None)
                 .expect("a whole-canvas inspect cannot fail");
+            let frame = canvas.frame();
+            // #80 (T3)：有写入的批次记一行 `op`（与记 undo 步同一判定：报错、
+            // 预校验拒绝与 0 写入的调用一行都不写）；`changed_cells` 与成功文案
+            // 「共绘制 N 个格」同口径，`after_sha256` 为本步完成后的画布哈希。
+            if total > 0 {
+                let args = LogArgs::for_draw_batch(&ops, &sprites, canvas.pack())
+                    .expect("成功执行的批量参数必然可归一（颜色已在同一次执行中解析成功）");
+                log_guard.as_mut().expect("画布与会话日志同进同出").record(
+                    session_log::now_ms(),
+                    args,
+                    total as u64,
+                    session_log::frame_sha256(&frame).expect("画布快照的格子数等于 width×height"),
+                );
+            }
             (
                 total,
                 warnings,
-                canvas.frame(),
+                frame,
                 outcome,
                 canvas.width(),
                 canvas.height(),
@@ -456,6 +519,22 @@ impl PixelDraw {
     /// recovered instead of failing the tool call.
     fn lock_canvas(&self) -> MutexGuard<'_, Option<Canvas>> {
         self.canvas.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 画布与会话日志的成对锁（#80 (T3)）。
+    ///
+    /// 日志随当前画布保存、与画布同进同出；两把锁永远按「先画布、后日志」的
+    /// 顺序成对获取，因此画布 + 日志对外就是一个原子的会话状态。临界区仍然
+    /// 只做同步内存工作（日志行追加含一次小哈希），绝不持锁跨 `.await`。
+    fn lock_session(
+        &self,
+    ) -> (
+        MutexGuard<'_, Option<Canvas>>,
+        MutexGuard<'_, Option<SessionLog>>,
+    ) {
+        let canvas = self.lock_canvas();
+        let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        (canvas, log)
     }
 
     /// The color-card pack a read-only color query works against.
@@ -1445,8 +1524,11 @@ mod tests {
 
     use std::fs;
 
+    use serde_json::json;
+
     use crate::canvas::PixelUpdate;
     use crate::schema::{MAX_PIXEL_BYTES, MAX_STAMPS, parse_pixels};
+    use crate::session_log::{FinalizeInput, LogLine, LogTool, OpLine, PalettePackLine};
 
     #[tokio::test]
     async fn export_modes_and_companion_collision() {
@@ -1558,6 +1640,7 @@ mod tests {
     async fn create(server: &PixelDraw) -> CallToolResult {
         server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: None,
                 preview: Some(PreviewMode::Pixel),
@@ -1742,6 +1825,7 @@ mod tests {
         let server = PixelDraw::new(dir.path().to_path_buf());
         server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: None,
                 preview: Some(PreviewMode::Pixel),
@@ -1929,6 +2013,7 @@ mod tests {
 
         server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: None,
                 preview: Some(PreviewMode::Pixel),
@@ -2260,6 +2345,7 @@ mod tests {
         // with an 8-connected outline — the initial picture is no undo step.
         let created = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: Some(vec![
                     DrawOp::Pixels(DrawPixelsRequest {
@@ -2932,6 +3018,7 @@ mod tests {
         for (width, height, palette) in [(0, 4, "144"), (4, 129, "221"), (4, 4, "bad")] {
             let result = server
                 .create_canvas(Parameters(CreateCanvasRequest {
+                    context: None,
                     sprites: None,
                     ops: None,
                     preview: Some(PreviewMode::Pixel),
@@ -2966,6 +3053,7 @@ mod tests {
             for result in [
                 server
                     .create_canvas(Parameters(CreateCanvasRequest {
+                        context: None,
                         sprites: None,
                         ops: None,
                         preview: Some(PreviewMode::Pixel),
@@ -3044,6 +3132,7 @@ mod tests {
         );
         let created = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
                     pixels: "0 0 H7".into(),
@@ -3410,6 +3499,7 @@ mod tests {
         let server = PixelDraw::new(dir.path().to_path_buf());
         let created = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: None,
                 preview: Some(PreviewMode::Pixel),
@@ -3450,6 +3540,7 @@ mod tests {
 
         let white = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: None,
                 preview: Some(PreviewMode::Pixel),
@@ -3481,6 +3572,7 @@ mod tests {
 
         let rejected = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: None,
                 preview: Some(PreviewMode::Pixel),
@@ -3514,6 +3606,7 @@ mod tests {
 
         let conflict = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: None,
                 preview: Some(PreviewMode::Pixel),
@@ -3547,6 +3640,7 @@ mod tests {
 
         let blank = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: None,
                 preview: Some(PreviewMode::Pixel),
@@ -3575,6 +3669,7 @@ mod tests {
 
         server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: None,
                 preview: Some(PreviewMode::Pixel),
@@ -3849,6 +3944,7 @@ mod tests {
         let server = PixelDraw::new(dir.path().to_path_buf());
         server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: None,
                 preview: Some(PreviewMode::Pixel),
@@ -3958,6 +4054,7 @@ mod tests {
 
         let created = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: Some(accepted.clone()),
                 preview: Some(PreviewMode::None),
@@ -3987,6 +4084,7 @@ mod tests {
 
         let over_create = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: Some(rejected.clone()),
                 preview: Some(PreviewMode::None),
@@ -4033,6 +4131,7 @@ mod tests {
         let server = PixelDraw::new(dir.path().to_path_buf());
         server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: None,
                 preview: Some(PreviewMode::None),
@@ -4324,6 +4423,7 @@ mod tests {
         // over-budget call leaves the current canvas installed.
         let over_create = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: Some(vec![grid(matrix(128, 129))]),
                 preview: Some(PreviewMode::None),
@@ -4424,6 +4524,7 @@ mod tests {
         // way — with the usual candidates — and keeps the previous canvas.
         let rejected = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 width: 8,
                 height: 8,
                 palette: Some("221".into()),
@@ -4474,6 +4575,7 @@ mod tests {
 
         let over_create = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 width: 8,
                 height: 8,
                 palette: Some("221".into()),
@@ -4497,6 +4599,7 @@ mod tests {
         // simply creates the canvas.
         let unused_bad = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 width: 2,
                 height: 2,
                 palette: Some("221".into()),
@@ -4520,6 +4623,7 @@ mod tests {
 
         let unused_ok = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 width: 2,
                 height: 2,
                 palette: Some("221".into()),
@@ -4547,6 +4651,7 @@ mod tests {
         let server = PixelDraw::new(dir.path().to_path_buf());
         server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: None,
                 preview: Some(PreviewMode::Pixel),
@@ -4724,6 +4829,7 @@ mod tests {
         let server = PixelDraw::new(dir.path().to_path_buf());
         server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 width: 2,
                 height: 2,
@@ -5447,6 +5553,7 @@ mod tests {
         assert!(text.contains("第 3 层"), "{text}");
         let over_create = server
             .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
                 sprites: None,
                 ops: Some(deep),
                 preview: Some(PreviewMode::None),
@@ -5509,5 +5616,659 @@ mod tests {
             "{}",
             tool_text(&empty)
         );
+    }
+
+    /// 观察缝：当前会话日志的完整导出快照 —— 与 T4 `save_image` 的 `.bflog`
+    /// 导出走同一 API（正文 + 追加的 `finalize` 行）。`finalize` 输入是占位值，
+    /// 观察正文才是这些测试的目的。
+    fn session_jsonl(server: &PixelDraw) -> String {
+        let (_canvas, log) = server.lock_session();
+        let log = log.as_ref().expect("尚未创建图纸");
+        let export = log
+            .export_jsonl(FinalizeInput {
+                exported_ts_ms: 1_767_000_001_000,
+                canvas_sha256: "canvas".into(),
+                bfp_sha256: "bfp".into(),
+                width: 0,
+                height: 0,
+                used_colors: 0,
+                total_beads: 0,
+                counts: Vec::new(),
+            })
+            .unwrap();
+        String::from_utf8(export.jsonl).unwrap()
+    }
+
+    /// 同一份快照逐行解析成日志行类型（与 T82 `verify-log` 的读取路径一致）。
+    fn session_lines(server: &PixelDraw) -> Vec<LogLine> {
+        session_jsonl(server)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// #80 (T3)：成功的 `create_canvas` 开一份新日志 —— `header` 行锁定
+    /// `session_id` / 版本 / `git_commit` / `palette_packs` 四元组 /
+    /// `created_at_utc`，`context` 只在传入时出现、不多出别的字段；`seq=1` 的
+    /// `op` 行记录尺寸、初始铺色与初始 `ops`（中文颜色名归一为规范化色号）、
+    /// `changed_cells`（初始铺色 W×H + 初始 ops 写入数）与 `after_sha256`
+    /// （字面向量：2×2 全 H2 再画左上角 F2）。
+    #[tokio::test]
+    async fn create_canvas_records_the_session_header_and_first_op_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let created = server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                context: Some(BTreeMap::from([
+                    ("model".to_string(), "m1".to_string()),
+                    ("note".to_string(), "初稿".to_string()),
+                ])),
+                width: 2,
+                height: 2,
+                palette: Some("221".into()),
+                background: Background::White,
+                background_color: None,
+                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "0 0 正红".into(),
+                    brush: None,
+                })]),
+                sprites: None,
+                preview: Some(PreviewMode::None),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(created.is_error, Some(true), "{}", tool_text(&created));
+
+        let text = session_jsonl(&server);
+        let lines = session_lines(&server);
+        assert_eq!(lines.len(), 3, "{text}"); // header + op + finalize
+        let LogLine::Header(header) = &lines[0] else {
+            panic!("首行必须是 header：{text}");
+        };
+        assert_eq!(header.schema_version, 1);
+        let mut id_parts = header.session_id.split('-');
+        assert!(
+            id_parts.next().unwrap_or_default().parse::<u64>().is_ok()
+                && id_parts.next().is_some()
+                && id_parts.next().is_some()
+                && id_parts.next().is_none(),
+            "session_id 形如 <unix 毫秒>-<进程号>-<计数>：{}",
+            header.session_id
+        );
+        assert_eq!(header.pixeldraw_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(header.git_commit, env!("PIXELDRAW_GIT_COMMIT"));
+        assert_eq!(
+            header.palette_packs,
+            vec![PalettePackLine {
+                pack_id: 1,
+                name: "mard-221".into(),
+                version: "1.0.0".into(),
+                sha256: "a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a".into(),
+            }]
+        );
+        assert_eq!(header.created_at_utc.len(), 20, "{}", header.created_at_utc);
+        assert!(
+            header.created_at_utc.ends_with('Z'),
+            "{}",
+            header.created_at_utc
+        );
+        assert_eq!(
+            header.context,
+            Some(BTreeMap::from([
+                ("model".to_string(), "m1".to_string()),
+                ("note".to_string(), "初稿".to_string()),
+            ]))
+        );
+
+        let LogLine::Op(op) = &lines[1] else {
+            panic!("第二行必须是 op：{text}");
+        };
+        assert_eq!(op.seq, 1);
+        assert_eq!(op.tool, LogTool::CreateCanvas);
+        assert_eq!(op.changed_cells, 5); // 2×2 初始铺色 4 格 + 初始 ops 1 格
+        assert_eq!(
+            op.after_sha256,
+            "7cf8f1592767e874a53d1335b056d75b9e6e318205391f5358d7eadcc26e6c30"
+        );
+        assert!(op.ts_ms > 0);
+        assert_eq!(
+            serde_json::to_value(&op.args).unwrap(),
+            json!({
+                "width": 2, "height": 2, "background": "white",
+                "ops": [{"type": "pixels", "pixels": "0 0 F2"}]
+            })
+        );
+
+        // 不传 `context`：header 一个字段都不多。
+        let plain = PixelDraw::new(dir.path().to_path_buf());
+        plain
+            .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
+                width: 1,
+                height: 1,
+                palette: Some("221".into()),
+                background: Background::Empty,
+                background_color: None,
+                ops: None,
+                sprites: None,
+                preview: Some(PreviewMode::None),
+            }))
+            .await
+            .unwrap();
+        let text = session_jsonl(&plain);
+        assert!(!text.contains("\"context\""), "{text}");
+        let lines = session_lines(&plain);
+        assert_eq!(lines.len(), 3, "{text}"); // header + op + finalize
+        let LogLine::Op(op) = &lines[1] else {
+            panic!("第二行必须是 op：{text}");
+        };
+        assert_eq!(op.changed_cells, 1); // 1×1 初始铺色
+        assert_eq!(
+            serde_json::to_value(&op.args).unwrap(),
+            json!({"width": 1, "height": 1, "background": "empty"})
+        );
+    }
+
+    /// 同一份快照里的 `op` 行（header / finalize 之外）。
+    fn session_ops(server: &PixelDraw) -> Vec<OpLine> {
+        session_lines(server)
+            .into_iter()
+            .filter_map(|line| match line {
+                LogLine::Op(op) => Some(op),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #80 (T3)：有效 `draw_batch` 记一行 `op`，`changed_cells` 与成功文案「共
+    /// 绘制 N 个格」同口径；报错、整批预校验拒绝与 0 写入调用一行都不写（与
+    /// 记 undo 步同一判定），画布与日志保持一致。
+    #[tokio::test]
+    async fn draw_batch_records_one_op_line_only_when_it_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        assert_eq!(session_ops(&server).len(), 1); // create_canvas 的 seq=1
+
+        let drawn = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "0 0 正红".into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(drawn.is_error, Some(true), "{}", tool_text(&drawn));
+        assert!(
+            tool_text(&drawn).contains("共绘制 1 个格"),
+            "{}",
+            tool_text(&drawn)
+        );
+        let ops = session_ops(&server);
+        assert_eq!(ops.len(), 2);
+        let op = &ops[1];
+        assert_eq!(op.seq, 2);
+        assert_eq!(op.tool, LogTool::DrawBatch);
+        assert_eq!(op.changed_cells, 1, "与「共绘制 1 个格」同口径");
+        assert!(
+            op.after_sha256.chars().all(|c| c.is_ascii_hexdigit()) && op.after_sha256.len() == 64,
+            "{}",
+            op.after_sha256
+        );
+        assert_eq!(
+            serde_json::to_value(&op.args).unwrap(),
+            json!({"ops": [{"type": "pixels", "pixels": "0 0 F2"}]})
+        );
+
+        // 颜色非法：整批拒绝、一行不写。
+        let bad = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "0 0 彩虹".into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bad.is_error, Some(true), "{}", tool_text(&bad));
+        assert_eq!(session_ops(&server).len(), 2);
+
+        // 预校验拒绝：同样一行不写。
+        let rejected = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true), "{}", tool_text(&rejected));
+        assert_eq!(session_ops(&server).len(), 2);
+
+        // 0 写入（恒等换色）：调用成功但一行不写，undo 也不记步。
+        let quiet = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![DrawOp::ReplaceColor(ReplaceColorRequest {
+                    from: Some("明黄".into()),
+                    to: Some("明黄".into()),
+                    map: None,
+                    x0: None,
+                    y0: None,
+                    x1: None,
+                    y1: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(quiet.is_error, Some(true), "{}", tool_text(&quiet));
+        assert!(
+            tool_text(&quiet).contains("共绘制 0 个格"),
+            "{}",
+            tool_text(&quiet)
+        );
+        assert_eq!(session_ops(&server).len(), 2);
+    }
+
+    /// #80 (T3)：`undo` 各记一行 `op` —— `args.steps` 是实际生效的撤回步数
+    /// （与成功文案「已撤回 N 步」同口径），`changed_cells` 是撤回前后逐格值
+    /// 差异，`after_sha256` 回到撤回目标状态（与更早的行相等）；被撤回的绘制
+    /// 行保留在日志里，没有可撤回步骤的 `undo` 报错且一行不写。
+    #[tokio::test]
+    async fn undo_lines_record_effective_steps_and_keep_undone_draws() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
+                width: 2,
+                height: 2,
+                palette: Some("221".into()),
+                background: Background::White,
+                background_color: None,
+                ops: None,
+                sprites: None,
+                preview: Some(PreviewMode::None),
+            }))
+            .await
+            .unwrap();
+        for color in ["正红", "纯黑"] {
+            let drawn = server
+                .draw_batch(Parameters(DrawBatchRequest {
+                    sprites: None,
+                    preview: Some(PreviewMode::None),
+                    ops: vec![DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: format!("0 0 {color}"),
+                        brush: None,
+                    })],
+                }))
+                .await
+                .unwrap();
+            assert_ne!(drawn.is_error, Some(true));
+        }
+
+        // 一次撤 5 步：可撤回只有 2 步，全部撤回、按 2 记录。
+        let undone = server
+            .undo(Parameters(UndoRequest { steps: Some(5) }))
+            .await
+            .unwrap();
+        assert_ne!(undone.is_error, Some(true), "{}", tool_text(&undone));
+        assert!(
+            tool_text(&undone).contains("已撤回 2 步"),
+            "{}",
+            tool_text(&undone)
+        );
+
+        let ops = session_ops(&server);
+        assert_eq!(ops.len(), 4, "{ops:?}"); // create + 2 draws + undo
+        assert_eq!(
+            ops[1].after_sha256,
+            "7cf8f1592767e874a53d1335b056d75b9e6e318205391f5358d7eadcc26e6c30"
+        );
+        assert_eq!(
+            ops[2].after_sha256,
+            "f256a242593665346a95de9db9aa78bf8d7b4d5d817e28b42ba65cdc2298a932"
+        );
+        let undo_line = &ops[3];
+        assert_eq!(undo_line.seq, 4);
+        assert_eq!(undo_line.tool, LogTool::Undo);
+        assert_eq!(
+            serde_json::to_value(&undo_line.args).unwrap(),
+            json!({"steps": 2})
+        );
+        assert_eq!(undo_line.changed_cells, 1); // 只有 (0,0) 一格回到撤回目标状态
+        assert_eq!(undo_line.after_sha256, ops[0].after_sha256);
+        assert_eq!(
+            undo_line.after_sha256,
+            "a3eda87a6107164f014beb55dcd6594631cf844d38350dc3a53c5fea84133a61"
+        );
+
+        // 没有可撤回步骤：报错且一行不写。
+        let empty = server.undo(Parameters(UndoRequest { steps: None })).await;
+        let empty = empty.unwrap();
+        assert_eq!(empty.is_error, Some(true), "{}", tool_text(&empty));
+        assert_eq!(session_ops(&server).len(), 4);
+
+        // 再绘制：日志继续增长，前面的历史一行不少。
+        let redrawn = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "0 0 正红".into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(redrawn.is_error, Some(true));
+        let ops = session_ops(&server);
+        assert_eq!(ops.len(), 5);
+        assert_eq!(ops[4].seq, 5);
+        assert_eq!(ops[4].after_sha256, ops[1].after_sha256);
+    }
+
+    /// #80 (T3)：覆盖画布重新开日志 —— `session_id` 变化、`seq` 从 1 重新开始；
+    /// 失败的 `create_canvas`（背景互斥、初始 ops 非法）不动旧画布与旧日志，
+    /// 旧日志的下一行照旧接着增长。
+    #[tokio::test]
+    async fn overwriting_create_canvas_restarts_the_log_and_a_failed_one_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
+                width: 2,
+                height: 2,
+                palette: Some("221".into()),
+                background: Background::White,
+                background_color: None,
+                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "0 0 正红".into(),
+                    brush: None,
+                })]),
+                sprites: None,
+                preview: Some(PreviewMode::None),
+            }))
+            .await
+            .unwrap();
+        server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "0 0 纯黑".into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        let before = session_jsonl(&server);
+        let before_lines = session_lines(&server);
+
+        // 背景互斥：整次失败，旧画布与旧日志一动不动。
+        let clash = server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
+                width: 2,
+                height: 2,
+                palette: Some("221".into()),
+                background: Background::Empty,
+                background_color: Some("正红".into()),
+                ops: None,
+                sprites: None,
+                preview: Some(PreviewMode::None),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(clash.is_error, Some(true), "{}", tool_text(&clash));
+        assert_eq!(session_jsonl(&server), before);
+
+        // 初始 ops 非法：同样不污染旧日志。
+        let bad_ops = server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
+                width: 2,
+                height: 2,
+                palette: Some("221".into()),
+                background: Background::White,
+                background_color: None,
+                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "0 0 彩虹".into(),
+                    brush: None,
+                })]),
+                sprites: None,
+                preview: Some(PreviewMode::None),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bad_ops.is_error, Some(true), "{}", tool_text(&bad_ops));
+        assert_eq!(session_jsonl(&server), before);
+
+        // 失败之后旧日志照旧继续增长（下一行 seq=3）。
+        server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "1 1 明黄".into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        let ops = session_ops(&server);
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[2].seq, 3);
+
+        // 覆盖：新 session_id、seq 从 1 重新开始。
+        server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                context: Some(BTreeMap::from([("note".to_string(), "第二稿".to_string())])),
+                width: 1,
+                height: 1,
+                palette: Some("221".into()),
+                background: Background::Empty,
+                background_color: None,
+                ops: None,
+                sprites: None,
+                preview: Some(PreviewMode::None),
+            }))
+            .await
+            .unwrap();
+        let after_lines = session_lines(&server);
+        assert_eq!(after_lines.len(), 3, "{after_lines:?}"); // header + op + finalize
+        let ops = session_ops(&server);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].seq, 1);
+        assert_eq!(
+            ops[0].after_sha256,
+            "4498c62f8b7ee5d8c7d81a6398c97e153e81aba61d136a8c51e891c92c4cecba"
+        );
+        let (LogLine::Header(old), LogLine::Header(new)) = (&before_lines[0], &after_lines[0])
+        else {
+            panic!("两份日志的首行都必须是 header");
+        };
+        assert_ne!(old.session_id, new.session_id, "覆盖后必须换 session_id");
+    }
+
+    /// #80 (T3) 验收：长会话 —— `create_canvas` 带初始 ops、32 步 `draw_batch`、
+    /// 多次 `undo`、再绘制，夹杂中文颜色名与失败/0 写入调用：日志完整、`seq`
+    /// 连续、每行 `after_sha256` 按独立字面向量逐行钉死、`undo` 行与被撤回的
+    /// 绘制行同时保留，超过 16 步后日志继续增长无截断。
+    #[tokio::test]
+    async fn the_long_session_log_stays_complete_and_replayable() {
+        // 独立实现（.NET SHA256）按 `canvas_sha256` 公式算出的 2×2 字面向量。
+        const H2_ALL: &str = "a3eda87a6107164f014beb55dcd6594631cf844d38350dc3a53c5fea84133a61";
+        const F2_AT0: &str = "7cf8f1592767e874a53d1335b056d75b9e6e318205391f5358d7eadcc26e6c30";
+        const H7_AT0: &str = "f256a242593665346a95de9db9aa78bf8d7b4d5d817e28b42ba65cdc2298a932";
+        const EMPTY_AT0: &str = "dbe0718b5c2f09ae98f874eeae2bdfacfb156aea420c61efd28e4ffdc59f52f6";
+        // 第 i 笔（0 基）画完 (0,0) 之后的整图状态。
+        let cycle = [H7_AT0, F2_AT0, EMPTY_AT0, H2_ALL];
+        let strokes = ["纯黑", "正红", "-", "雪白"];
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let mut expected: Vec<(LogTool, &str, u64)> = Vec::new();
+
+        server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                context: None,
+                width: 2,
+                height: 2,
+                palette: Some("221".into()),
+                background: Background::White,
+                background_color: None,
+                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "0 0 正红".into(),
+                    brush: None,
+                })]),
+                sprites: None,
+                preview: Some(PreviewMode::None),
+            }))
+            .await
+            .unwrap();
+        expected.push((LogTool::CreateCanvas, F2_AT0, 5)); // 4 格初始铺色 + 1 格
+
+        for index in 0..32usize {
+            // 夹杂失败调用与 0 写入调用：一行都不该出现在日志里。
+            match index {
+                5 => {
+                    let bad = server
+                        .draw_batch(Parameters(DrawBatchRequest {
+                            sprites: None,
+                            preview: Some(PreviewMode::None),
+                            ops: vec![DrawOp::Pixels(DrawPixelsRequest {
+                                pixels: "0 0 彩虹".into(),
+                                brush: None,
+                            })],
+                        }))
+                        .await
+                        .unwrap();
+                    assert_eq!(bad.is_error, Some(true), "{}", tool_text(&bad));
+                }
+                10 => {
+                    let rejected = server
+                        .draw_batch(Parameters(DrawBatchRequest {
+                            sprites: None,
+                            preview: Some(PreviewMode::None),
+                            ops: vec![],
+                        }))
+                        .await
+                        .unwrap();
+                    assert_eq!(rejected.is_error, Some(true), "{}", tool_text(&rejected));
+                }
+                15 => {
+                    let quiet = server
+                        .draw_batch(Parameters(DrawBatchRequest {
+                            sprites: None,
+                            preview: Some(PreviewMode::None),
+                            ops: vec![DrawOp::ReplaceColor(ReplaceColorRequest {
+                                from: Some("明黄".into()),
+                                to: Some("明黄".into()),
+                                map: None,
+                                x0: None,
+                                y0: None,
+                                x1: None,
+                                y1: None,
+                            })],
+                        }))
+                        .await
+                        .unwrap();
+                    assert_ne!(quiet.is_error, Some(true), "{}", tool_text(&quiet));
+                    assert!(
+                        tool_text(&quiet).contains("共绘制 0 个格"),
+                        "{}",
+                        tool_text(&quiet)
+                    );
+                }
+                _ => {}
+            }
+            let drawn = server
+                .draw_batch(Parameters(DrawBatchRequest {
+                    sprites: None,
+                    preview: Some(PreviewMode::None),
+                    ops: vec![DrawOp::Pixels(DrawPixelsRequest {
+                        pixels: format!("0 0 {}", strokes[index % 4]),
+                        brush: None,
+                    })],
+                }))
+                .await
+                .unwrap();
+            assert_ne!(drawn.is_error, Some(true), "第 {} 笔", index + 1);
+            assert!(
+                tool_text(&drawn).contains("共绘制 1 个格"),
+                "{}",
+                tool_text(&drawn)
+            );
+            expected.push((LogTool::DrawBatch, cycle[index % 4], 1));
+        }
+
+        // 多次 undo：一次超量（按实际生效步数记录），一次按 16 步上限钳位，
+        // 一次无步可撤（报错、不记行）。
+        let undone = server
+            .undo(Parameters(UndoRequest { steps: Some(3) }))
+            .await
+            .unwrap();
+        assert!(
+            tool_text(&undone).contains("已撤回 3 步"),
+            "{}",
+            tool_text(&undone)
+        );
+        expected.push((LogTool::Undo, H7_AT0, 1)); // 回到第 29 笔之后
+        let undone = server
+            .undo(Parameters(UndoRequest { steps: Some(20) }))
+            .await
+            .unwrap();
+        assert!(
+            tool_text(&undone).contains("已撤回 13 步"),
+            "{}",
+            tool_text(&undone)
+        );
+        expected.push((LogTool::Undo, H2_ALL, 1)); // 回到第 16 笔之后
+        let empty = server.undo(Parameters(UndoRequest { steps: None })).await;
+        assert_eq!(empty.unwrap().is_error, Some(true));
+
+        // 再绘制 + 撤回一步。
+        let redrawn = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                sprites: None,
+                preview: Some(PreviewMode::None),
+                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "0 0 纯黑".into(),
+                    brush: None,
+                })],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(redrawn.is_error, Some(true));
+        expected.push((LogTool::DrawBatch, H7_AT0, 1));
+        let undone = server.undo(Parameters(UndoRequest { steps: None })).await;
+        assert_ne!(undone.unwrap().is_error, Some(true));
+        expected.push((LogTool::Undo, H2_ALL, 1));
+
+        // 逐行核对：`seq` 连续、工具、`after_sha256` 与 `changed_cells` 全部对
+        // 得上独立字面向量；被撤回的绘制行都还在（37 行 ≫ 16 步上限）。
+        let ops = session_ops(&server);
+        assert_eq!(ops.len(), 37, "{ops:?}");
+        assert_eq!(ops.len(), expected.len());
+        for (index, (op, (tool, after, changed))) in ops.iter().zip(&expected).enumerate() {
+            assert_eq!(op.seq, index as u64 + 1, "seq 必须从 1 连续递增");
+            assert_eq!(op.tool, *tool, "第 {} 行", index + 1);
+            assert_eq!(op.after_sha256, *after, "第 {} 行", index + 1);
+            assert_eq!(op.changed_cells, *changed, "第 {} 行", index + 1);
+        }
+        // 中文颜色名只允许出现在模板名等调用方文本里：本会话没有任何模板，
+        // 整份日志不得出现中文颜色名。
+        let text = session_jsonl(&server);
+        for name in ["正红", "纯黑", "雪白", "明黄"] {
+            assert!(!text.contains(name), "{name} 泄入日志：{text}");
+        }
     }
 }
