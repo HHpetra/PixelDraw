@@ -1,3 +1,4 @@
+mod bfp;
 mod canvas;
 mod export;
 mod palette;
