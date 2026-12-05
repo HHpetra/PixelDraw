@@ -1321,7 +1321,8 @@ mod tests {
             (128, 128),
         ] {
             let mut c = Canvas::new(w, h, PaletteMode::Colors221).unwrap();
-            c.paint_line(0, 0, w - 1, 0, "F5", BrushSize::One).unwrap();
+            c.paint_line(0, 0, w as i32 - 1, 0, "F5", BrushSize::One)
+                .unwrap();
             let plan = sheet_plan(&c);
             let layout = &plan.layout;
             let (brand_box, stats_boxes) =

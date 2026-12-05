@@ -13,6 +13,12 @@ pub const SCALE: u32 = 8;
 /// Same order of magnitude as the old radius cap of 256 (`diameter = 2×radius + 1`).
 /// The pixel diamond's bounding-box sides clamp to the same scale.
 pub const MAX_AXIS: u32 = 512;
+/// Smallest geometry coordinate the drawing contract accepts: the bounded
+/// signed cell range is `-MAX_SIZE..=2 * MAX_SIZE`, so a coordinate may sit a
+/// whole canvas to the left of or above the origin.
+pub const COORD_MIN: i32 = -(MAX_SIZE as i32);
+/// Largest geometry coordinate the drawing contract accepts.
+pub const COORD_MAX: i32 = (2 * MAX_SIZE) as i32;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum BrushSize {
@@ -62,6 +68,13 @@ pub enum CanvasError {
         width: u32,
         height: u32,
     },
+    /// A geometry coordinate outside the accepted `COORD_MIN..=COORD_MAX`
+    /// interval. Inside that interval the footprint clips at the canvas edges;
+    /// outside it the whole call is rejected before anything is written.
+    CoordinateOutOfRange {
+        x: i32,
+        y: i32,
+    },
     /// `draw_pixels` with a thick brush whose top-left corner is on the canvas
     /// and aligned, but whose `brush`×`brush` footprint runs past the right or
     /// bottom edge.
@@ -108,6 +121,12 @@ impl std::fmt::Display for CanvasError {
                 write!(
                     f,
                     "坐标越界：({x}, {y}) 不在 0..{width} x 0..{height} 范围内"
+                )
+            }
+            Self::CoordinateOutOfRange { x, y } => {
+                write!(
+                    f,
+                    "坐标超出允许范围：({x}, {y})。几何图元坐标必须在 {COORD_MIN}..={COORD_MAX} 之间；范围内的负坐标与右下越界自动裁剪，范围外整次拒绝、画布不变。"
                 )
             }
             Self::BrushFootprintOutOfCanvas {
@@ -397,6 +416,19 @@ fn cell_count(width: u32, height: u32) -> Result<usize, CanvasError> {
 fn white_cell(mode: PaletteMode) -> Cell {
     let (index, _) = palette::resolve_index(mode, "H2").expect("H2 exists in all palettes");
     cell_from_index(index)
+}
+
+/// Accept one geometry coordinate pair inside `COORD_MIN..=COORD_MAX`.
+///
+/// The interval is the drawing contract's bounded signed cell range: inside
+/// it, negative and slightly overhanging coordinates clip at the canvas edges;
+/// outside it the whole call is rejected before a single point is rasterized,
+/// so an out-of-range call can never touch the canvas.
+fn require_geometry_coord(x: i32, y: i32) -> Result<(), CanvasError> {
+    if x < COORD_MIN || x > COORD_MAX || y < COORD_MIN || y > COORD_MAX {
+        return Err(CanvasError::CoordinateOutOfRange { x, y });
+    }
+    Ok(())
 }
 
 impl Canvas {
@@ -971,40 +1003,45 @@ impl Canvas {
         )
     }
 
+    /// Draw a line between two bounded signed coordinates.
+    ///
+    /// Both endpoints must sit inside `COORD_MIN..=COORD_MAX`; the visible
+    /// footprint clips at the canvas edges, so an endpoint may lie off the
+    /// canvas and still draw an edge-hugging line.
     pub fn paint_line(
         &mut self,
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
         color: &str,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        self.require_point(x0, y0)?;
-        self.require_point(x1, y1)?;
+        require_geometry_coord(x0, y0)?;
+        require_geometry_coord(x1, y1)?;
         let cell = self.resolve_optional_cell(color)?;
-        let points = shapes::line_points(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+        let points = shapes::line_points(x0, y0, x1, y1);
         Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn paint_rect(
         &mut self,
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
         color: &str,
         fill: bool,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        self.require_point(x0, y0)?;
-        self.require_point(x1, y1)?;
+        require_geometry_coord(x0, y0)?;
+        require_geometry_coord(x1, y1)?;
         let cell = self.resolve_optional_cell(color)?;
         let points = if fill {
-            shapes::rect_fill_points(x0 as i32, y0 as i32, x1 as i32, y1 as i32)
+            shapes::rect_fill_points(x0, y0, x1, y1)
         } else {
-            shapes::rect_stroke_points(x0 as i32, y0 as i32, x1 as i32, y1 as i32)
+            shapes::rect_stroke_points(x0, y0, x1, y1)
         };
         // Fills paint the exact region; brush thickness only applies to strokes.
         let brush = if fill { BrushSize::One } else { brush };
@@ -1014,28 +1051,24 @@ impl Canvas {
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn paint_triangle(
         &mut self,
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-        x2: u32,
-        y2: u32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
         color: &str,
         fill: bool,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        self.require_point(x0, y0)?;
-        self.require_point(x1, y1)?;
-        self.require_point(x2, y2)?;
+        require_geometry_coord(x0, y0)?;
+        require_geometry_coord(x1, y1)?;
+        require_geometry_coord(x2, y2)?;
         let cell = self.resolve_optional_cell(color)?;
         let points = if fill {
-            shapes::triangle_fill_points(
-                x0 as i32, y0 as i32, x1 as i32, y1 as i32, x2 as i32, y2 as i32,
-            )
+            shapes::triangle_fill_points(x0, y0, x1, y1, x2, y2)
         } else {
-            shapes::triangle_stroke_points(
-                x0 as i32, y0 as i32, x1 as i32, y1 as i32, x2 as i32, y2 as i32,
-            )
+            shapes::triangle_stroke_points(x0, y0, x1, y1, x2, y2)
         };
         let brush = if fill { BrushSize::One } else { brush };
         Ok(self.stamp_points(&points, cell, brush.size()))
@@ -1043,17 +1076,18 @@ impl Canvas {
 
     /// Pixel circle anchored at the top-left `(x, y)` of a `diameter`×`diameter` box.
     /// `diameter` must be >= 1; values above [`MAX_AXIS`] are clamped.
-    /// The anchor must lie on the canvas. Cells past the right or bottom edge are clipped.
+    /// The anchor must sit inside `COORD_MIN..=COORD_MAX`; the footprint clips
+    /// at every canvas edge.
     pub fn paint_circle(
         &mut self,
-        x: u32,
-        y: u32,
+        x: i32,
+        y: i32,
         diameter: u32,
         color: &str,
         fill: bool,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        self.require_point(x, y)?;
+        require_geometry_coord(x, y)?;
         if diameter == 0 {
             return Err(CanvasError::InvalidOp {
                 message: "直径必须是大于等于 1 的整数。".into(),
@@ -1062,14 +1096,9 @@ impl Canvas {
         let cell = self.resolve_optional_cell(color)?;
         let diameter = diameter.min(MAX_AXIS) as i32;
         let points = if fill {
-            shapes::circle_fill_points_clipped(x as i32, y as i32, diameter, self.fill_clip())
+            shapes::circle_fill_points_clipped(x, y, diameter, self.fill_clip())
         } else {
-            shapes::circle_stroke_points_clipped(
-                x as i32,
-                y as i32,
-                diameter,
-                self.stroke_clip(brush),
-            )
+            shapes::circle_stroke_points_clipped(x, y, diameter, self.stroke_clip(brush))
         };
         let brush = if fill { BrushSize::One } else { brush };
         Ok(self.stamp_points(&points, cell, brush.size()))
@@ -1080,15 +1109,15 @@ impl Canvas {
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn paint_ellipse(
         &mut self,
-        x: u32,
-        y: u32,
+        x: i32,
+        y: i32,
         width: u32,
         height: u32,
         color: &str,
         fill: bool,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        self.require_point(x, y)?;
+        require_geometry_coord(x, y)?;
         if width == 0 || height == 0 {
             return Err(CanvasError::InvalidOp {
                 message: "椭圆的宽和高必须是大于等于 1 的整数。".into(),
@@ -1098,15 +1127,9 @@ impl Canvas {
         let width = width.min(MAX_AXIS) as i32;
         let height = height.min(MAX_AXIS) as i32;
         let points = if fill {
-            shapes::ellipse_fill_points_clipped(x as i32, y as i32, width, height, self.fill_clip())
+            shapes::ellipse_fill_points_clipped(x, y, width, height, self.fill_clip())
         } else {
-            shapes::ellipse_stroke_points_clipped(
-                x as i32,
-                y as i32,
-                width,
-                height,
-                self.stroke_clip(brush),
-            )
+            shapes::ellipse_stroke_points_clipped(x, y, width, height, self.stroke_clip(brush))
         };
         let brush = if fill { BrushSize::One } else { brush };
         Ok(self.stamp_points(&points, cell, brush.size()))
@@ -1131,6 +1154,7 @@ impl Canvas {
         fill: bool,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
+        require_geometry_coord(x, y)?;
         if width == 0 || height == 0 {
             return Err(CanvasError::InvalidOp {
                 message: "像素菱形外接矩形的宽和高必须是大于等于 1 的整数。".into(),
@@ -1151,9 +1175,12 @@ impl Canvas {
     /// Smooth curve through waypoints:
     /// 2 points draw a line, 3 points a quadratic Bezier, 4 points a cubic Bezier,
     /// and 5+ points a Catmull-Rom spline through every waypoint.
+    ///
+    /// Every path point must sit inside `COORD_MIN..=COORD_MAX`; the visible
+    /// path clips at the canvas edges.
     pub fn paint_curve(
         &mut self,
-        points: &[(u32, u32)],
+        points: &[(i32, i32)],
         color: &str,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
@@ -1163,36 +1190,21 @@ impl Canvas {
             });
         }
         for &(x, y) in points {
-            self.require_point(x, y)?;
+            require_geometry_coord(x, y)?;
         }
         let cell = self.resolve_optional_cell(color)?;
         let raster: Vec<(i32, i32)> = match points.len() {
-            2 => shapes::line_points(
-                points[0].0 as i32,
-                points[0].1 as i32,
-                points[1].0 as i32,
-                points[1].1 as i32,
-            ),
+            2 => shapes::line_points(points[0].0, points[0].1, points[1].0, points[1].1),
             3 => shapes::quadratic_bezier_points(
-                points[0].0 as i32,
-                points[0].1 as i32,
-                points[1].0 as i32,
-                points[1].1 as i32,
-                points[2].0 as i32,
-                points[2].1 as i32,
+                points[0].0,
+                points[0].1,
+                points[1].0,
+                points[1].1,
+                points[2].0,
+                points[2].1,
             ),
-            4 => shapes::cubic_bezier_points(
-                (points[0].0 as i32, points[0].1 as i32),
-                (points[1].0 as i32, points[1].1 as i32),
-                (points[2].0 as i32, points[2].1 as i32),
-                (points[3].0 as i32, points[3].1 as i32),
-            ),
-            _ => shapes::catmull_rom_points(
-                &points
-                    .iter()
-                    .map(|&(x, y)| (x as i32, y as i32))
-                    .collect::<Vec<_>>(),
-            ),
+            4 => shapes::cubic_bezier_points(points[0], points[1], points[2], points[3]),
+            _ => shapes::catmull_rom_points(points),
         };
         Ok(self.stamp_points(&raster, cell, brush.size()))
     }
@@ -1448,9 +1460,7 @@ impl Canvas {
             });
         }
         Ok(())
-    }
-
-    /// Render this canvas at `SCALE` with nearest-neighbor scaling.
+    }    /// Render this canvas at `SCALE` with nearest-neighbor scaling.
     ///
     /// Same bytes as [`CanvasFrame::encode_png_8x`]; kept for tests, since
     /// every production export encodes a [`CanvasFrame`] snapshot.
@@ -1679,6 +1689,140 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn geometry_clips_signed_coordinates_and_overflow_to_the_edges() {
+        // A rect over the top-left corner keeps its 2x2 on-canvas part.
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint_rect(-2, -2, 1, 1, "纯黑", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(
+            cells_with(&canvas, black()),
+            HashSet::from([(0, 0), (1, 0), (0, 1), (1, 1)])
+        );
+        // A line crossing the canvas from far left clips to the visible span.
+        let mut line = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        line.paint_line(-3, 0, 6, 0, "纯黑", BrushSize::One).unwrap();
+        assert_eq!(
+            cells_with(&line, black()),
+            HashSet::from([(0, 0), (1, 0), (2, 0), (3, 0)])
+        );
+        // Bottom-right overflow: the 3x3 diamond is a plus shape, so only its
+        // top tip and left arm survive the 4x4 corner.
+        let mut diamond = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        diamond
+            .paint_diamond(2, 2, 3, 3, "纯黑", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(
+            cells_with(&diamond, black()),
+            HashSet::from([(3, 2), (2, 3), (3, 3)])
+        );
+        // Circle, ellipse, triangle and curve over the edges keep exactly
+        // their on-canvas cells and hug the edges.
+        let mut circle = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        circle
+            .paint_circle(-2, 1, 5, "纯黑", true, BrushSize::One)
+            .unwrap();
+        let disk = cells_with(&circle, black());
+        let expected: HashSet<(u32, u32)> = shapes::circle_fill_points(-2, 1, 5)
+            .into_iter()
+            .filter(|&(x, y)| (0..8).contains(&x) && (0..8).contains(&y))
+            .map(|(x, y)| (x as u32, y as u32))
+            .collect();
+        assert_eq!(disk, expected);
+        assert!(disk.contains(&(0, 3)), "disk must hug the left edge");
+        assert!(
+            shapes::circle_fill_points(-2, 1, 5)
+                .iter()
+                .any(|&(x, _)| x < 0),
+            "fixture should actually stick out"
+        );
+
+        let mut ellipse = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        ellipse
+            .paint_ellipse(5, 5, 6, 4, "纯黑", true, BrushSize::One)
+            .unwrap();
+        let oval = cells_with(&ellipse, black());
+        let expected: HashSet<(u32, u32)> = shapes::ellipse_fill_points(5, 5, 6, 4)
+            .into_iter()
+            .filter(|&(x, y)| (0..8).contains(&x) && (0..8).contains(&y))
+            .map(|(x, y)| (x as u32, y as u32))
+            .collect();
+        assert_eq!(oval, expected);
+        assert!(oval.contains(&(7, 6)), "oval must hug the right edge");
+
+        let mut triangle = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        triangle
+            .paint_triangle(-2, -2, 3, -1, 1, 4, "纯黑", true, BrushSize::One)
+            .unwrap();
+        let tri = cells_with(&triangle, black());
+        let expected: HashSet<(u32, u32)> = shapes::triangle_fill_points(-2, -2, 3, -1, 1, 4)
+            .into_iter()
+            .filter(|&(x, y)| (0..8).contains(&x) && (0..8).contains(&y))
+            .map(|(x, y)| (x as u32, y as u32))
+            .collect();
+        assert_eq!(tri, expected);
+        assert!(!tri.is_empty());
+
+        let mut curve = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        let written = curve
+            .paint_curve(&[(-3, 4), (2, 2), (10, 4)], "纯黑", BrushSize::One)
+            .unwrap();
+        assert!(written > 0, "the visible arc must paint");
+        assert_eq!(curve.undo_len(), 1);
+    }
+
+    #[test]
+    fn geometry_out_of_range_coordinates_reject_the_whole_op() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes().to_vec();
+        let before_undo = canvas.undo_len();
+        let errors = [
+            canvas
+                .paint_line(-129, 0, 3, 3, "纯黑", BrushSize::One)
+                .unwrap_err(),
+            canvas
+                .paint_rect(0, 257, 3, 3, "纯黑", true, BrushSize::One)
+                .unwrap_err(),
+            canvas
+                .paint_triangle(0, 0, 300, 0, 1, 3, "纯黑", true, BrushSize::One)
+                .unwrap_err(),
+            canvas
+                .paint_circle(-300, 0, 4, "纯黑", true, BrushSize::One)
+                .unwrap_err(),
+            canvas
+                .paint_ellipse(0, 300, 4, 4, "纯黑", true, BrushSize::One)
+                .unwrap_err(),
+            canvas
+                .paint_diamond(0, -200, 4, 4, "纯黑", true, BrushSize::One)
+                .unwrap_err(),
+            canvas
+                .paint_curve(&[(0, 0), (2, 400)], "纯黑", BrushSize::One)
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert!(
+                matches!(&err, CanvasError::CoordinateOutOfRange { .. }),
+                "{err:?}"
+            );
+            let message = err.to_string();
+            assert!(message.contains("-128"), "{message}");
+            assert!(message.contains("256"), "{message}");
+        }
+        // The rejected calls changed nothing at all.
+        assert_eq!(canvas.codes(), before.as_slice());
+        assert_eq!(canvas.undo_len(), before_undo);
+        // The interval bounds themselves are legal.
+        assert!(
+            canvas
+                .paint_line(-128, 256, 0, 0, "纯黑", BrushSize::One)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -2581,10 +2725,17 @@ mod tests {
             .paint_curve(&[(0, 0)], "纯黑", BrushSize::One)
             .unwrap_err();
         assert!(matches!(err, CanvasError::InvalidOp { .. }));
-        let err = canvas
+        // A path point past the right edge but inside the coordinate range
+        // clips to the visible row instead of failing.
+        let mut clipped = Canvas::new(16, 16, PaletteMode::Colors24).unwrap();
+        let written = clipped
             .paint_curve(&[(0, 0), (99, 0)], "纯黑", BrushSize::One)
-            .unwrap_err();
-        assert!(matches!(err, CanvasError::OutOfBounds { .. }));
+            .unwrap();
+        assert_eq!(written, 16);
+        assert_eq!(
+            cells_with(&clipped, black()),
+            (0..16u32).map(|x| (x, 0)).collect()
+        );
     }
 
     #[test]
@@ -3233,16 +3384,16 @@ mod tests {
 
     #[test]
     fn geometry_errors_outrank_unknown_color_on_shapes() {
-        // Geometry is validated before the color, so an out-of-bounds anchor or
-        // a zero size still reports the geometry problem even when the color is
-        // also invalid.
+        // Geometry is validated before the color, so an out-of-range coordinate
+        // or a zero size still reports the geometry problem even when the color
+        // is also invalid.
         let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
-        let anchor = canvas
-            .paint_circle(4, 0, MAX_AXIS, "彩虹", true, BrushSize::One)
+        let coordinate = canvas
+            .paint_circle(400, 0, MAX_AXIS, "彩虹", true, BrushSize::One)
             .unwrap_err();
         assert!(matches!(
-            anchor,
-            CanvasError::OutOfBounds { x: 4, y: 0, .. }
+            coordinate,
+            CanvasError::CoordinateOutOfRange { x: 400, y: 0 }
         ));
         let diameter = canvas
             .paint_circle(0, 0, 0, "彩虹", true, BrushSize::One)
@@ -3261,11 +3412,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(too_short, CanvasError::InvalidOp { .. }));
         let waypoint = canvas
-            .paint_curve(&[(0, 0), (4, 0)], "彩虹", BrushSize::One)
+            .paint_curve(&[(0, 0), (4, 300)], "彩虹", BrushSize::One)
             .unwrap_err();
         assert!(matches!(
             waypoint,
-            CanvasError::OutOfBounds { x: 4, y: 0, .. }
+            CanvasError::CoordinateOutOfRange { x: 4, y: 300 }
         ));
         assert_eq!(canvas.undo_len(), 0);
     }
@@ -3454,7 +3605,7 @@ mod tests {
 
     /// Paint a line with brush 1 and assert it is a thin connected path:
     /// exact cell count, 8-connected, and no two cells sharing a major coordinate.
-    fn assert_line_paints_thin(canvas_size: u32, x0: u32, y0: u32, x1: u32, y1: u32) {
+    fn assert_line_paints_thin(canvas_size: u32, x0: i32, y0: i32, x1: i32, y1: i32) {
         let mut canvas = Canvas::new(canvas_size, canvas_size, PaletteMode::Colors24).unwrap();
         let written = canvas
             .paint_line(x0, y0, x1, y1, "纯黑", BrushSize::One)
@@ -3468,7 +3619,9 @@ mod tests {
             "line {x0},{y0}->{x1},{y1} painted extra cells"
         );
         assert_eq!(cells.len(), written);
-        assert!(cells.contains(&(x0, y0)) && cells.contains(&(x1, y1)));
+        assert!(
+            cells.contains(&(x0 as u32, y0 as u32)) && cells.contains(&(x1 as u32, y1 as u32))
+        );
         assert!(
             is_8_connected_region(&cells),
             "line {x0},{y0}->{x1},{y1} has a gap: {cells:?}"
@@ -3652,16 +3805,19 @@ mod tests {
     }
 
     #[test]
-    fn circle_anchor_out_of_bounds_errors_and_overflow_clips() {
+    fn circle_and_ellipse_off_canvas_anchors_clip_and_zero_sizes_error() {
+        // An anchor just off the canvas is a legal bounded coordinate: the
+        // footprint clips and a fully clipped call writes nothing and records
+        // no undo step.
         let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
-        let err = canvas
+        let circle = canvas
             .paint_circle(8, 0, 4, "纯黑", true, BrushSize::One)
-            .unwrap_err();
-        assert!(matches!(err, CanvasError::OutOfBounds { x: 8, y: 0, .. }));
-        let err = canvas
+            .unwrap();
+        assert_eq!(circle, 0);
+        let ellipse = canvas
             .paint_ellipse(0, 8, 4, 4, "纯黑", true, BrushSize::One)
-            .unwrap_err();
-        assert!(matches!(err, CanvasError::OutOfBounds { x: 0, y: 8, .. }));
+            .unwrap();
+        assert_eq!(ellipse, 0);
         assert_eq!(canvas.undo_len(), 0);
         assert!(
             rgbs(&canvas)
@@ -3929,7 +4085,7 @@ mod tests {
 
     #[test]
     fn curves_paint_contiguous_paths() {
-        let cases: [&[(u32, u32)]; 3] = [
+        let cases: [&[(i32, i32)]; 3] = [
             &[(1, 12), (8, 1), (15, 12)],
             &[(1, 15), (1, 1), (15, 1), (15, 15)],
             &[(1, 8), (5, 1), (11, 15), (15, 8), (12, 2)],
@@ -3938,11 +4094,13 @@ mod tests {
             let mut canvas = Canvas::new(16, 16, PaletteMode::Colors24).unwrap();
             canvas.paint_curve(points, "纯黑", BrushSize::One).unwrap();
             let cells = cells_with(&canvas, black());
-            assert!(cells.contains(&points[0]), "curve missing start");
-            assert!(
-                cells.contains(&points[points.len() - 1]),
-                "curve missing end"
+            let start = (points[0].0 as u32, points[0].1 as u32);
+            let end = (
+                points[points.len() - 1].0 as u32,
+                points[points.len() - 1].1 as u32,
             );
+            assert!(cells.contains(&start), "curve missing start");
+            assert!(cells.contains(&end), "curve missing end");
             assert!(
                 is_8_connected_region(&cells),
                 "curve {points:?} has a gap ({ } cells)",

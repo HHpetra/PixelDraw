@@ -597,7 +597,7 @@ fn apply_draw_op(
 /// op, sharing [`MAX_CURVE_POINTS`]. The "at least 2 points" rejection stays in
 /// `Canvas::paint_curve` and reports through the same `CanvasError::InvalidOp`
 /// tool-error path.
-fn curve_path(points: &[[u32; 2]]) -> Result<Vec<(u32, u32)>, String> {
+fn curve_path(points: &[[i32; 2]]) -> Result<Vec<(i32, i32)>, String> {
     if points.len() > MAX_CURVE_POINTS {
         return Err(format!(
             "曲线最多允许 {MAX_CURVE_POINTS} 个路径点，当前 {} 个。",
@@ -1138,7 +1138,7 @@ mod tests {
             .draw_batch(Parameters(DrawBatchRequest {
                 preview: None,
                 ops: vec![DrawOp::Ellipse(DrawEllipseRequest {
-                    x: 16,
+                    x: 300,
                     y: 0,
                     width: 4,
                     height: 4,
@@ -1563,7 +1563,7 @@ mod tests {
         let server = PixelDraw::new(dir.path().to_path_buf());
         let blank = response_png(&create(&server).await);
 
-        let points: Vec<[u32; 2]> = (0..MAX_CURVE_POINTS)
+        let points: Vec<[i32; 2]> = (0..MAX_CURVE_POINTS)
             .map(|i| if i % 2 == 0 { [0, 0] } else { [1, 1] })
             .collect();
         let drawn = server

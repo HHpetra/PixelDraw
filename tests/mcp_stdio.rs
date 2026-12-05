@@ -1180,8 +1180,8 @@ fn stdio_circle_and_ellipse_use_diameter() {
         json!({"x":0,"y":0,"color":"H7","fill":true}),
         json!({"x":0,"y":0,"diameter":-1,"color":"H7","fill":true}),
         json!({"x":0,"y":0,"diameter":0,"color":"H7","fill":true}),
-        json!({"x":8,"y":0,"diameter":4,"color":"H7","fill":true}),
-        json!({"x":0,"y":-1,"diameter":4,"color":"H7","fill":true}),
+        json!({"x":300,"y":0,"diameter":4,"color":"H7","fill":true}),
+        json!({"x":0,"y":-200,"diameter":4,"color":"H7","fill":true}),
     ] {
         let response = process.exchange(id, "tools/call", one_op("circle", arguments.clone()));
         assert!(tool_failed(&response), "{arguments} -> {response}");

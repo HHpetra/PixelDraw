@@ -123,15 +123,15 @@ pub(crate) struct DrawPixelsRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawLineRequest {
-    /// 起点 X，必须在图纸范围内
-    pub(crate) x0: u32,
-    /// 起点 Y
-    pub(crate) y0: u32,
-    /// 终点 X
-    pub(crate) x1: u32,
-    /// 终点 Y
-    pub(crate) y1: u32,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
+    /// 起点 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝
+    pub(crate) x0: i32,
+    /// 起点 Y。同 x0 的范围与裁剪规则
+    pub(crate) y0: i32,
+    /// 终点 X。同 x0 的范围与裁剪规则
+    pub(crate) x1: i32,
+    /// 终点 Y。同 x0 的范围与裁剪规则
+    pub(crate) y1: i32,
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
     /// 线宽笔刷：1、2、4 或 8，默认 1。按画笔大小加粗，不要求网格对齐。
     #[serde(default)]
@@ -142,15 +142,15 @@ pub(crate) struct DrawLineRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawRectRequest {
-    /// 对角起点 X（可大于 x1，自动归一化）
-    pub(crate) x0: u32,
-    /// 对角起点 Y
-    pub(crate) y0: u32,
-    /// 对角终点 X
-    pub(crate) x1: u32,
-    /// 对角终点 Y
-    pub(crate) y1: u32,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
+    /// 对角起点 X（可大于 x1，自动归一化）。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    pub(crate) x0: i32,
+    /// 对角起点 Y。同 x0 的范围与裁剪规则
+    pub(crate) y0: i32,
+    /// 对角终点 X。同 x0 的范围与裁剪规则
+    pub(crate) x1: i32,
+    /// 对角终点 Y。同 x0 的范围与裁剪规则
+    pub(crate) y1: i32,
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
     /// true 为填充，false 为描边
     pub(crate) fill: bool,
@@ -163,19 +163,19 @@ pub(crate) struct DrawRectRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawTriangleRequest {
-    /// 顶点 A 的 X，必须在图纸内
-    pub(crate) x0: u32,
-    /// 顶点 A 的 Y
-    pub(crate) y0: u32,
-    /// 顶点 B 的 X
-    pub(crate) x1: u32,
-    /// 顶点 B 的 Y
-    pub(crate) y1: u32,
-    /// 顶点 C 的 X
-    pub(crate) x2: u32,
-    /// 顶点 C 的 Y
-    pub(crate) y2: u32,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
+    /// 顶点 A 的 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    pub(crate) x0: i32,
+    /// 顶点 A 的 Y。同 x0 的范围与裁剪规则
+    pub(crate) y0: i32,
+    /// 顶点 B 的 X。同 x0 的范围与裁剪规则
+    pub(crate) x1: i32,
+    /// 顶点 B 的 Y。同 x0 的范围与裁剪规则
+    pub(crate) y1: i32,
+    /// 顶点 C 的 X。同 x0 的范围与裁剪规则
+    pub(crate) x2: i32,
+    /// 顶点 C 的 Y。同 x0 的范围与裁剪规则
+    pub(crate) y2: i32,
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
     /// true 为填充，false 为描边
     pub(crate) fill: bool,
@@ -188,14 +188,14 @@ pub(crate) struct DrawTriangleRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawCircleRequest {
-    /// 占据方形的左上角 X，必须在图纸内；右侧超出部分裁剪
-    pub(crate) x: u32,
-    /// 占据方形的左上角 Y，必须在图纸内；下方超出部分裁剪
-    pub(crate) y: u32,
+    /// 占据方形的左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    pub(crate) x: i32,
+    /// 占据方形的左上角 Y。同 x 的范围与裁剪规则
+    pub(crate) y: i32,
     /// 直径（格子数），必须 ≥ 1；超过 512 按 512。圆占据 diameter×diameter 格
     #[schemars(range(min = 1))]
     pub(crate) diameter: u32,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
     /// true 为填充，false 为该填充的 1 格轮廓
     pub(crate) fill: bool,
@@ -208,17 +208,17 @@ pub(crate) struct DrawCircleRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawEllipseRequest {
-    /// 占据矩形的左上角 X，必须在图纸内；右侧超出部分裁剪
-    pub(crate) x: u32,
-    /// 占据矩形的左上角 Y，必须在图纸内；下方超出部分裁剪
-    pub(crate) y: u32,
+    /// 占据矩形的左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    pub(crate) x: i32,
+    /// 占据矩形的左上角 Y。同 x 的范围与裁剪规则
+    pub(crate) y: i32,
     /// 宽度（格子数），必须 ≥ 1；超过 512 按 512
     #[schemars(range(min = 1))]
     pub(crate) width: u32,
     /// 高度（格子数），必须 ≥ 1；超过 512 按 512。宽高相等时与同直径的圆逐格相同
     #[schemars(range(min = 1))]
     pub(crate) height: u32,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
     /// true 为填充，false 为该填充的 1 格轮廓
     pub(crate) fill: bool,
@@ -238,9 +238,9 @@ pub(crate) struct DrawEllipseRequest {
 #[derive(Debug, Clone, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawDiamondRequest {
-    /// 外接矩形左上角 X。与 circle/ellipse 一样按左上角锚定；足迹越出画布的部分裁剪
+    /// 外接矩形左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
     pub(crate) x: i32,
-    /// 外接矩形左上角 Y。越出画布的部分裁剪
+    /// 外接矩形左上角 Y。同 x 的范围与裁剪规则
     pub(crate) y: i32,
     /// 外接矩形宽度（格子数），必须 ≥ 1；超过 512 按 512。奇数与偶数宽高的填充都严格左右、上下对称
     #[schemars(range(min = 1))]
@@ -368,14 +368,15 @@ impl<'de> Deserialize<'de> for DrawDiamondRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawCurveRequest {
-    /// 路径点列表，每项为 [x, y]，至少 2 个点、最多 1024 个点，且都必须在图纸内。
+    /// 路径点列表，每项为 [x, y]，至少 2 个点、最多 1024 个点。
     /// 2 点画直线；3 点为二次贝塞尔（中点为控制点）；4 点为三次贝塞尔（中间两点为控制点）；5 点及以上为过点平滑样条（Catmull-Rom，曲线经过每个点）。
+    /// 每个路径点都是有界有符号坐标：范围内的负坐标与右下越界自动裁剪出贴边曲线，范围外整次拒绝。
     // `minItems` 2 mirrors `Canvas::paint_curve`'s "at least 2 path points"
     // rejection and `maxItems` reads `MAX_CURVE_POINTS` directly, so neither
     // bound can drift from the runtime limit (locked in `mod tests`).
     #[schemars(extend("minItems" = 2, "maxItems" = MAX_CURVE_POINTS))]
-    pub(crate) points: Vec<[u32; 2]>,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
+    pub(crate) points: Vec<[i32; 2]>,
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
     /// 线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 draw_pixels 一致），坐标不必对齐网格。
     #[serde(default)]
