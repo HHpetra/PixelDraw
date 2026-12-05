@@ -35,6 +35,15 @@ pub(crate) const MAX_SPRITES: usize = 64;
 /// and a `symmetry` inside one is depth 2; a third level rejects the batch in
 /// the pre-execution pass.
 pub(crate) const MAX_SYMMETRY_DEPTH: usize = 2;
+/// Upper bound on one `match_colors` `colors` list (published as `maxItems`,
+/// checked again at runtime).
+pub(crate) const MAX_MATCH_COLORS: usize = 64;
+/// `match_colors` `top_k` bounds and default: how many nearest candidates one
+/// input color answers with (published as `minimum` / `maximum`, checked again
+/// at runtime).
+pub(crate) const MIN_MATCH_TOP_K: u32 = 1;
+pub(crate) const MAX_MATCH_TOP_K: u32 = 10;
+pub(crate) const DEFAULT_MATCH_TOP_K: usize = 3;
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -150,6 +159,27 @@ pub(crate) struct ListColorsRequest {
         extend("enum" = ["A", "B", "C", "D", "E", "F", "G", "H", "M"])
     )]
     pub(crate) series: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MatchColorsRequest {
+    /// 目标色列表：1 到 64 个十六进制色值，每个形如 `#FF8800` 或 `ff8800`（可带 `#`、忽略首尾空白、6 位 ASCII 十六进制、大小写混写）；拒绝 3 位简写、8 位含透明度、非法字符与空字符串，多个非法项一次聚合报错（带 1 基序号与原值，最多列前 10 条）
+    // `minItems` / `maxItems` read the shared cap so the schema cannot drift
+    // from the runtime check in `server.rs` (locked in `mod tests`).
+    #[schemars(extend("minItems" = 1, "maxItems" = MAX_MATCH_COLORS))]
+    pub(crate) colors: Vec<String>,
+    /// 匹配色表：`24`、`144` 或 `221`，默认 `221`。未创建图纸时生效；已有图纸时忽略此参数，按画布锁定的色表匹配并在首行注明。
+    #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["24", "144", "221"]))]
+    pub(crate) palette: Option<String>,
+    /// 每个输入色返回的候选数：1 到 10，默认 3；大于色表长度时截断为色表长度。
+    #[serde(default)]
+    #[schemars(
+        with = "u32",
+        range(min = MIN_MATCH_TOP_K, max = MAX_MATCH_TOP_K)
+    )]
+    pub(crate) top_k: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]

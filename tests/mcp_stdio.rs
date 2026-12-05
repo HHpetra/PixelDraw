@@ -174,6 +174,7 @@ fn stdio_draws_and_saves_outside_the_working_directory() {
             "create_canvas",
             "draw_batch",
             "list_colors",
+            "match_colors",
             "save_image",
             "undo"
         ]
@@ -2438,15 +2439,15 @@ fn has_chinese(text: &str) -> bool {
     text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
 }
 
-/// #56 (T1): the tool surface collapses to the five foundation tools.
-/// `tools/list` returns exactly `list_colors` / `create_canvas` / `draw_batch` /
-/// `undo` / `save_image` with strict request bodies that carry only their
-/// documented fields (no retired single-stroke request shape is published as a
-/// top-level tool schema any more), and every removed tool name answers exactly
-/// like a tool that never existed — never a parameter error and never the old
-/// route's result, even when called with that tool's complete, legal arguments.
+/// #56 (T1) / #55 / #73 (T1): the tool surface is exactly the six tools —
+/// `list_colors` / `match_colors` / `create_canvas` / `draw_batch` / `undo` /
+/// `save_image` — with strict request bodies that carry only their documented
+/// fields (no retired single-stroke request shape is published as a top-level
+/// tool schema any more), and every removed tool name answers exactly like a
+/// tool that never existed — never a parameter error and never the old route's
+/// result, even when called with that tool's complete, legal arguments.
 #[test]
-fn stdio_tool_surface_is_exactly_the_five_foundation_tools() {
+fn stdio_tool_surface_is_exactly_the_six_tools() {
     let output = tempfile::tempdir().expect("output directory");
     let mut process = handshake(output.path());
     let listed = process.request(2, "tools/list", json!({}));
@@ -2464,15 +2465,16 @@ fn stdio_tool_surface_is_exactly_the_five_foundation_tools() {
             "create_canvas",
             "draw_batch",
             "list_colors",
+            "match_colors",
             "save_image",
             "undo"
         ],
         "{listed}"
     );
 
-    // The five request bodies stay strict and publish exactly their documented
+    // The six request bodies stay strict and publish exactly their documented
     // fields — the single-stroke shapes live only inside `draw_batch` ops.
-    let expected_fields: [(&str, &[&str]); 5] = [
+    let expected_fields: [(&str, &[&str]); 6] = [
         (
             "create_canvas",
             &[
@@ -2487,6 +2489,7 @@ fn stdio_tool_surface_is_exactly_the_five_foundation_tools() {
             ],
         ),
         ("list_colors", &["palette", "series"]),
+        ("match_colors", &["colors", "palette", "top_k"]),
         ("draw_batch", &["ops", "preview", "sprites"]),
         ("undo", &["steps"]),
         ("save_image", &["filename", "output", "return_preview"]),
@@ -3727,11 +3730,11 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
     }
 }
 
-/// #56 (T1): the server instructions, the five tool descriptions and the
-/// create_canvas guidance text describe only the kept capabilities — no
-/// retired tool, no retired op type and no single-stroke tool is named any
-/// more — and the `draw_batch` description still steers one call per multiple
-/// strokes.
+/// #56 (T1) / #55 / #73 (T1): the server instructions, the six tool
+/// descriptions and the `create_canvas` guidance text describe only the kept
+/// capabilities — no retired tool, no retired op type and no single-stroke
+/// tool is named any more — and the `draw_batch` description still steers one
+/// call per multiple strokes.
 #[test]
 fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
     let output = tempfile::tempdir().expect("output directory");
@@ -3761,6 +3764,7 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
     for name in [
         "create_canvas",
         "list_colors",
+        "match_colors",
         "draw_batch",
         "undo",
         "save_image",
@@ -3914,10 +3918,11 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     assert_eq!(seen, expected);
 }
 
-/// #41 / #56: the JSON Schemas on the wire carry machine-readable bounds — the
-/// `palette` enum, the 1..=128 canvas sides, the >= 1 diameter and ellipse
-/// sides (without the wrong 128 bound), the `brush` enum, `points` / `ops`
-/// length bounds and `steps >= 1` — on the five tools and inside the
+/// #41 / #56 / #55 / #73 (T1): the JSON Schemas on the wire carry
+/// machine-readable bounds — the `palette` enum, the 1..=128 canvas sides, the
+/// diameter and ellipse sides of at least 1 (without the wrong 128 bound), the
+/// `brush` enum, `points` / `ops` length bounds, `steps >= 1` and `match_colors`'
+/// `colors` 1..=64 / `top_k` 1..=10 — on the six tools and inside the
 /// `draw_batch` op payloads alike, `additionalProperties: false` survives, and
 /// the constraints stay declarations only: the runtime still accepts exactly
 /// the inputs `PaletteMode::parse` has always accepted.
@@ -3927,7 +3932,7 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     let mut process = handshake(output.path());
     let listed = process.request(2, "tools/list", json!({}));
 
-    for name in ["create_canvas", "list_colors"] {
+    for name in ["create_canvas", "list_colors", "match_colors"] {
         let input = &tool(&listed, name)["inputSchema"];
         let palette = resolve(input, &input["properties"]["palette"]);
         assert_eq!(
@@ -3953,6 +3958,30 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
         "{series}"
     );
     assert_eq!(list_colors["additionalProperties"], false, "{list_colors}");
+
+    // #55 / #73 (T1): `match_colors` publishes the machine-readable bounds of
+    // the perceptual match — `colors` 1..=64 items, `top_k` 1..=10 — with a
+    // Chinese description on every field and a strict request body.
+    let match_colors = &tool(&listed, "match_colors")["inputSchema"];
+    let colors = resolve(match_colors, &match_colors["properties"]["colors"]);
+    assert_eq!(colors["type"], "array", "{colors}");
+    assert_eq!(colors["minItems"], 1, "{colors}");
+    assert_eq!(colors["maxItems"], 64, "{colors}");
+    let top_k = resolve(match_colors, &match_colors["properties"]["top_k"]);
+    assert_eq!(top_k["type"], "integer", "{top_k}");
+    assert_eq!(top_k["minimum"], 1, "{top_k}");
+    assert_eq!(top_k["maximum"], 10, "{top_k}");
+    for field in ["colors", "palette", "top_k"] {
+        let schema = &match_colors["properties"][field];
+        assert!(
+            has_chinese(schema["description"].as_str().unwrap_or_default()),
+            "{field}: {schema}"
+        );
+    }
+    assert_eq!(
+        match_colors["additionalProperties"], false,
+        "{match_colors}"
+    );
 
     let create = &tool(&listed, "create_canvas")["inputSchema"];
     for name in ["width", "height"] {
@@ -4344,10 +4373,10 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert!(text.contains("色表参数无效"), "{text}");
 }
 
-/// #41 / #56: the five foundation tools carry standard MCP Tool Annotations:
-/// `list_colors` is the read-only tool, `create_canvas` / `undo` are
-/// destructive, `draw_batch` is non-idempotent, and only `save_image` reaches
-/// outside the canvas.
+/// #41 / #56 / #55 / #73 (T1): the six tools carry standard MCP Tool
+/// Annotations — `list_colors` / `match_colors` are the read-only tools,
+/// `create_canvas` / `undo` are destructive, `draw_batch` is non-idempotent,
+/// and only `save_image` reaches outside the canvas.
 #[test]
 fn stdio_every_tool_declares_standard_mcp_annotations() {
     let output = tempfile::tempdir().expect("output directory");
@@ -4355,9 +4384,10 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
     let listed = process.request(2, "tools/list", json!({}));
 
     // name, title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint
-    let expected: [(&str, &str, bool, bool, bool, bool); 5] = [
+    let expected: [(&str, &str, bool, bool, bool, bool); 6] = [
         ("create_canvas", "新建像素图纸", false, true, false, false),
         ("list_colors", "查询色表", true, false, true, false),
+        ("match_colors", "感知配色匹配", true, false, true, false),
         ("draw_batch", "批量有序绘制", false, false, false, false),
         ("undo", "撤回绘制步骤", false, true, false, false),
         ("save_image", "导出 PNG 图像", false, false, false, true),
@@ -4384,7 +4414,7 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
     read_only.sort_unstable();
-    assert_eq!(read_only, ["list_colors"], "{read_only:?}");
+    assert_eq!(read_only, ["list_colors", "match_colors"], "{read_only:?}");
     let open_world: Vec<_> = tools
         .iter()
         .filter(|tool| tool["annotations"]["openWorldHint"] == true)
@@ -4404,7 +4434,11 @@ fn stdio_every_tool_declares_standard_mcp_annotations() {
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
     idempotent.sort_unstable();
-    assert_eq!(idempotent, ["list_colors"], "{idempotent:?}");
+    assert_eq!(
+        idempotent,
+        ["list_colors", "match_colors"],
+        "{idempotent:?}"
+    );
 }
 
 /// A typo'd or retired parameter must fail the whole five-tool call with an
@@ -4442,6 +4476,11 @@ fn stdio_tool_requests_reject_unknown_fields_without_touching_the_canvas() {
             "bg_color",
         ),
         ("list_colors", json!({"format":"hex"}), "format"),
+        (
+            "match_colors",
+            json!({"colors":["#FF8800"],"tolerance":1}),
+            "tolerance",
+        ),
         ("draw_batch", json!({"ops":[],"format":"png"}), "format"),
         ("undo", json!({"count":1}), "count"),
         (
@@ -6434,4 +6473,189 @@ fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive()
             "{out_of_scope} promised in: {copy}"
         );
     }
+}
+
+/// #55 / #73 (T1), highest seam: `match_colors` runs end to end over the
+/// protocol layer — before any canvas it matches inside the requested `palette`
+/// and normalizes each input color to an uppercase `#RRGGBB`, a created canvas
+/// locks the answer to its palette (an explicit `palette` is ignored and the
+/// first line says so), `top_k` picks the candidate count, and a repeated call
+/// answers byte-identically.
+#[test]
+fn stdio_match_colors_matches_the_locked_palette_end_to_end() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    let matched = process.request(
+        2,
+        "tools/call",
+        json!({"name":"match_colors","arguments":{
+            "colors":["#FEFFFF"," #fF8800 "],
+            "palette":"24",
+            "top_k":2
+        }}),
+    );
+    assert!(!tool_failed(&matched), "{matched}");
+    assert_eq!(
+        matched["content"][0]["text"].as_str().unwrap(),
+        "24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+         #FEFFFF -> 雪白 H2 #FEFFFF (Δ=0.000) | 米粉 E16 #FFF3EB (Δ=0.033)\n\
+         #FF8800 -> 橙黄 A7 #FE8B4C (Δ=0.035) | 橘黄 A6 #FEAC4C (Δ=0.079)"
+    );
+    let again = process.request(
+        3,
+        "tools/call",
+        json!({"name":"match_colors","arguments":{
+            "colors":["#FEFFFF"," #fF8800 "],
+            "palette":"24",
+            "top_k":2
+        }}),
+    );
+    assert_eq!(
+        serde_json::to_string(&again["result"]).unwrap(),
+        serde_json::to_string(&matched["result"]).unwrap(),
+        "a repeated call must answer byte-identically"
+    );
+
+    // With a canvas the answer is locked to its palette — 纯白 H1 is 221-only,
+    // so it can never appear inside the locked 24 table.
+    let created = process.request(
+        4,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24","preview":"pixel"}}),
+    );
+    assert!(!tool_failed(&created), "{created}");
+    let locked = process.request(
+        5,
+        "tools/call",
+        json!({"name":"match_colors","arguments":{"colors":["#FDFBFF"],"palette":"221","top_k":3}}),
+    );
+    assert!(!tool_failed(&locked), "{locked}");
+    let text = locked["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        text,
+        "当前图纸已锁定 24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+         #FDFBFF -> 雪白 H2 #FEFFFF (Δ=0.010) | 米粉 E16 #FFF3EB (Δ=0.027) | 肉粉 E11 #FCDDD2 (Δ=0.080)"
+    );
+    assert!(!text.contains("纯白 H1"), "{text}");
+
+    let short = process.request(
+        6,
+        "tools/call",
+        json!({"name":"match_colors","arguments":{"colors":["#FDFBFF"],"top_k":1}}),
+    );
+    assert_eq!(
+        short["content"][0]["text"].as_str().unwrap(),
+        "当前图纸已锁定 24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+         #FDFBFF -> 雪白 H2 #FEFFFF (Δ=0.010)"
+    );
+}
+
+/// #55 / #73 (T1), highest seam: every bad `match_colors` input rejects the
+/// whole call — `colors` outside 1..=64, `top_k` outside 1..=10 and the
+/// aggregated illegal-hex list with 1-based positions and raw values (capped at
+/// ten items) — while the call stays pure reading: the canvas, its locked
+/// palette and the undo history are exactly what they were.
+#[test]
+fn stdio_match_colors_rejects_bad_input_and_never_touches_the_canvas() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4,"palette":"24","preview":"pixel"}}),
+    );
+    let blank = tool_png(&created);
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[{"type":"pixels","pixels":"0 0 纯黑"}]}}),
+    );
+    let painted = tool_png(&drawn);
+
+    let mut id = 4u64;
+    let mut call = |arguments: Value| {
+        let response = process.exchange(
+            id,
+            "tools/call",
+            json!({"name":"match_colors","arguments":arguments}),
+        );
+        id += 1;
+        assert!(tool_failed(&response), "{response}");
+        failure_text(&response)
+    };
+
+    let empty = call(json!({"colors":[]}));
+    assert!(
+        empty.contains("colors") && empty.contains("不能为空"),
+        "{empty}"
+    );
+
+    let mut oversized = Vec::new();
+    oversized.extend(std::iter::repeat_n("#000000", 65));
+    let oversized = call(json!({"colors":oversized}));
+    assert!(
+        oversized.contains("64") && oversized.contains("65"),
+        "{oversized}"
+    );
+
+    for bad in [0, 11] {
+        let text = call(json!({"colors":["#000000"],"top_k":bad}));
+        assert!(
+            text.contains("top_k") && text.contains("1 到 10") && text.contains(&format!("{bad}")),
+            "top_k={bad}: {text}"
+        );
+    }
+
+    let aggregated = call(json!({"colors":["#FEFFFF","fff","#FF880011","red",""]}));
+    assert!(aggregated.contains("共 4 个非法色值"), "{aggregated}");
+    assert!(
+        aggregated.contains("第 2 项「fff」") && aggregated.contains("3 位简写"),
+        "{aggregated}"
+    );
+    assert!(
+        aggregated.contains("第 3 项「#FF880011」") && aggregated.contains("8 位"),
+        "{aggregated}"
+    );
+    assert!(
+        aggregated.contains("第 4 项「red」") && aggregated.contains("非法字符"),
+        "{aggregated}"
+    );
+    assert!(
+        aggregated.contains("第 5 项「」") && aggregated.contains("空字符串"),
+        "{aggregated}"
+    );
+
+    let mut many = vec!["#FEFFFF"];
+    many.extend(std::iter::repeat_n("zzz", 12));
+    let capped = call(json!({"colors":many}));
+    assert!(
+        capped.contains("共 12 个非法色值") && capped.contains("前 10"),
+        "{capped}"
+    );
+    assert!(capped.contains("第 2 项"), "{capped}");
+    assert!(capped.contains("第 11 项"), "{capped}");
+    assert!(!capped.contains("第 12 项"), "{capped}");
+
+    // Pure reading, on the success path and every rejection alike: the canvas
+    // is still the painted one and the history still holds exactly the one
+    // draw_batch step.
+    let matched = process.request(
+        id,
+        "tools/call",
+        json!({"name":"match_colors","arguments":{"colors":["#FEFFFF"],"top_k":1}}),
+    );
+    id += 1;
+    assert!(!tool_failed(&matched), "{matched}");
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"after-match","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(tool_png(&still), painted);
+    let undone = process.request(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(tool_png(&undone), blank);
+    let empty_undo = process.exchange(id + 1, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty_undo), "{empty_undo}");
 }
