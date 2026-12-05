@@ -1,7 +1,7 @@
 use rmcp::schemars;
 use serde::Deserialize;
 
-use crate::canvas::{MAX_SIZE, PixelUpdate};
+use crate::canvas::{COORD_MAX, COORD_MIN, MAX_SIZE, PixelUpdate};
 
 pub(crate) const MAX_PIXEL_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_STAMPS: usize = 65_536;
@@ -124,12 +124,16 @@ pub(crate) struct DrawPixelsRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawLineRequest {
     /// 起点 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) x0: i32,
     /// 起点 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) y0: i32,
     /// 终点 X。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) x1: i32,
     /// 终点 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) y1: i32,
     /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
@@ -143,12 +147,16 @@ pub(crate) struct DrawLineRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawRectRequest {
     /// 对角起点 X（可大于 x1，自动归一化）。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) x0: i32,
     /// 对角起点 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) y0: i32,
     /// 对角终点 X。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) x1: i32,
     /// 对角终点 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) y1: i32,
     /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
@@ -164,16 +172,22 @@ pub(crate) struct DrawRectRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawTriangleRequest {
     /// 顶点 A 的 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) x0: i32,
     /// 顶点 A 的 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) y0: i32,
     /// 顶点 B 的 X。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) x1: i32,
     /// 顶点 B 的 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) y1: i32,
     /// 顶点 C 的 X。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) x2: i32,
     /// 顶点 C 的 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) y2: i32,
     /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
@@ -189,8 +203,10 @@ pub(crate) struct DrawTriangleRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawCircleRequest {
     /// 占据方形的左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) x: i32,
     /// 占据方形的左上角 Y。同 x 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) y: i32,
     /// 直径（格子数），必须 ≥ 1；超过 512 按 512。圆占据 diameter×diameter 格
     #[schemars(range(min = 1))]
@@ -209,8 +225,10 @@ pub(crate) struct DrawCircleRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawEllipseRequest {
     /// 占据矩形的左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) x: i32,
     /// 占据矩形的左上角 Y。同 x 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) y: i32,
     /// 宽度（格子数），必须 ≥ 1；超过 512 按 512
     #[schemars(range(min = 1))]
@@ -239,8 +257,10 @@ pub(crate) struct DrawEllipseRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawDiamondRequest {
     /// 外接矩形左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) x: i32,
     /// 外接矩形左上角 Y。同 x 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) y: i32,
     /// 外接矩形宽度（格子数），必须 ≥ 1；超过 512 按 512。奇数与偶数宽高的填充都严格左右、上下对称
     #[schemars(range(min = 1))]
@@ -365,6 +385,15 @@ impl<'de> Deserialize<'de> for DrawDiamondRequest {
     }
 }
 
+/// Schema stand-in for one bounded signed coordinate, so the `points` items of
+/// `curve` publish the same `COORD_MIN..=COORD_MAX` range as the plain
+/// coordinate fields. Deserialization still uses plain `i32` pairs.
+#[allow(dead_code)] // Schema-only marker type: the field is never read.
+#[derive(schemars::JsonSchema)]
+pub(crate) struct BoundedCoord(
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))] i32,
+);
+
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawCurveRequest {
@@ -374,7 +403,10 @@ pub(crate) struct DrawCurveRequest {
     // `minItems` 2 mirrors `Canvas::paint_curve`'s "at least 2 path points"
     // rejection and `maxItems` reads `MAX_CURVE_POINTS` directly, so neither
     // bound can drift from the runtime limit (locked in `mod tests`).
-    #[schemars(extend("minItems" = 2, "maxItems" = MAX_CURVE_POINTS))]
+    #[schemars(
+        with = "Vec<[BoundedCoord; 2]>",
+        extend("minItems" = 2, "maxItems" = MAX_CURVE_POINTS)
+    )]
     pub(crate) points: Vec<[i32; 2]>,
     /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
@@ -1580,6 +1612,79 @@ mod tests {
                 .paint_curve(&[(0, 0), (1, 1)], "纯黑", BrushSize::One)
                 .is_ok()
         );
+    }
+
+    /// #59 (T4): the machine-readable JSON Schema bounds match the runtime
+    /// coordinate contract one-for-one — every geometry coordinate of the
+    /// seven primitives (curve path points included) declares the signed
+    /// `COORD_MIN..=COORD_MAX` range, the diamond sides declare `>= 1` with no
+    /// maximum (they clamp at 512 at runtime), and the diamond payload stays
+    /// strict (`additionalProperties: false` rejects the retired fields).
+    #[test]
+    fn geometry_coordinates_and_diamond_bounds_are_machine_readable() {
+        fn assert_coord_range(schema: &serde_json::Value, owner: &str, name: &str) {
+            let field = &schema["properties"][name];
+            assert_eq!(field["type"], "integer", "{owner}.{name}: {field}");
+            assert_eq!(field["minimum"], COORD_MIN, "{owner}.{name}: {field}");
+            assert_eq!(field["maximum"], COORD_MAX, "{owner}.{name}: {field}");
+        }
+        for (request, coords) in [
+            (
+                serde_json::to_value(schemars::schema_for!(DrawLineRequest)).unwrap(),
+                ["x0", "y0", "x1", "y1"].as_slice(),
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(DrawRectRequest)).unwrap(),
+                ["x0", "y0", "x1", "y1"].as_slice(),
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(DrawTriangleRequest)).unwrap(),
+                ["x0", "y0", "x1", "y1", "x2", "y2"].as_slice(),
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(DrawCircleRequest)).unwrap(),
+                ["x", "y"].as_slice(),
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(DrawEllipseRequest)).unwrap(),
+                ["x", "y"].as_slice(),
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(DrawDiamondRequest)).unwrap(),
+                ["x", "y"].as_slice(),
+            ),
+        ] {
+            for name in coords {
+                assert_coord_range(&request, "request", name);
+            }
+        }
+        // Curve path points are pairs of the same signed coordinates (the item
+        // schema is a `$ref` into the schema's `$defs`, so follow it).
+        let curve = serde_json::to_value(schemars::schema_for!(DrawCurveRequest)).unwrap();
+        let mut item = &curve["properties"]["points"]["items"]["items"];
+        while let Some(reference) = item.get("$ref").and_then(|r| r.as_str()) {
+            item = curve
+                .pointer(reference.trim_start_matches('#'))
+                .unwrap_or_else(|| panic!("unresolvable $ref {reference} in {curve}"));
+        }
+        assert_eq!(item["minimum"], COORD_MIN, "{item}");
+        assert_eq!(item["maximum"], COORD_MAX, "{item}");
+
+        // The diamond sides clamp at runtime, so they declare `>= 1` and no
+        // maximum, and the retired fields stay rejected by name.
+        let diamond = serde_json::to_value(schemars::schema_for!(DrawDiamondRequest)).unwrap();
+        for name in ["width", "height"] {
+            let field = &diamond["properties"][name];
+            assert_eq!(field["minimum"], 1, "{name}: {field}");
+            assert!(field.get("maximum").is_none(), "{name}: {field}");
+        }
+        assert_eq!(diamond["additionalProperties"], false, "{diamond}");
+        for retired in ["cx", "cy", "rx", "ry"] {
+            assert!(
+                diamond["properties"].get(retired).is_none(),
+                "{retired} in {diamond}"
+            );
+        }
     }
 
     /// #58 (T3): `create_canvas` publishes the optional initial `ops` (at least
