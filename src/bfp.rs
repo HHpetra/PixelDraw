@@ -1296,4 +1296,83 @@ mod tests {
             );
         }
     }
+
+    /// #79 (T2)：`canvas_sha256` 只看最终格子矩阵——同一矩阵配不同的
+    /// `background_color`、`codec` 或 `pack_slot` 下标得到完全相同的哈希，
+    /// 而空格与 H2 白豆得到不同哈希；输出恒为 64 位小写十六进制。
+    #[test]
+    fn canvas_sha256_ignores_background_codec_and_pack_slot_differences() {
+        let hash_of = |bytes: &[u8]| {
+            let decoded = decode_bfp(bytes).unwrap();
+            canvas_sha256(decoded.width, decoded.height, &decoded.cells).unwrap()
+        };
+
+        // 背景差异：无背景、两个不同背景色、背景即前景色（被完全覆盖）→ 同哈希。
+        let cell = BeadId {
+            pack_id: 1,
+            color_idx: 5,
+        };
+        let hashes: Vec<String> = [
+            None,
+            Some(BeadId {
+                pack_id: 2,
+                color_idx: 7,
+            }),
+            Some(BeadId {
+                pack_id: 2,
+                color_idx: 9,
+            }),
+            Some(cell),
+        ]
+        .into_iter()
+        .map(|background| hash_of(&encode_bfp(1, 1, &[cell], background).unwrap()))
+        .collect();
+        assert!(hashes.windows(2).all(|pair| pair[0] == pair[1]), "{hashes:?}");
+
+        // codec 差异：同一 4×1 同色矩阵，RLE 文件（FD 01）与 raw 文件 → 同哈希。
+        let rle: [u8; 17] = [
+            0x42, 0x46, 0x50, 0x31, 0x01, 0x05, 0x04, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01,
+            0x07, 0xFD, 0x01,
+        ];
+        let raw: [u8; 19] = [
+            0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x04, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01,
+            0x07, 0x01, 0x01, 0x01, 0x01,
+        ];
+        assert_eq!(hash_of(&rle), hash_of(&raw), "codec 不进 canvas_sha256");
+
+        // pack_slot 差异：pack_ids 中插入未使用的色包 2，色表项的 pack_slot
+        // 平移（1 → 2），矩阵完全相同 → 同哈希。
+        let slots_shifted: ([u8; 22], [u8; 24]) = (
+            [
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x02, 0x01, 0x00,
+                0x03, 0x00, 0x02, 0x00, 0x05, 0x01, 0x02, 0x01, 0x02,
+            ],
+            [
+                0x42, 0x46, 0x50, 0x31, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x03, 0x01, 0x00,
+                0x02, 0x00, 0x03, 0x00, 0x02, 0x00, 0x05, 0x02, 0x02, 0x01, 0x02,
+            ],
+        );
+        assert_eq!(
+            hash_of(&slots_shifted.0),
+            hash_of(&slots_shifted.1),
+            "pack_slot 不进 canvas_sha256"
+        );
+
+        // 空格与 H2 白豆是两件事：哈希不同；输出恒为 64 位小写十六进制。
+        let empty_hash = canvas_sha256(1, 1, &[BeadId::EMPTY]).unwrap();
+        let white_hash = canvas_sha256(1, 1, &[BeadId {
+            pack_id: 1,
+            color_idx: 185,
+        }])
+        .unwrap();
+        assert_ne!(empty_hash, white_hash);
+        for hash in [&empty_hash, &white_hash, &hashes[0]] {
+            assert_eq!(hash.len(), 64, "{hash}");
+            assert!(
+                hash.chars()
+                    .all(|digit| digit.is_ascii_digit() || ('a'..='f').contains(&digit)),
+                "{hash} 必须是小写十六进制"
+            );
+        }
+    }
 }
