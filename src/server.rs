@@ -467,6 +467,61 @@ fn clip_warned_op_name(op: &DrawOp) -> Option<&'static str> {
     }
 }
 
+/// Wire name of one `ops` step, for the aggregated pre-validation error lines.
+fn op_name(op: &DrawOp) -> &'static str {
+    match op {
+        DrawOp::Line(_) => "line",
+        DrawOp::Rect(_) => "rect",
+        DrawOp::Triangle(_) => "triangle",
+        DrawOp::Circle(_) => "circle",
+        DrawOp::Ellipse(_) => "ellipse",
+        DrawOp::Diamond(_) => "diamond",
+        DrawOp::Curve(_) => "curve",
+        DrawOp::FloodFill(_) => "flood_fill",
+        DrawOp::ReplaceColor(_) => "replace_color",
+        DrawOp::CopyRegion(_) => "copy_region",
+        DrawOp::Pixels(_) => "pixels",
+    }
+}
+
+/// Pre-validate every step of one `ops` batch before a single step executes.
+///
+/// A scratch clone of the canvas runs every op through the very same
+/// [`apply_draw_op`] the real pass uses, so the pre-validation rejects exactly
+/// the parameter errors the execution path would — coordinate ranges, colors,
+/// the brush enum, `curve` point counts, `flood_fill` seeds, `copy_region`
+/// addressing and source regions, `replace_color` exclusions and map
+/// conflicts, `pixels` syntax — with byte-identical reasons. The clone is
+/// thrown away untouched, so no legal step can leak into the real canvas.
+/// Every error of a step is parameter-driven and a step reports at most one —
+/// the execution path's own first error, keeping the single-step priority
+/// (geometry outranks an unknown color on the same shape). The result is in
+/// ascending step order because the ops are walked in order.
+fn prevalidate_ops(
+    canvas: &Canvas,
+    ops: &[DrawOp],
+    parsed: &[Option<ParsedPixels>],
+) -> Vec<(usize, &'static str, String)> {
+    let mut scratch = canvas.clone();
+    let mut errors = Vec::new();
+    for (index, op) in ops.iter().enumerate() {
+        if let Err(err) = apply_draw_op(&mut scratch, op, parsed[index].as_ref()) {
+            errors.push((index + 1, op_name(op), err.to_string()));
+        }
+    }
+    errors
+}
+
+/// The aggregated pre-validation answer for a rejected batch: one `- 第 n 步
+/// （op）：原因` line per illegal step, in ascending step order.
+fn aggregated_error_message(errors: &[(usize, &'static str, String)]) -> String {
+    let mut text = String::from("批量预校验未通过，整批已拒绝，画布与 undo 历史不变：");
+    for (step, op, reason) in errors {
+        text.push_str(&format!("\n- 第 {step} 步（{op}）：{reason}"));
+    }
+    text
+}
+
 /// What one applied op step did: how many cells it wrote, and whether the step
 /// clipped down to zero canvas cells and deserves the non-blocking warning.
 struct StepOutcome {
@@ -496,17 +551,23 @@ impl StepOutcome {
 
 /// Run one prepared `ops` batch on `canvas` as a single atomic drawing step.
 ///
-/// The ops apply in order inside one [`Canvas::begin_batch`] /
+/// The whole batch is pre-validated before the first step runs: any illegal
+/// step rejects the batch with the aggregated [`aggregated_error_message`],
+/// leaving the canvas at its pre-batch cells and history with no half-batch
+/// state. The ops then apply in order inside one [`Canvas::begin_batch`] /
 /// [`Canvas::end_batch`] step, so a successful batch records exactly one undo
-/// step when it wrote at least one cell. Any failure aborts the batch and
-/// reports the failing 1-based step, leaving the canvas at its pre-batch cells
-/// and history. A step that clips down to zero cells contributes a
-/// non-blocking warning naming its 1-based step instead of failing.
+/// step when it wrote at least one cell. A step that clips down to zero cells
+/// contributes a non-blocking warning naming its 1-based step instead of
+/// failing.
 fn apply_ops(
     canvas: &mut Canvas,
     ops: &[DrawOp],
     parsed: &[Option<ParsedPixels>],
 ) -> Result<(usize, Vec<String>), String> {
+    let errors = prevalidate_ops(canvas, ops, parsed);
+    if !errors.is_empty() {
+        return Err(aggregated_error_message(&errors));
+    }
     canvas.begin_batch();
     let mut total = 0usize;
     let mut warnings = Vec::new();
@@ -2525,7 +2586,12 @@ mod tests {
             .unwrap();
         assert_eq!(failed.is_error, Some(true));
         assert!(
-            tool_text(&failed).contains("批量第 3 步失败，整批已拒绝"),
+            tool_text(&failed).contains("- 第 3 步（line）："),
+            "{}",
+            tool_text(&failed)
+        );
+        assert!(
+            tool_text(&failed).contains("整批已拒绝"),
             "{}",
             tool_text(&failed)
         );

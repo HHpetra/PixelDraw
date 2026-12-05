@@ -679,7 +679,7 @@ fn stdio_create_canvas_with_illegal_ops_keeps_the_old_canvas_and_history() {
     );
     assert!(tool_failed(&rejected), "{rejected}");
     let text = failure_text(&rejected);
-    assert!(text.contains("第 2 步失败"), "{text}");
+    assert!(text.contains("- 第 2 步（line）："), "{text}");
     assert!(text.contains("整批已拒绝"), "{text}");
 
     // The same whole-call rejection for the other illegal `ops` shapes: an
@@ -1802,7 +1802,8 @@ fn stdio_batch_failure_keeps_a_full_undo_history_and_restores_cells() {
     );
     assert_eq!(failed["isError"], true, "{failed}");
     let text = failed["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("批量第 2 步失败，整批已拒绝"), "{text}");
+    assert!(text.contains("- 第 2 步（line）："), "{text}");
+    assert!(text.contains("整批已拒绝"), "{text}");
 
     // Exporting now shows the pre-batch picture: the red bead from the first
     // step, not the yellow fill the failed batch had already painted.
@@ -1830,6 +1831,77 @@ fn stdio_batch_failure_keeps_a_full_undo_history_and_restores_cells() {
     id += 1;
     let none = process.exchange(id, "tools/call", json!({"name":"undo","arguments":{}}));
     assert!(tool_failed(&none), "{none}");
+}
+
+/// #61 (T6): batch pre-validation collects the illegal steps of the whole batch
+/// into one answer — a 1-based step number, the op name and the concrete
+/// reason per line, in ascending step order, with the closest `中文名(色号)`
+/// candidates on an unknown color — and no legal step runs at all: the picture
+/// and the undo history stay exactly as they were before the batch.
+#[test]
+fn stdio_batch_prevalidation_aggregates_step_errors_with_candidates_and_rolls_back() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+    );
+    let blank = response_png(&created);
+    let drawn = process.request(
+        3,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 纯黑"})),
+    );
+    let painted = response_png(&drawn);
+
+    // Illegal steps sit at 2, 4 and 5 with legal steps 1 and 3 between them.
+    let failed = process.exchange(
+        4,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"none","ops":[
+            {"type":"pixels","pixels":"1 1 正红"},
+            {"type":"line","x0":0,"y0":0,"x1":3,"y1":3,"color":"f"},
+            {"type":"rect","x0":2,"y0":2,"x1":4,"y1":4,"color":"正红","fill":true},
+            {"type":"flood_fill","x":9,"y":0,"color":"纯黑"},
+            {"type":"pixels","pixels":"0 257 F2"}
+        ]}}),
+    );
+    assert!(tool_failed(&failed), "{failed}");
+    let text = failure_text(&failed);
+    assert!(text.contains("整批已拒绝"), "{text}");
+    for line in [
+        "- 第 2 步（line）：",
+        "- 第 4 步（flood_fill）：",
+        "- 第 5 步（pixels）：",
+    ] {
+        assert!(text.contains(line), "{line} missing from {text}");
+    }
+    assert!(text.contains("未知颜色「f」"), "{text}");
+    assert!(text.contains("中国红(F5)、正红(F2)、深棕(F11)"), "{text}");
+    assert!(text.contains("坐标越界"), "{text}");
+    assert!(text.contains("无效的 Y 坐标「257」"), "{text}");
+    // The two legal steps carry no error line and were never executed.
+    assert!(!text.contains("第 1 步"), "{text}");
+    assert!(!text.contains("第 3 步"), "{text}");
+    let at_2 = text.find("第 2 步").unwrap_or_else(|| panic!("{text}"));
+    let at_4 = text.find("第 4 步").unwrap_or_else(|| panic!("{text}"));
+    let at_5 = text.find("第 5 步").unwrap_or_else(|| panic!("{text}"));
+    assert!(at_2 < at_4 && at_4 < at_5, "{text}");
+
+    // Nothing of the batch landed: the export is still the one-bead picture,
+    // and the single undo step from before is the only one left.
+    let still = process.request(
+        5,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"aggregated-kept","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), painted);
+    let undone = process.request(6, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), blank);
+    let empty = process.exchange(7, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
 }
 
 #[test]
