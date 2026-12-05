@@ -2,6 +2,8 @@
 //! Coordinates are signed so thick brushes can expand past the origin;
 //! the canvas clips when stamping.
 
+use std::collections::BTreeMap;
+
 /// Integer Bresenham line. Same endpoints always cover the same pixels,
 /// regardless of draw direction (A→B equals reversed B→A).
 pub fn line_points(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
@@ -827,6 +829,108 @@ pub fn catmull_rom_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
             chain_samples(&samples)
         }
     }
+}
+
+/// One `grid` row reduced to its Unicode columns: every ASCII whitespace
+/// character is stripped first (a row may group columns visually), then columns
+/// count `char`s. Shared by the row parser and the batch `grid` budgets.
+pub fn grid_columns(row: &str) -> Vec<char> {
+    row.chars().filter(|ch| !ch.is_ascii_whitespace()).collect()
+}
+
+/// What one `grid` character stands for before palette resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridMark {
+    /// `.`: keep whatever the cell already holds — never overwritten.
+    Skip,
+    /// `-`: clear the cell to 空格 (never an H2 white bead).
+    Clear,
+    /// A legend key the caller maps to a bead (or to `-`).
+    Paint(char),
+}
+
+/// Validate `grid` legend keys and keep their raw values for palette
+/// resolution.
+///
+/// A key must be exactly one `char`, and `.`, `-` and whitespace characters are
+/// reserved — `.` is the skip mark, `-` clears to 空格 and whitespace is
+/// stripped before columns are counted, so none of them may be redefined. An
+/// illegal key names itself in the error; the values stay untouched here since
+/// resolving them needs the locked palette.
+pub fn parse_grid_legend(
+    legend: &BTreeMap<String, String>,
+) -> Result<BTreeMap<char, &str>, String> {
+    let mut parsed = BTreeMap::new();
+    for (key, value) in legend {
+        let mut chars = key.chars();
+        let (Some(first), None) = (chars.next(), chars.next()) else {
+            return Err(format!(
+                "legend 的键「{key}」非法：键必须恰好是单个字符，当前为 {} 个字符。",
+                key.chars().count()
+            ));
+        };
+        if first == '.' || first == '-' || first.is_whitespace() {
+            return Err(format!(
+                "legend 的键「{key}」非法：`.` 固定跳过不覆盖、`-` 固定清为空格（不是 H2 白豆），空白字符会被剔除，都不得重定义。"
+            ));
+        }
+        parsed.insert(first, value.as_str());
+    }
+    Ok(parsed)
+}
+
+/// Parse the `grid` row matrix against its validated legend keys.
+///
+/// Every row is stripped to [`grid_columns`] first; the matrix must keep at
+/// least one row and one column per row, and every row must have the first
+/// row's column count. A ragged or empty row reports its 1-based row number
+/// next to its own column count and the first row's; a character outside `.` /
+/// `-` / the legend reports its 1-based row and column and the character.
+pub fn parse_grid_rows(
+    rows: &[String],
+    legend: &BTreeMap<char, &str>,
+) -> Result<Vec<Vec<GridMark>>, String> {
+    if rows.is_empty() {
+        return Err("grid 的 rows 不能为空。".into());
+    }
+    let mut matrix = Vec::with_capacity(rows.len());
+    let mut expected = None;
+    for (index, row) in rows.iter().enumerate() {
+        let number = index + 1;
+        let columns = grid_columns(row);
+        if columns.is_empty() {
+            return Err(format!(
+                "grid 第 {number} 行剔除空白后为 0 列（空行），首行为 {} 列；每行必须至少保留 1 个有效字符。",
+                expected.unwrap_or(0)
+            ));
+        }
+        let width = columns.len();
+        match expected {
+            None => expected = Some(width),
+            Some(first) if first != width => {
+                return Err(format!(
+                    "grid 行宽不一致：第 {number} 行剔除空白后为 {width} 列，首行为 {first} 列；各行列数必须一致。"
+                ));
+            }
+            Some(_) => {}
+        }
+        let mut marks = Vec::with_capacity(width);
+        for (column, ch) in columns.into_iter().enumerate() {
+            marks.push(match ch {
+                '.' => GridMark::Skip,
+                '-' => GridMark::Clear,
+                key if legend.contains_key(&key) => GridMark::Paint(key),
+                unknown => {
+                    return Err(format!(
+                        "grid 第 {number} 行第 {} 列的字符「{unknown}」未在 legend 中定义（行列为剔除空白后的 1 基序号）；行内只允许 `.`（跳过）、`-`（清为空格）与 legend 键。",
+                        column + 1
+                    ));
+                }
+            });
+        }
+        matrix.push(marks);
+    }
+    Ok(matrix)
 }
 
 #[cfg(test)]

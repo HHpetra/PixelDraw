@@ -186,6 +186,16 @@ pub struct ReplaceOutcome {
     pub y1: u32,
 }
 
+/// Result of [`Canvas::paint_grid`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridOutcome {
+    /// Distinct canvas cells written; blocks clipped away are not counted.
+    pub written: usize,
+    /// Non-skip marks the matrix asked for (the `.` skips excluded), before
+    /// clipping. Zero means the matrix asked for nothing at all.
+    pub requested: usize,
+}
+
 /// Maximum number of cells one [`Canvas::inspect`] region read-back may cover.
 ///
 /// 32×32 = 1024 cells keeps one matrix read-back small enough that a single
@@ -1141,6 +1151,104 @@ impl Canvas {
             _ => shapes::catmull_rom_points(points),
         };
         Ok(self.stamp_points(&raster, cell, brush.size()))
+    }
+
+    /// Stamp one `grid` character matrix with `(x, y)` as its top-left anchor.
+    ///
+    /// The structural parse ([`shapes::parse_grid_legend`] /
+    /// [`shapes::parse_grid_rows`]) strips every ASCII whitespace character
+    /// before columns are counted (rows may group columns visually), keeps the
+    /// column count uniform, maps `.` to a skip (never overwriting the cell it
+    /// lands on), `-` to 空格 (never an H2 white bead) and every other
+    /// character through the legend to its locked-palette bead. The matrix is
+    /// flipped left-right (`flip_x`) and top-down (`flip_y`) first, then each
+    /// surviving mark expands into a `scale × scale` solid block anchored at
+    /// `(x, y)`; anything past the canvas edges clips away.
+    ///
+    /// Stamp semantics like [`Self::paint`]: a cell that already holds the same
+    /// bead still counts as written, so a grid landing on at least one cell
+    /// records one undo step even when the picture does not change. A matrix
+    /// whose marks are all `.` asked for nothing (`requested == 0`); one whose
+    /// marks all clipped away wrote nothing (`written == 0`) — the batch
+    /// warning channel distinguishes the two.
+    #[allow(clippy::too_many_arguments)] // Parameters mirror the drawing tool parameters.
+    pub fn paint_grid(
+        &mut self,
+        x: i32,
+        y: i32,
+        legend: &BTreeMap<String, String>,
+        rows: &[String],
+        scale: u32,
+        flip_x: bool,
+        flip_y: bool,
+    ) -> Result<GridOutcome, CanvasError> {
+        require_geometry_coord(x, y)?;
+        if !(1..=8).contains(&scale) {
+            return Err(CanvasError::InvalidOp {
+                message: format!("grid 的 scale 必须是 1 到 8 的整数，当前 {scale}。"),
+            });
+        }
+        let legend = shapes::parse_grid_legend(legend)
+            .map_err(|message| CanvasError::InvalidOp { message })?;
+        let mut beads = BTreeMap::new();
+        for (&key, value) in &legend {
+            beads.insert(key, self.resolve_optional_cell(value)?);
+        }
+        let marks = shapes::parse_grid_rows(rows, &legend)
+            .map_err(|message| CanvasError::InvalidOp { message })?;
+        let height = marks.len();
+        let width = marks.first().map_or(0, Vec::len);
+        let source = |row: usize, col: usize| {
+            (
+                if flip_y { height - 1 - row } else { row },
+                if flip_x { width - 1 - col } else { col },
+            )
+        };
+        // Count the marks that asked for a write and hit-test their blocks
+        // first: a matrix that cannot reach the canvas returns without taking a
+        // snapshot, so it records no step and cannot evict the oldest one when
+        // the history is full.
+        let mut requested = 0usize;
+        let mut hits_canvas = false;
+        for row in 0..height {
+            for col in 0..width {
+                let (source_row, source_col) = source(row, col);
+                if matches!(marks[source_row][source_col], shapes::GridMark::Skip) {
+                    continue;
+                }
+                requested += 1;
+                let px = x + (col as i32) * (scale as i32);
+                let py = y + (row as i32) * (scale as i32);
+                hits_canvas |= self.block_hits_canvas(px, py, scale);
+            }
+        }
+        if !hits_canvas {
+            return Ok(GridOutcome {
+                written: 0,
+                requested,
+            });
+        }
+        let snapshot = self.undo_snapshot();
+        let mut touched = vec![false; self.cells.len()];
+        let mut written = 0usize;
+        for row in 0..height {
+            for col in 0..width {
+                let (source_row, source_col) = source(row, col);
+                let cell = match marks[source_row][source_col] {
+                    shapes::GridMark::Skip => continue,
+                    shapes::GridMark::Clear => None,
+                    shapes::GridMark::Paint(key) => beads[&key],
+                };
+                let px = x + (col as i32) * (scale as i32);
+                let py = y + (row as i32) * (scale as i32);
+                written += self.stamp_block(px, py, cell, scale, &mut touched);
+            }
+        }
+        debug_assert!(written > 0, "hit test and stamp_block disagreed");
+        if written > 0 {
+            self.commit_undo(snapshot);
+        }
+        Ok(GridOutcome { written, requested })
     }
 
     /// 4-connected flood fill replacing the seed bead code (or empty cells).
@@ -5100,5 +5208,358 @@ mod tests {
             .inspect(Some(0), Some(0), Some(31), Some(31))
             .unwrap();
         assert_eq!(report.region.as_ref().unwrap().cells.len(), 1024);
+    }
+
+    /// #64 (T1): `grid` stamps its character matrix with `(x, y)` as the
+    /// top-left anchor — every legend character writes its canonical bead and
+    /// the requested/written counts cover exactly the non-skip marks.
+    #[test]
+    fn grid_stamps_legend_cells_at_the_top_left_anchor() {
+        let mut canvas = Canvas::new_empty(3, 2, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([
+            ("a".to_string(), "正红".to_string()),
+            ("b".to_string(), "纯黑".to_string()),
+        ]);
+        let outcome = canvas
+            .paint_grid(
+                0,
+                0,
+                &legend,
+                &["ab".to_string(), "ba".to_string()],
+                1,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(outcome.written, 4);
+        assert_eq!(outcome.requested, 4);
+        // 3 columns per canvas row: the 2×2 matrix fills (0,0)-(1,1) and the
+        // third column of both rows stays empty.
+        assert_eq!(
+            canvas.codes(),
+            [Some("F2"), Some("H7"), None, Some("H7"), Some("F2"), None]
+        );
+
+        // The anchor moves the whole matrix: one cell at (2, 1) lands exactly
+        // there and nowhere else.
+        let outcome = canvas
+            .paint_grid(2, 1, &legend, &["a".to_string()], 1, false, false)
+            .unwrap();
+        assert_eq!(outcome.written, 1);
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("H7"),
+                None,
+                Some("H7"),
+                Some("F2"),
+                Some("F2")
+            ]
+        );
+    }
+
+    /// #64 (T1): `.` never overwrites the cell it lands on and `-` clears its
+    /// cell to 空格 — never an H2 white bead — while a legend character
+    /// overwrites whatever was there.
+    #[test]
+    fn grid_dot_keeps_the_existing_cell_and_dash_clears_to_empty() {
+        let mut canvas = Canvas::new(3, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(
+                &[stamp(0, 0, "纯黑"), stamp(1, 0, "纯黑"), stamp(2, 0, "H2")],
+                BrushSize::One,
+            )
+            .unwrap();
+        let legend = BTreeMap::from([("a".to_string(), "正红".to_string())]);
+        let outcome = canvas
+            .paint_grid(0, 0, &legend, &[".-a".to_string()], 1, false, false)
+            .unwrap();
+        // `.` is a skip, so only the `-` and the `a` mark count as requested.
+        assert_eq!(outcome.requested, 2);
+        assert_eq!(outcome.written, 2);
+        assert_eq!(canvas.codes(), [Some("H7"), None, Some("F2")]);
+        assert_ne!(canvas.codes()[1], Some("H2"), "`-` must clear to 空格");
+    }
+
+    /// #64 (T1): ASCII whitespace inside a row is visual grouping only — it is
+    /// stripped before columns are counted, so `a b` and `ab` are the same
+    /// two-column row and a tab joins the two as well.
+    #[test]
+    fn grid_rows_ignore_ascii_whitespace_when_grouping_columns() {
+        let mut canvas = Canvas::new_empty(3, 2, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([
+            ("a".to_string(), "正红".to_string()),
+            ("b".to_string(), "纯黑".to_string()),
+        ]);
+        let outcome = canvas
+            .paint_grid(
+                1,
+                0,
+                &legend,
+                &["a b".to_string(), "\ta b".to_string()],
+                1,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(outcome.written, 4);
+        assert_eq!(
+            canvas.codes(),
+            [None, Some("F2"), Some("H7"), None, Some("F2"), Some("H7")]
+        );
+    }
+
+    /// #64 (T1): row-matrix errors name their 1-based positions — a ragged or
+    /// empty row reports its own column count next to the first row's, an
+    /// unknown character reports its 1-based row and column and the character —
+    /// and a rejected grid leaves every cell untouched.
+    #[test]
+    fn grid_row_errors_name_their_positions() {
+        let mut canvas = Canvas::new_empty(2, 2, PaletteMode::Colors221).unwrap();
+        let before = canvas.codes();
+        let legend = BTreeMap::from([
+            ("a".to_string(), "纯黑".to_string()),
+            ("b".to_string(), "纯黑".to_string()),
+        ]);
+
+        let err = canvas
+            .paint_grid(
+                0,
+                0,
+                &legend,
+                &["ab".to_string(), "a".to_string()],
+                1,
+                false,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("第 2 行"), "{err}");
+        assert!(err.contains("1 列"), "{err}");
+        assert!(err.contains("2 列"), "{err}");
+
+        let err = canvas
+            .paint_grid(
+                0,
+                0,
+                &legend,
+                &["ab".to_string(), "  ".to_string()],
+                1,
+                false,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("第 2 行"), "{err}");
+        assert!(err.contains("0 列"), "{err}");
+        assert!(err.contains("2 列"), "{err}");
+
+        let err = canvas
+            .paint_grid(0, 0, &legend, &[], 1, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rows"), "{err}");
+
+        let err = canvas
+            .paint_grid(
+                0,
+                0,
+                &legend,
+                &["ab".to_string(), "bz".to_string()],
+                1,
+                false,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("第 2 行"), "{err}");
+        assert!(err.contains("第 2 列"), "{err}");
+        assert!(err.contains('z'), "{err}");
+
+        assert_eq!(canvas.codes(), before, "a rejected grid writes nothing");
+    }
+
+    /// #64 (T1): legend keys must be exactly one character and may never
+    /// redefine `.`, `-` or whitespace; a legend value must resolve against the
+    /// locked palette (or be `-` for 空格), and an unknown value reports the
+    /// closest locked-palette candidates without touching the canvas.
+    #[test]
+    fn grid_legend_keys_and_values_are_validated() {
+        let mut canvas = Canvas::new_empty(1, 1, PaletteMode::Colors221).unwrap();
+        let rows = ["a".to_string()];
+
+        for key in ["ab", "", ".", "-", " "] {
+            let legend = BTreeMap::from([(key.to_string(), "纯黑".to_string())]);
+            let err = canvas
+                .paint_grid(0, 0, &legend, &rows, 1, false, false)
+                .unwrap_err()
+                .to_string();
+            if key == "ab" || key.is_empty() {
+                assert!(err.contains("单个字符"), "{key}: {err}");
+            } else {
+                assert!(err.contains("不得重定义"), "{key}: {err}");
+            }
+        }
+
+        let legend = BTreeMap::from([("a".to_string(), "彩虹".to_string())]);
+        let err = canvas
+            .paint_grid(0, 0, &legend, &rows, 1, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("未知颜色"), "{err}");
+        assert!(err.contains("最接近的候选"), "{err}");
+        assert!(err.contains('('), "{err}");
+        assert_eq!(canvas.codes(), [None], "a rejected grid writes nothing");
+
+        // A legend value of `-` is 空格: it clears the cell instead of dropping
+        // an H2 white bead into it.
+        let mut canvas = Canvas::new(1, 1, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([("a".to_string(), "-".to_string())]);
+        let outcome = canvas
+            .paint_grid(0, 0, &legend, &rows, 1, false, false)
+            .unwrap();
+        assert_eq!(outcome.written, 1);
+        assert_eq!(canvas.codes(), [None]);
+    }
+
+    /// #64 (T1): `flip_x` / `flip_y` mirror the matrix before `scale` expands
+    /// every surviving mark into its solid block anchored at `(x, y)`.
+    #[test]
+    fn grid_flips_the_matrix_and_expands_each_cell_by_scale() {
+        let mut canvas = Canvas::new_empty(4, 4, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([
+            ("a".to_string(), "纯黑".to_string()),
+            ("b".to_string(), "正红".to_string()),
+        ]);
+        // `ab` flipped left-right becomes `ba`, then each cell grows into a
+        // 2×2 block: 正红 owns (0,0)-(1,1), 纯黑 (2,0)-(3,1).
+        canvas
+            .paint_grid(0, 0, &legend, &["ab".to_string()], 2, true, false)
+            .unwrap();
+        // `a`/`b` flipped top-down becomes `b`/`a` at (0,2) and (0,3).
+        canvas
+            .paint_grid(
+                0,
+                2,
+                &legend,
+                &["a".to_string(), "b".to_string()],
+                1,
+                false,
+                true,
+            )
+            .unwrap();
+        // Both flips at once: the 2×2 matrix lands on (2,2)-(3,3) diagonally
+        // mirrored.
+        canvas
+            .paint_grid(
+                2,
+                2,
+                &legend,
+                &["ab".to_string(), "ba".to_string()],
+                1,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("F2"),
+                Some("H7"),
+                Some("H7"),
+                Some("F2"),
+                Some("F2"),
+                Some("H7"),
+                Some("H7"),
+                Some("F2"),
+                None,
+                Some("H7"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                Some("F2"),
+                Some("H7"),
+            ]
+        );
+    }
+
+    /// #64 (T1): blocks past the canvas edges clip down to the visible part —
+    /// negative anchors and bottom-right overflow alike — while an anchor
+    /// outside the bounded coordinate range rejects the whole call instead.
+    #[test]
+    fn grid_clips_to_the_canvas_and_rejects_out_of_range_anchors() {
+        let mut canvas = Canvas::new_empty(2, 2, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([("a".to_string(), "纯黑".to_string())]);
+        let rows = ["aa".to_string(), "aa".to_string()];
+        // A negative anchor clips the top-left part away: only (0,0) lands.
+        let outcome = canvas
+            .paint_grid(-1, -1, &legend, &rows, 1, false, false)
+            .unwrap();
+        assert_eq!(outcome.requested, 4);
+        assert_eq!(outcome.written, 1);
+        // Bottom-right overflow clips the same way: only (1,1) lands.
+        let outcome = canvas
+            .paint_grid(1, 1, &legend, &rows, 1, false, false)
+            .unwrap();
+        assert_eq!(outcome.requested, 4);
+        assert_eq!(outcome.written, 1);
+        assert_eq!(canvas.codes(), [Some("H7"), None, None, Some("H7")]);
+
+        for (x, y) in [(-129, 0), (257, 0), (0, -129), (0, 257)] {
+            let err = canvas
+                .paint_grid(x, y, &legend, &["a".to_string()], 1, false, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("坐标超出允许范围"), "({x}, {y}): {err}");
+        }
+    }
+
+    /// #64 (T1): `scale` is an integer of 1..=8 — outside that the call is
+    /// rejected — and a legal scale expands each mark into a solid block.
+    #[test]
+    fn grid_scale_must_be_between_one_and_eight() {
+        let mut canvas = Canvas::new_empty(8, 8, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([("a".to_string(), "纯黑".to_string())]);
+        for scale in [0, 9, 100] {
+            let err = canvas
+                .paint_grid(0, 0, &legend, &["a".to_string()], scale, false, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("1 到 8"), "scale {scale}: {err}");
+        }
+        let outcome = canvas
+            .paint_grid(0, 0, &legend, &["a".to_string()], 8, false, false)
+            .unwrap();
+        assert_eq!(outcome.written, 64);
+    }
+
+    /// #64 (T1): stamp semantics — a grid that writes at least one cell records
+    /// exactly one undo step that restores the previous cells, while a matrix
+    /// of all `.` (nothing was asked for) or one clipped down to zero cells
+    /// writes nothing and records no step at all.
+    #[test]
+    fn grid_records_one_undo_step_only_for_cells_it_writes() {
+        let mut canvas = Canvas::new_empty(2, 2, PaletteMode::Colors221).unwrap();
+        let legend = BTreeMap::from([("a".to_string(), "纯黑".to_string())]);
+
+        let outcome = canvas
+            .paint_grid(0, 0, &legend, &[".".to_string()], 1, false, false)
+            .unwrap();
+        assert_eq!((outcome.written, outcome.requested), (0, 0));
+        let outcome = canvas
+            .paint_grid(200, 200, &legend, &["a".to_string()], 1, false, false)
+            .unwrap();
+        assert_eq!((outcome.written, outcome.requested), (0, 1));
+        assert_eq!(canvas.undo_len(), 0);
+
+        canvas
+            .paint_grid(0, 0, &legend, &["a".to_string()], 1, false, false)
+            .unwrap();
+        assert_eq!(canvas.undo_len(), 1);
+        assert_eq!(canvas.codes(), [Some("H7"), None, None, None]);
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.codes(), [None, None, None, None]);
     }
 }
