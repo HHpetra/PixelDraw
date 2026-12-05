@@ -601,12 +601,11 @@ async fn persist_exports_on_disk(
 #[allow(dead_code)]
 fn inspect_message(outcome: &InspectOutcome) -> String {
     let mut text = format!(
-        "画布 {}x{}，色表 {}（已锁定），可撤回 {} 步、可重做 {} 步，已用颜色 {} 种、豆子共 {} 颗。\n",
+        "画布 {}x{}，色表 {}（已锁定），可撤回 {} 步，已用颜色 {} 种、豆子共 {} 颗。\n",
         outcome.width,
         outcome.height,
         outcome.mode.as_str(),
         outcome.undo_steps,
-        outcome.redo_steps,
         outcome.used_colors,
         outcome.total_beads,
     );
@@ -1934,6 +1933,23 @@ mod tests {
         assert!(text.contains("H7: 1"), "{text}");
         assert!(text.contains("F2: 3"), "{text}");
         assert!(!text.contains("背景"), "{text}");
+    }
+
+    /// #57: with no redo path left, the summary reports only the remaining
+    /// undo steps and never mentions a redo counter.
+    #[test]
+    fn inspect_message_counts_only_undo_steps() {
+        let mut canvas = Canvas::new(2, 1, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[PixelUpdate {
+                x: 0,
+                y: 0,
+                color: "纯黑".into(),
+            }], BrushSize::One)
+            .unwrap();
+        let text = inspect_message(&canvas.inspect(None, None, None, None).unwrap());
+        assert!(text.contains("可撤回 1 步"), "{text}");
+        assert!(!text.contains("重做"), "{text}");
     }
 
     #[tokio::test]
