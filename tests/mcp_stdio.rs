@@ -2895,3 +2895,133 @@ fn stdio_undo_rejects_zero_steps_without_reverting_anything() {
     let empty = process.exchange(9, "tools/call", json!({"name":"undo","arguments":{}}));
     assert!(tool_failed(&empty), "{empty}");
 }
+
+#[test]
+fn stdio_save_image_rejects_empty_stems_and_dot_dash_prefixed_names() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"filename-rules-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4}}),
+    );
+    let mut id = 2;
+    for (filename, mode) in [
+        (".png", "both"),
+        ("..png", "both"),
+        (".a.png", "pixel"),
+        (".hidden.png", "pixel"),
+        ("-a.png", "both"),
+        ("-foo.png", "pixel"),
+    ] {
+        id += 1;
+        let saved = process.request(
+            id,
+            "tools/call",
+            json!({"name":"save_image","arguments":{"filename":filename,"output":mode}}),
+        );
+        assert_eq!(saved["isError"], true, "{filename} -> {saved}");
+    }
+    assert_eq!(
+        std::fs::read_dir(output.path()).unwrap().count(),
+        0,
+        "a rejected save_image must leave no file (and no temp file) behind"
+    );
+}
+
+#[test]
+fn stdio_save_image_reports_lowercase_output_and_paired_names() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"output-mode-text-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4}}),
+    );
+    let pixel = process.request(
+        3,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"lower-pixel","output":"pixel"}}),
+    );
+    assert_ne!(pixel["isError"], true, "{pixel}");
+    let text = pixel["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("output=pixel"), "{text}");
+    assert!(!text.contains("output=Pixel"), "{text}");
+    let both = process.request(
+        4,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"lower-both","output":"both"}}),
+    );
+    assert_ne!(both["isError"], true, "{both}");
+    let text = both["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("output=both"), "{text}");
+    assert!(!text.contains("output=Both"), "{text}");
+    // The companion is the base plus `-pattern` before the extension.
+    assert!(text.contains("lower-both.png"), "{text}");
+    assert!(text.contains("lower-both-pattern.png"), "{text}");
+    assert!(std::fs::read(output.path().join("lower-both.png")).is_ok());
+    assert!(std::fs::read(output.path().join("lower-both-pattern.png")).is_ok());
+    assert!(!output.path().join("lower-both-pattern-1.png").exists());
+}
+
+#[test]
+fn stdio_save_image_preflights_an_explicit_collision_before_writing() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"collision-preflight-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4}}),
+    );
+    std::fs::write(output.path().join("taken-pattern.png"), b"keep").unwrap();
+    let saved = process.request(
+        3,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"taken","output":"both"}}),
+    );
+    assert_eq!(saved["isError"], true, "{saved}");
+    let text = saved["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("已存在"), "{text}");
+    assert!(
+        saved["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|block| block["type"] != "image"),
+        "the preflight error must not encode or return any PNG: {saved}"
+    );
+    assert!(!output.path().join("taken.png").exists());
+    assert_eq!(
+        std::fs::read(output.path().join("taken-pattern.png")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(
+        std::fs::read_dir(output.path()).unwrap().count(),
+        1,
+        "the collision preflight leaves no partial file and no temp file"
+    );
+}

@@ -11,7 +11,9 @@ use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use tokio::sync::Mutex;
 
 use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, RegionOutcome};
-use crate::export::{persist_exports, sanitize_filename, timestamp_filename};
+use crate::export::{
+    ExportRole, persist_exports, plan_exports, sanitize_filename, timestamp_filename,
+};
 use crate::palette::{self, PaletteMode};
 use crate::pattern;
 use crate::schema::{
@@ -690,7 +692,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "导出当前快照：output 为 pixel（默认，8 倍 PNG）、pattern（四边序号、逐格 MARD 色号、自中心每 10 格计数线，以及色号与数量图例的 PNG）或 both（两者）。空格留白、不计数；H2 是白豆。both 使用 filename 保存像素画，并在扩展名前加 -pattern 保存图纸。每个文件原子保存且不覆盖；多文件并非事务，如遇中途磁盘故障会返回已保存路径。未创建图纸时不可调用。可选 filename（如 cat.png）仅允许 ASCII 字母、数字、点、下划线和连字符；禁止正反斜杠、空名、.、..、尾点及 Windows 设备名（含扩展名），补全 .png 后最多 200 字节。省略则按时间戳命名，重名时最多尝试 100 个数字后缀。保存失败返回工具错误，成功返回保存路径和预览图。",
+        description = "导出当前快照：output 为 pixel（默认，8 倍 PNG）、pattern（四边序号、逐格 MARD 色号、自中心每 10 格计数线，以及色号与数量图例的 PNG）或 both（两者）。空格留白、不计数；H2 是白豆。both 使用 filename 保存像素画，并在扩展名前加 -pattern 保存图纸。每个文件原子保存且不覆盖；多文件并非事务，如遇中途磁盘故障会返回已保存路径。未创建图纸时不可调用。可选 filename（如 cat.png）仅允许 ASCII 字母、数字、点、下划线和连字符；禁止正反斜杠、空名、.、..、尾点、空主干名、以 . 或 - 开头的名字（如 .png、-a.png）及 Windows 设备名（含扩展名），补全 .png 后最多 200 字节。省略则按时间戳命名，重名时最多尝试 100 个数字后缀，both 时后缀插在 -pattern 之前。保存失败返回工具错误，成功返回保存路径和预览图。",
         annotations(
             title = "导出 PNG 图像",
             read_only_hint = false,
@@ -713,38 +715,42 @@ impl PixelDraw {
             canvas.frame()
         };
 
-        let name = match filename.as_deref().map(sanitize_filename).transpose() {
+        let base = match filename.as_deref().map(sanitize_filename).transpose() {
             Ok(name) => name.unwrap_or_else(timestamp_filename),
             Err(err) => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
             }
         };
+        let roles: &[ExportRole] = match output {
+            ExportOutput::Pixel => &[ExportRole::Pixel],
+            ExportOutput::Pattern => &[ExportRole::Pattern],
+            ExportOutput::Both => &[ExportRole::Pixel, ExportRole::Pattern],
+        };
+        // Validate the derived `-pattern` name and preflight collisions before
+        // encoding any PNG, so an illegal name or an existing target fails fast.
+        let names = match plan_exports(&self.output_dir, &base, roles, filename.is_none()) {
+            Ok(names) => names,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+        };
         let mut exports = Vec::new();
-        if matches!(output, ExportOutput::Pixel | ExportOutput::Both) {
-            exports.push((name.clone(), encode_frame_or_internal(&frame)?));
-        }
-        if matches!(output, ExportOutput::Pattern | ExportOutput::Both) {
-            let pattern_name = if matches!(output, ExportOutput::Both) {
-                match sanitize_filename(&format!("{}-pattern.png", &name[..name.len() - 4])) {
-                    Ok(name) => name,
-                    Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
-                }
-            } else {
-                name
+        for (role, name) in roles.iter().zip(&names) {
+            let png = match role {
+                ExportRole::Pixel => encode_frame_or_internal(&frame)?,
+                ExportRole::Pattern => pattern::encode_png(&frame).map_err(|err| {
+                    McpError::internal_error(format!("图纸 PNG 编码失败: {err}"), None)
+                })?,
             };
-            let png = pattern::encode_png(&frame).map_err(|err| {
-                McpError::internal_error(format!("图纸 PNG 编码失败: {err}"), None)
-            })?;
-            exports.push((pattern_name, png));
+            exports.push((name.clone(), png));
         }
         let paths = match persist_exports(&self.output_dir, &exports, filename.is_none()) {
             Ok(paths) => paths,
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         };
         let mut content = vec![ContentBlock::text(format!(
-            "已保存 {}x{}，output={output:?}：{}",
+            "已保存 {}x{}，output={}：{}",
             frame.width(),
             frame.height(),
+            output.as_str(),
             paths
                 .iter()
                 .map(|p| p.display().to_string())

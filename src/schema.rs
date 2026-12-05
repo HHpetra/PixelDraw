@@ -33,6 +33,19 @@ pub(crate) enum ExportOutput {
     Both,
 }
 
+impl ExportOutput {
+    /// The lowercase wire value (`pixel` / `pattern` / `both`), used by the
+    /// `save_image` success message so it never echoes the Rust `Debug`
+    /// spelling (`Pixel` / `Both`).
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ExportOutput::Pixel => "pixel",
+            ExportOutput::Pattern => "pattern",
+            ExportOutput::Both => "both",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateCanvasRequest {
