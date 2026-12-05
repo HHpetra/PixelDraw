@@ -11,10 +11,14 @@ pub const MAX_SIZE: u32 = 128;
 pub const SCALE: u32 = 8;
 /// Diameters and ellipse axes larger than this are capped before rasterization.
 /// Same order of magnitude as the old radius cap of 256 (`diameter = 2×radius + 1`).
+/// The pixel diamond's bounding-box sides clamp to the same scale.
 pub const MAX_AXIS: u32 = 512;
-/// Diamond half-axes larger than this are capped before rasterization.
-/// Width and height are `2*r+1`, so 255 stays inside the 512 scale (max side 511).
-pub const MAX_DIAMOND_HALF_AXIS: u32 = 255;
+/// Smallest geometry coordinate the drawing contract accepts: the bounded
+/// signed cell range is `-MAX_SIZE..=2 * MAX_SIZE`, so a coordinate may sit a
+/// whole canvas to the left of or above the origin.
+pub const COORD_MIN: i32 = -(MAX_SIZE as i32);
+/// Largest geometry coordinate the drawing contract accepts.
+pub const COORD_MAX: i32 = (2 * MAX_SIZE) as i32;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum BrushSize {
@@ -64,6 +68,13 @@ pub enum CanvasError {
         width: u32,
         height: u32,
     },
+    /// A geometry coordinate outside the accepted `COORD_MIN..=COORD_MAX`
+    /// interval. Inside that interval the footprint clips at the canvas edges;
+    /// outside it the whole call is rejected before anything is written.
+    CoordinateOutOfRange {
+        x: i32,
+        y: i32,
+    },
     /// `draw_pixels` with a thick brush whose top-left corner is on the canvas
     /// and aligned, but whose `brush`×`brush` footprint runs past the right or
     /// bottom edge.
@@ -110,6 +121,12 @@ impl std::fmt::Display for CanvasError {
                 write!(
                     f,
                     "坐标越界：({x}, {y}) 不在 0..{width} x 0..{height} 范围内"
+                )
+            }
+            Self::CoordinateOutOfRange { x, y } => {
+                write!(
+                    f,
+                    "坐标超出允许范围：({x}, {y})。几何图元坐标必须在 {COORD_MIN}..={COORD_MAX} 之间；范围内的负坐标与右下越界自动裁剪，范围外整次拒绝、画布不变。"
                 )
             }
             Self::BrushFootprintOutOfCanvas {
@@ -401,6 +418,19 @@ fn white_cell(mode: PaletteMode) -> Cell {
     cell_from_index(index)
 }
 
+/// Accept one geometry coordinate pair inside `COORD_MIN..=COORD_MAX`.
+///
+/// The interval is the drawing contract's bounded signed cell range: inside
+/// it, negative and slightly overhanging coordinates clip at the canvas edges;
+/// outside it the whole call is rejected before a single point is rasterized,
+/// so an out-of-range call can never touch the canvas.
+fn require_geometry_coord(x: i32, y: i32) -> Result<(), CanvasError> {
+    if !(COORD_MIN..=COORD_MAX).contains(&x) || !(COORD_MIN..=COORD_MAX).contains(&y) {
+        return Err(CanvasError::CoordinateOutOfRange { x, y });
+    }
+    Ok(())
+}
+
 impl Canvas {
     pub fn new(width: u32, height: u32, mode: PaletteMode) -> Result<Self, CanvasError> {
         let len = cell_count(width, height)?;
@@ -513,8 +543,9 @@ impl Canvas {
     /// Resolve one tool color that may be `-` for an empty cell (空格).
     ///
     /// Everything else goes through [`Self::resolve_cell`]; the trimmed `-` is
-    /// the empty-cell spelling shared by the `pixels`, `flood_fill` and
-    /// `replace_color` operations, never an H2 white bead.
+    /// the empty-cell spelling shared by the seven geometry primitives and the
+    /// `pixels`, `flood_fill` and `replace_color` operations, never an H2 white
+    /// bead.
     fn resolve_optional_cell(&self, input: &str) -> Result<Cell, CanvasError> {
         if input.trim() == "-" {
             Ok(None)
@@ -879,7 +910,7 @@ impl Canvas {
 
     /// Paint pre-rasterized shape points with a brush stamp on each point.
     /// Coordinates may fall outside the canvas; those stamps are clipped.
-    /// `-` is not a shape color.
+    /// `-` clears the stamped cells to empty, like every shape color.
     ///
     /// Resolves the color before stamping anything, so an unknown color rejects
     /// the call before any cell is written. The shape painters resolve the color
@@ -902,7 +933,7 @@ impl Canvas {
         color: &str,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        let cell = self.resolve_cell(color)?;
+        let cell = self.resolve_optional_cell(color)?;
         Ok(self.stamp_points(points, cell, brush.size()))
     }
 
@@ -972,40 +1003,45 @@ impl Canvas {
         )
     }
 
+    /// Draw a line between two bounded signed coordinates.
+    ///
+    /// Both endpoints must sit inside `COORD_MIN..=COORD_MAX`; the visible
+    /// footprint clips at the canvas edges, so an endpoint may lie off the
+    /// canvas and still draw an edge-hugging line.
     pub fn paint_line(
         &mut self,
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
         color: &str,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        self.require_point(x0, y0)?;
-        self.require_point(x1, y1)?;
-        let cell = self.resolve_cell(color)?;
-        let points = shapes::line_points(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+        require_geometry_coord(x0, y0)?;
+        require_geometry_coord(x1, y1)?;
+        let cell = self.resolve_optional_cell(color)?;
+        let points = shapes::line_points(x0, y0, x1, y1);
         Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn paint_rect(
         &mut self,
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
         color: &str,
         fill: bool,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        self.require_point(x0, y0)?;
-        self.require_point(x1, y1)?;
-        let cell = self.resolve_cell(color)?;
+        require_geometry_coord(x0, y0)?;
+        require_geometry_coord(x1, y1)?;
+        let cell = self.resolve_optional_cell(color)?;
         let points = if fill {
-            shapes::rect_fill_points(x0 as i32, y0 as i32, x1 as i32, y1 as i32)
+            shapes::rect_fill_points(x0, y0, x1, y1)
         } else {
-            shapes::rect_stroke_points(x0 as i32, y0 as i32, x1 as i32, y1 as i32)
+            shapes::rect_stroke_points(x0, y0, x1, y1)
         };
         // Fills paint the exact region; brush thickness only applies to strokes.
         let brush = if fill { BrushSize::One } else { brush };
@@ -1015,28 +1051,24 @@ impl Canvas {
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn paint_triangle(
         &mut self,
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-        x2: u32,
-        y2: u32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
         color: &str,
         fill: bool,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        self.require_point(x0, y0)?;
-        self.require_point(x1, y1)?;
-        self.require_point(x2, y2)?;
-        let cell = self.resolve_cell(color)?;
+        require_geometry_coord(x0, y0)?;
+        require_geometry_coord(x1, y1)?;
+        require_geometry_coord(x2, y2)?;
+        let cell = self.resolve_optional_cell(color)?;
         let points = if fill {
-            shapes::triangle_fill_points(
-                x0 as i32, y0 as i32, x1 as i32, y1 as i32, x2 as i32, y2 as i32,
-            )
+            shapes::triangle_fill_points(x0, y0, x1, y1, x2, y2)
         } else {
-            shapes::triangle_stroke_points(
-                x0 as i32, y0 as i32, x1 as i32, y1 as i32, x2 as i32, y2 as i32,
-            )
+            shapes::triangle_stroke_points(x0, y0, x1, y1, x2, y2)
         };
         let brush = if fill { BrushSize::One } else { brush };
         Ok(self.stamp_points(&points, cell, brush.size()))
@@ -1044,33 +1076,29 @@ impl Canvas {
 
     /// Pixel circle anchored at the top-left `(x, y)` of a `diameter`×`diameter` box.
     /// `diameter` must be >= 1; values above [`MAX_AXIS`] are clamped.
-    /// The anchor must lie on the canvas. Cells past the right or bottom edge are clipped.
+    /// The anchor must sit inside `COORD_MIN..=COORD_MAX`; the footprint clips
+    /// at every canvas edge.
     pub fn paint_circle(
         &mut self,
-        x: u32,
-        y: u32,
+        x: i32,
+        y: i32,
         diameter: u32,
         color: &str,
         fill: bool,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        self.require_point(x, y)?;
+        require_geometry_coord(x, y)?;
         if diameter == 0 {
             return Err(CanvasError::InvalidOp {
                 message: "直径必须是大于等于 1 的整数。".into(),
             });
         }
-        let cell = self.resolve_cell(color)?;
+        let cell = self.resolve_optional_cell(color)?;
         let diameter = diameter.min(MAX_AXIS) as i32;
         let points = if fill {
-            shapes::circle_fill_points_clipped(x as i32, y as i32, diameter, self.fill_clip())
+            shapes::circle_fill_points_clipped(x, y, diameter, self.fill_clip())
         } else {
-            shapes::circle_stroke_points_clipped(
-                x as i32,
-                y as i32,
-                diameter,
-                self.stroke_clip(brush),
-            )
+            shapes::circle_stroke_points_clipped(x, y, diameter, self.stroke_clip(brush))
         };
         let brush = if fill { BrushSize::One } else { brush };
         Ok(self.stamp_points(&points, cell, brush.size()))
@@ -1081,68 +1109,64 @@ impl Canvas {
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn paint_ellipse(
         &mut self,
-        x: u32,
-        y: u32,
+        x: i32,
+        y: i32,
         width: u32,
         height: u32,
         color: &str,
         fill: bool,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        self.require_point(x, y)?;
+        require_geometry_coord(x, y)?;
         if width == 0 || height == 0 {
             return Err(CanvasError::InvalidOp {
                 message: "椭圆的宽和高必须是大于等于 1 的整数。".into(),
             });
         }
-        let cell = self.resolve_cell(color)?;
+        let cell = self.resolve_optional_cell(color)?;
         let width = width.min(MAX_AXIS) as i32;
         let height = height.min(MAX_AXIS) as i32;
         let points = if fill {
-            shapes::ellipse_fill_points_clipped(x as i32, y as i32, width, height, self.fill_clip())
+            shapes::ellipse_fill_points_clipped(x, y, width, height, self.fill_clip())
         } else {
-            shapes::ellipse_stroke_points_clipped(
-                x as i32,
-                y as i32,
-                width,
-                height,
-                self.stroke_clip(brush),
-            )
+            shapes::ellipse_stroke_points_clipped(x, y, width, height, self.stroke_clip(brush))
         };
         let brush = if fill { BrushSize::One } else { brush };
         Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
-    /// Pixel diamond centered on cell `(cx, cy)`.
+    /// Pixel diamond in the top-left anchored `width`×`height` bounding box.
     ///
-    /// `rx` and `ry` are diamond half-axes. Values above [`MAX_DIAMOND_HALF_AXIS`]
-    /// are clamped. Width and height are `2*rx+1` and `2*ry+1`. The center must
-    /// lie on the canvas. Cells past any edge are clipped.
+    /// A cell is inside when its center satisfies the diamond rule over the
+    /// box, so odd and even sides are both supported and the fill is strictly
+    /// symmetric left/right and up/down; `fill: false` takes that fill's
+    /// 1-cell outline. `width` and `height` must be >= 1; values above
+    /// [`MAX_AXIS`] are clamped. The anchor may sit off the canvas: the
+    /// footprint is clipped at every edge.
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn paint_diamond(
         &mut self,
-        cx: u32,
-        cy: u32,
-        rx: u32,
-        ry: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
         color: &str,
         fill: bool,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        self.require_point(cx, cy)?;
-        let cell = self.resolve_cell(color)?;
-        let rx = rx.min(MAX_DIAMOND_HALF_AXIS) as i32;
-        let ry = ry.min(MAX_DIAMOND_HALF_AXIS) as i32;
+        require_geometry_coord(x, y)?;
+        if width == 0 || height == 0 {
+            return Err(CanvasError::InvalidOp {
+                message: "像素菱形外接矩形的宽和高必须是大于等于 1 的整数。".into(),
+            });
+        }
+        let cell = self.resolve_optional_cell(color)?;
+        let width = width.min(MAX_AXIS) as i32;
+        let height = height.min(MAX_AXIS) as i32;
         let points = if fill {
-            shapes::diamond_fill_points_clipped(cx as i32, cy as i32, rx, ry, self.fill_clip())
+            shapes::diamond_fill_points_clipped(x, y, width, height, self.fill_clip())
         } else {
-            shapes::diamond_stroke_points_clipped(
-                cx as i32,
-                cy as i32,
-                rx,
-                ry,
-                self.stroke_clip(brush),
-            )
+            shapes::diamond_stroke_points_clipped(x, y, width, height, self.stroke_clip(brush))
         };
         let brush = if fill { BrushSize::One } else { brush };
         Ok(self.stamp_points(&points, cell, brush.size()))
@@ -1151,9 +1175,12 @@ impl Canvas {
     /// Smooth curve through waypoints:
     /// 2 points draw a line, 3 points a quadratic Bezier, 4 points a cubic Bezier,
     /// and 5+ points a Catmull-Rom spline through every waypoint.
+    ///
+    /// Every path point must sit inside `COORD_MIN..=COORD_MAX`; the visible
+    /// path clips at the canvas edges.
     pub fn paint_curve(
         &mut self,
-        points: &[(u32, u32)],
+        points: &[(i32, i32)],
         color: &str,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
@@ -1163,36 +1190,21 @@ impl Canvas {
             });
         }
         for &(x, y) in points {
-            self.require_point(x, y)?;
+            require_geometry_coord(x, y)?;
         }
-        let cell = self.resolve_cell(color)?;
+        let cell = self.resolve_optional_cell(color)?;
         let raster: Vec<(i32, i32)> = match points.len() {
-            2 => shapes::line_points(
-                points[0].0 as i32,
-                points[0].1 as i32,
-                points[1].0 as i32,
-                points[1].1 as i32,
-            ),
+            2 => shapes::line_points(points[0].0, points[0].1, points[1].0, points[1].1),
             3 => shapes::quadratic_bezier_points(
-                points[0].0 as i32,
-                points[0].1 as i32,
-                points[1].0 as i32,
-                points[1].1 as i32,
-                points[2].0 as i32,
-                points[2].1 as i32,
+                points[0].0,
+                points[0].1,
+                points[1].0,
+                points[1].1,
+                points[2].0,
+                points[2].1,
             ),
-            4 => shapes::cubic_bezier_points(
-                (points[0].0 as i32, points[0].1 as i32),
-                (points[1].0 as i32, points[1].1 as i32),
-                (points[2].0 as i32, points[2].1 as i32),
-                (points[3].0 as i32, points[3].1 as i32),
-            ),
-            _ => shapes::catmull_rom_points(
-                &points
-                    .iter()
-                    .map(|&(x, y)| (x as i32, y as i32))
-                    .collect::<Vec<_>>(),
-            ),
+            4 => shapes::cubic_bezier_points(points[0], points[1], points[2], points[3]),
+            _ => shapes::catmull_rom_points(points),
         };
         Ok(self.stamp_points(&raster, cell, brush.size()))
     }
@@ -1449,7 +1461,6 @@ impl Canvas {
         }
         Ok(())
     }
-
     /// Render this canvas at `SCALE` with nearest-neighbor scaling.
     ///
     /// Same bytes as [`CanvasFrame::encode_png_8x`]; kept for tests, since
@@ -1604,6 +1615,219 @@ mod tests {
     }
 
     #[test]
+    fn shape_dash_color_hollows_fill_and_stroke_like_pixels_dash() {
+        // Every geometry primitive takes `-` in fill and stroke mode: the cells
+        // become empty (空格), never an H2 white bead — exactly what writing
+        // `-` through `pixels` at the same cells does.
+        for mode in [
+            PaletteMode::Colors24,
+            PaletteMode::Colors144,
+            PaletteMode::Colors221,
+        ] {
+            for fill in [true, false] {
+                for name in [
+                    "line", "rect", "triangle", "circle", "ellipse", "diamond", "curve",
+                ] {
+                    let draw = |c: &mut Canvas, color: &str| match name {
+                        "line" => {
+                            c.paint_line(1, 1, 5, 3, color, BrushSize::One).unwrap();
+                        }
+                        "rect" => {
+                            c.paint_rect(1, 1, 5, 4, color, fill, BrushSize::One)
+                                .unwrap();
+                        }
+                        "triangle" => {
+                            c.paint_triangle(1, 1, 6, 1, 3, 5, color, fill, BrushSize::One)
+                                .unwrap();
+                        }
+                        "circle" => {
+                            c.paint_circle(1, 1, 5, color, fill, BrushSize::One)
+                                .unwrap();
+                        }
+                        "ellipse" => {
+                            c.paint_ellipse(1, 1, 6, 4, color, fill, BrushSize::One)
+                                .unwrap();
+                        }
+                        "diamond" => {
+                            c.paint_diamond(1, 1, 6, 5, color, fill, BrushSize::One)
+                                .unwrap();
+                        }
+                        "curve" => {
+                            c.paint_curve(&[(1, 1), (3, 0), (5, 4)], color, BrushSize::One)
+                                .unwrap();
+                        }
+                        other => panic!("unknown primitive {other}"),
+                    };
+
+                    // Paint the primitive with a bead, then hollow it out with
+                    // `-`, and compare against writing `-` through `pixels` at
+                    // exactly the cells the first call painted.
+                    let mut painted = Canvas::new(8, 8, mode).unwrap();
+                    draw(&mut painted, "纯黑");
+                    let cells: Vec<(u32, u32)> =
+                        cells_with(&painted, black()).into_iter().collect();
+                    assert!(!cells.is_empty(), "{name} painted nothing");
+
+                    draw(&mut painted, "-");
+                    assert_eq!(painted.undo_len(), 2, "{name} fill={fill}");
+                    // The hollowed cells are empty (空格), never H2 white beads;
+                    // the untouched background beads stay untouched.
+                    for &(x, y) in &cells {
+                        assert_eq!(
+                            painted.codes()[(y * 8 + x) as usize],
+                            None,
+                            "{name} fill={fill} kept a bead at ({x},{y})"
+                        );
+                    }
+
+                    let mut via_pixels = Canvas::new(8, 8, mode).unwrap();
+                    let updates: Vec<_> = cells.iter().map(|&(x, y)| stamp(x, y, "H7")).collect();
+                    via_pixels.paint(&updates, BrushSize::One).unwrap();
+                    let clears: Vec<_> = cells.iter().map(|&(x, y)| stamp(x, y, "-")).collect();
+                    via_pixels.paint(&clears, BrushSize::One).unwrap();
+                    assert_eq!(painted.codes(), via_pixels.codes(), "{name} fill={fill}");
+                    assert_eq!(rgbs(&painted), rgbs(&via_pixels), "{name} fill={fill}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn geometry_clips_signed_coordinates_and_overflow_to_the_edges() {
+        // A rect over the top-left corner keeps its 2x2 on-canvas part.
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint_rect(-2, -2, 1, 1, "纯黑", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(
+            cells_with(&canvas, black()),
+            HashSet::from([(0, 0), (1, 0), (0, 1), (1, 1)])
+        );
+        // A line crossing the canvas from far left clips to the visible span.
+        let mut line = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        line.paint_line(-3, 0, 6, 0, "纯黑", BrushSize::One)
+            .unwrap();
+        assert_eq!(
+            cells_with(&line, black()),
+            HashSet::from([(0, 0), (1, 0), (2, 0), (3, 0)])
+        );
+        // Bottom-right overflow: the 3x3 diamond is a plus shape, so only its
+        // top tip and left arm survive the 4x4 corner.
+        let mut diamond = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        diamond
+            .paint_diamond(2, 2, 3, 3, "纯黑", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(
+            cells_with(&diamond, black()),
+            HashSet::from([(3, 2), (2, 3), (3, 3)])
+        );
+        // Circle, ellipse, triangle and curve over the edges keep exactly
+        // their on-canvas cells and hug the edges.
+        let mut circle = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        circle
+            .paint_circle(-2, 1, 5, "纯黑", true, BrushSize::One)
+            .unwrap();
+        let disk = cells_with(&circle, black());
+        let expected: HashSet<(u32, u32)> = shapes::circle_fill_points(-2, 1, 5)
+            .into_iter()
+            .filter(|&(x, y)| (0..8).contains(&x) && (0..8).contains(&y))
+            .map(|(x, y)| (x as u32, y as u32))
+            .collect();
+        assert_eq!(disk, expected);
+        assert!(disk.contains(&(0, 3)), "disk must hug the left edge");
+        assert!(
+            shapes::circle_fill_points(-2, 1, 5)
+                .iter()
+                .any(|&(x, _)| x < 0),
+            "fixture should actually stick out"
+        );
+
+        let mut ellipse = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        ellipse
+            .paint_ellipse(5, 5, 6, 4, "纯黑", true, BrushSize::One)
+            .unwrap();
+        let oval = cells_with(&ellipse, black());
+        let expected: HashSet<(u32, u32)> = shapes::ellipse_fill_points(5, 5, 6, 4)
+            .into_iter()
+            .filter(|&(x, y)| (0..8).contains(&x) && (0..8).contains(&y))
+            .map(|(x, y)| (x as u32, y as u32))
+            .collect();
+        assert_eq!(oval, expected);
+        assert!(oval.contains(&(7, 6)), "oval must hug the right edge");
+
+        let mut triangle = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        triangle
+            .paint_triangle(-2, -2, 3, -1, 1, 4, "纯黑", true, BrushSize::One)
+            .unwrap();
+        let tri = cells_with(&triangle, black());
+        let expected: HashSet<(u32, u32)> = shapes::triangle_fill_points(-2, -2, 3, -1, 1, 4)
+            .into_iter()
+            .filter(|&(x, y)| (0..8).contains(&x) && (0..8).contains(&y))
+            .map(|(x, y)| (x as u32, y as u32))
+            .collect();
+        assert_eq!(tri, expected);
+        assert!(!tri.is_empty());
+
+        let mut curve = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        let written = curve
+            .paint_curve(&[(-3, 4), (2, 2), (10, 4)], "纯黑", BrushSize::One)
+            .unwrap();
+        assert!(written > 0, "the visible arc must paint");
+        assert_eq!(curve.undo_len(), 1);
+    }
+
+    #[test]
+    fn geometry_out_of_range_coordinates_reject_the_whole_op() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes().to_vec();
+        let before_undo = canvas.undo_len();
+        let errors = [
+            canvas
+                .paint_line(-129, 0, 3, 3, "纯黑", BrushSize::One)
+                .unwrap_err(),
+            canvas
+                .paint_rect(0, 257, 3, 3, "纯黑", true, BrushSize::One)
+                .unwrap_err(),
+            canvas
+                .paint_triangle(0, 0, 300, 0, 1, 3, "纯黑", true, BrushSize::One)
+                .unwrap_err(),
+            canvas
+                .paint_circle(-300, 0, 4, "纯黑", true, BrushSize::One)
+                .unwrap_err(),
+            canvas
+                .paint_ellipse(0, 300, 4, 4, "纯黑", true, BrushSize::One)
+                .unwrap_err(),
+            canvas
+                .paint_diamond(0, -200, 4, 4, "纯黑", true, BrushSize::One)
+                .unwrap_err(),
+            canvas
+                .paint_curve(&[(0, 0), (2, 400)], "纯黑", BrushSize::One)
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert!(
+                matches!(&err, CanvasError::CoordinateOutOfRange { .. }),
+                "{err:?}"
+            );
+            let message = err.to_string();
+            assert!(message.contains("-128"), "{message}");
+            assert!(message.contains("256"), "{message}");
+        }
+        // The rejected calls changed nothing at all.
+        assert_eq!(canvas.codes(), before.as_slice());
+        assert_eq!(canvas.undo_len(), before_undo);
+        // The interval bounds themselves are legal.
+        assert!(
+            canvas
+                .paint_line(-128, 256, 0, 0, "纯黑", BrushSize::One)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn line_keeps_bead_state() {
         assert_drawing_state(|c, color, brush| {
             c.paint_line(0, 0, 5, 1, color, brush).unwrap();
@@ -1651,7 +1875,7 @@ mod tests {
     fn diamond_keeps_bead_state() {
         for fill in [false, true] {
             assert_drawing_state(|c, color, brush| {
-                c.paint_diamond(4, 4, 3, 2, color, fill, brush).unwrap();
+                c.paint_diamond(2, 2, 7, 5, color, fill, brush).unwrap();
             });
         }
     }
@@ -2503,10 +2727,17 @@ mod tests {
             .paint_curve(&[(0, 0)], "纯黑", BrushSize::One)
             .unwrap_err();
         assert!(matches!(err, CanvasError::InvalidOp { .. }));
-        let err = canvas
+        // A path point past the right edge but inside the coordinate range
+        // clips to the visible row instead of failing.
+        let mut clipped = Canvas::new(16, 16, PaletteMode::Colors24).unwrap();
+        let written = clipped
             .paint_curve(&[(0, 0), (99, 0)], "纯黑", BrushSize::One)
-            .unwrap_err();
-        assert!(matches!(err, CanvasError::OutOfBounds { .. }));
+            .unwrap();
+        assert_eq!(written, 16);
+        assert_eq!(
+            cells_with(&clipped, black()),
+            (0..16u32).map(|x| (x, 0)).collect()
+        );
     }
 
     #[test]
@@ -3136,15 +3367,7 @@ mod tests {
         ));
         assert!(is_unknown_color(
             canvas
-                .paint_diamond(
-                    2,
-                    2,
-                    MAX_DIAMOND_HALF_AXIS,
-                    MAX_DIAMOND_HALF_AXIS,
-                    "彩虹",
-                    true,
-                    BrushSize::One,
-                )
+                .paint_diamond(2, 2, MAX_AXIS, MAX_AXIS, "彩虹", true, BrushSize::One)
                 .unwrap_err()
         ));
         assert!(is_unknown_color(
@@ -3163,16 +3386,16 @@ mod tests {
 
     #[test]
     fn geometry_errors_outrank_unknown_color_on_shapes() {
-        // Geometry is validated before the color, so an out-of-bounds anchor or
-        // a zero size still reports the geometry problem even when the color is
-        // also invalid.
+        // Geometry is validated before the color, so an out-of-range coordinate
+        // or a zero size still reports the geometry problem even when the color
+        // is also invalid.
         let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
-        let anchor = canvas
-            .paint_circle(4, 0, MAX_AXIS, "彩虹", true, BrushSize::One)
+        let coordinate = canvas
+            .paint_circle(400, 0, MAX_AXIS, "彩虹", true, BrushSize::One)
             .unwrap_err();
         assert!(matches!(
-            anchor,
-            CanvasError::OutOfBounds { x: 4, y: 0, .. }
+            coordinate,
+            CanvasError::CoordinateOutOfRange { x: 400, y: 0 }
         ));
         let diameter = canvas
             .paint_circle(0, 0, 0, "彩虹", true, BrushSize::One)
@@ -3182,23 +3405,20 @@ mod tests {
             .paint_ellipse(0, 0, 4, 0, "彩虹", true, BrushSize::One)
             .unwrap_err();
         assert!(matches!(extent, CanvasError::InvalidOp { .. }));
-        let center = canvas
-            .paint_diamond(4, 0, 2, 2, "彩虹", true, BrushSize::One)
+        let sides = canvas
+            .paint_diamond(4, 0, 0, 2, "彩虹", true, BrushSize::One)
             .unwrap_err();
-        assert!(matches!(
-            center,
-            CanvasError::OutOfBounds { x: 4, y: 0, .. }
-        ));
+        assert!(matches!(sides, CanvasError::InvalidOp { .. }));
         let too_short = canvas
             .paint_curve(&[(0, 0)], "彩虹", BrushSize::One)
             .unwrap_err();
         assert!(matches!(too_short, CanvasError::InvalidOp { .. }));
         let waypoint = canvas
-            .paint_curve(&[(0, 0), (4, 0)], "彩虹", BrushSize::One)
+            .paint_curve(&[(0, 0), (4, 300)], "彩虹", BrushSize::One)
             .unwrap_err();
         assert!(matches!(
             waypoint,
-            CanvasError::OutOfBounds { x: 4, y: 0, .. }
+            CanvasError::CoordinateOutOfRange { x: 4, y: 300 }
         ));
         assert_eq!(canvas.undo_len(), 0);
     }
@@ -3387,7 +3607,7 @@ mod tests {
 
     /// Paint a line with brush 1 and assert it is a thin connected path:
     /// exact cell count, 8-connected, and no two cells sharing a major coordinate.
-    fn assert_line_paints_thin(canvas_size: u32, x0: u32, y0: u32, x1: u32, y1: u32) {
+    fn assert_line_paints_thin(canvas_size: u32, x0: i32, y0: i32, x1: i32, y1: i32) {
         let mut canvas = Canvas::new(canvas_size, canvas_size, PaletteMode::Colors24).unwrap();
         let written = canvas
             .paint_line(x0, y0, x1, y1, "纯黑", BrushSize::One)
@@ -3401,7 +3621,7 @@ mod tests {
             "line {x0},{y0}->{x1},{y1} painted extra cells"
         );
         assert_eq!(cells.len(), written);
-        assert!(cells.contains(&(x0, y0)) && cells.contains(&(x1, y1)));
+        assert!(cells.contains(&(x0 as u32, y0 as u32)) && cells.contains(&(x1 as u32, y1 as u32)));
         assert!(
             is_8_connected_region(&cells),
             "line {x0},{y0}->{x1},{y1} has a gap: {cells:?}"
@@ -3585,16 +3805,19 @@ mod tests {
     }
 
     #[test]
-    fn circle_anchor_out_of_bounds_errors_and_overflow_clips() {
+    fn circle_and_ellipse_off_canvas_anchors_clip_and_zero_sizes_error() {
+        // An anchor just off the canvas is a legal bounded coordinate: the
+        // footprint clips and a fully clipped call writes nothing and records
+        // no undo step.
         let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
-        let err = canvas
+        let circle = canvas
             .paint_circle(8, 0, 4, "纯黑", true, BrushSize::One)
-            .unwrap_err();
-        assert!(matches!(err, CanvasError::OutOfBounds { x: 8, y: 0, .. }));
-        let err = canvas
+            .unwrap();
+        assert_eq!(circle, 0);
+        let ellipse = canvas
             .paint_ellipse(0, 8, 4, 4, "纯黑", true, BrushSize::One)
-            .unwrap_err();
-        assert!(matches!(err, CanvasError::OutOfBounds { x: 0, y: 8, .. }));
+            .unwrap();
+        assert_eq!(ellipse, 0);
         assert_eq!(canvas.undo_len(), 0);
         assert!(
             rgbs(&canvas)
@@ -3699,22 +3922,22 @@ mod tests {
         let mut canvas = Canvas::new(16, 16, PaletteMode::Colors24).unwrap();
         let before = canvas.clone();
         let err = canvas
-            .paint_diamond(4, 4, 3, 2, "彩虹", true, BrushSize::One)
+            .paint_diamond(2, 2, 7, 5, "彩虹", true, BrushSize::One)
             .unwrap_err();
         assert!(matches!(err, CanvasError::UnknownColor { .. }));
         assert_eq!(rgbs(&canvas), rgbs(&before));
         assert_eq!(canvas.codes(), before.codes());
         assert_eq!(canvas.undo_len(), 0);
 
-        let oob = canvas
-            .paint_diamond(16, 0, 2, 2, "纯黑", true, BrushSize::One)
+        let zero = canvas
+            .paint_diamond(2, 2, 0, 5, "纯黑", true, BrushSize::One)
             .unwrap_err();
-        assert!(matches!(oob, CanvasError::OutOfBounds { x: 16, y: 0, .. }));
+        assert!(matches!(zero, CanvasError::InvalidOp { .. }));
         assert_eq!(canvas.undo_len(), 0);
         assert_eq!(rgbs(&canvas), rgbs(&before));
 
         canvas
-            .paint_diamond(6, 5, 3, 2, "纯黑", true, BrushSize::Eight)
+            .paint_diamond(3, 2, 7, 5, "纯黑", true, BrushSize::Eight)
             .unwrap();
         assert_eq!(canvas.undo_len(), 1);
         let cells = cells_with(&canvas, black());
@@ -3732,21 +3955,20 @@ mod tests {
             crate::pattern::counts(&via_pixels.frame())
         );
 
-        let expected: HashSet<(u32, u32)> = shapes::diamond_fill_points(6, 5, 3, 2)
+        let expected: HashSet<(u32, u32)> = shapes::diamond_fill_points(3, 2, 7, 5)
             .into_iter()
-            .filter(|&(x, y)| (0..16).contains(&x) && (0..16).contains(&y))
             .map(|(x, y)| (x as u32, y as u32))
             .collect();
         assert_eq!(cells, expected);
         // Brush is ignored for fills: the same diamond with brush 1 matches.
         let mut thin = Canvas::new(16, 16, PaletteMode::Colors24).unwrap();
-        thin.paint_diamond(6, 5, 3, 2, "纯黑", true, BrushSize::One)
+        thin.paint_diamond(3, 2, 7, 5, "纯黑", true, BrushSize::One)
             .unwrap();
         assert_eq!(rgbs(&canvas), rgbs(&thin));
 
         let after = rgbs(&canvas);
         canvas
-            .paint_diamond(2, 2, 4, 4, "正红", false, BrushSize::One)
+            .paint_diamond(2, 2, 5, 5, "正红", false, BrushSize::One)
             .unwrap();
         assert_eq!(canvas.undo_len(), 2);
         canvas.undo(1).unwrap();
@@ -3755,84 +3977,66 @@ mod tests {
     }
 
     #[test]
-    fn diamond_clips_past_the_edge_and_caps_half_axes() {
+    fn diamond_clips_past_the_edges_and_caps_the_sides_at_512() {
+        // A bounding box leaving the canvas at the bottom right keeps only its
+        // on-canvas cells; the hand-computed 4x4 silhouette is 2,4,4,2.
         let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
         let written = canvas
-            .paint_diamond(0, 0, 3, 2, "纯黑", true, BrushSize::One)
+            .paint_diamond(5, 3, 4, 4, "纯黑", true, BrushSize::One)
             .unwrap();
         let cells = cells_with(&canvas, black());
-        let expected: HashSet<(u32, u32)> = shapes::diamond_fill_points(0, 0, 3, 2)
-            .into_iter()
-            .filter(|&(x, y)| (0..8).contains(&x) && (0..8).contains(&y))
-            .map(|(x, y)| (x as u32, y as u32))
-            .collect();
+        let expected: HashSet<(u32, u32)> = HashSet::from([
+            (6, 3),
+            (7, 3),
+            (5, 4),
+            (6, 4),
+            (7, 4),
+            (5, 5),
+            (6, 5),
+            (7, 5),
+            (6, 6),
+            (7, 6),
+        ]);
         assert_eq!(cells, expected);
         assert_eq!(written, expected.len());
-        assert!(
-            shapes::diamond_fill_points(0, 0, 3, 2)
-                .iter()
-                .any(|&(x, y)| x < 0 || y < 0),
-            "fixture should extend past the top-left"
-        );
-        assert!(cells.contains(&(0, 0)));
-        assert!(!cells.contains(&(3, 2)));
 
-        let mut right = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
-        right
-            .paint_diamond(7, 3, 3, 2, "纯黑", true, BrushSize::One)
+        // The same box over the top-left corner clips the other way and keeps
+        // the mirrored silhouette: rows 3,3,2 inside the canvas.
+        let mut corner = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        corner
+            .paint_diamond(-1, -1, 4, 4, "纯黑", true, BrushSize::One)
             .unwrap();
-        let right_cells = cells_with(&right, black());
-        let right_expected: HashSet<(u32, u32)> = shapes::diamond_fill_points(7, 3, 3, 2)
-            .into_iter()
-            .filter(|&(x, y)| (0..8).contains(&x) && (0..8).contains(&y))
-            .map(|(x, y)| (x as u32, y as u32))
-            .collect();
-        assert_eq!(right_cells, right_expected);
-        assert!(
-            shapes::diamond_fill_points(7, 3, 3, 2)
-                .iter()
-                .any(|&(x, _)| x >= 8)
+        let corner_cells = cells_with(&corner, black());
+        assert_eq!(
+            corner_cells,
+            HashSet::from([
+                (0, 0),
+                (1, 0),
+                (2, 0),
+                (0, 1),
+                (1, 1),
+                (2, 1),
+                (0, 2),
+                (1, 2)
+            ])
         );
 
+        // Sides above 512 clamp at 512; one side less stays distinguishable.
         let mut huge = Canvas::new(128, 128, PaletteMode::Colors24).unwrap();
         huge.paint_diamond(0, 0, u32::MAX, 200, "纯黑", true, BrushSize::One)
             .unwrap();
         let mut capped = Canvas::new(128, 128, PaletteMode::Colors24).unwrap();
         capped
-            .paint_diamond(
-                0,
-                0,
-                MAX_DIAMOND_HALF_AXIS,
-                200,
-                "纯黑",
-                true,
-                BrushSize::One,
-            )
+            .paint_diamond(0, 0, MAX_AXIS, 200, "纯黑", true, BrushSize::One)
             .unwrap();
         assert_eq!(rgbs(&huge), rgbs(&capped));
         let mut also = Canvas::new(128, 128, PaletteMode::Colors24).unwrap();
-        also.paint_diamond(
-            0,
-            0,
-            MAX_DIAMOND_HALF_AXIS + 1,
-            200,
-            "纯黑",
-            true,
-            BrushSize::One,
-        )
-        .unwrap();
+        also.paint_diamond(0, 0, MAX_AXIS + 1, 200, "纯黑", true, BrushSize::One)
+            .unwrap();
         assert_eq!(rgbs(&huge), rgbs(&also));
         let mut smaller = Canvas::new(128, 128, PaletteMode::Colors24).unwrap();
         smaller
-            .paint_diamond(
-                0,
-                0,
-                MAX_DIAMOND_HALF_AXIS - 1,
-                200,
-                "纯黑",
-                true,
-                BrushSize::One,
-            )
+            .paint_diamond(0, 0, MAX_AXIS - 1, 200, "纯黑", true, BrushSize::One)
             .unwrap();
         assert_ne!(rgbs(&huge), rgbs(&smaller));
 
@@ -3841,15 +4045,7 @@ mod tests {
             .unwrap();
         let mut tall_cap = Canvas::new(128, 128, PaletteMode::Colors24).unwrap();
         tall_cap
-            .paint_diamond(
-                0,
-                0,
-                200,
-                MAX_DIAMOND_HALF_AXIS,
-                "纯黑",
-                true,
-                BrushSize::One,
-            )
+            .paint_diamond(0, 0, 200, MAX_AXIS, "纯黑", true, BrushSize::One)
             .unwrap();
         assert_eq!(rgbs(&tall), rgbs(&tall_cap));
     }
@@ -3857,10 +4053,10 @@ mod tests {
     #[test]
     fn diamond_stroke_stays_hollow_and_brush_thickens_it() {
         let mut thin = Canvas::new(24, 24, PaletteMode::Colors24).unwrap();
-        thin.paint_diamond(10, 10, 6, 5, "纯黑", false, BrushSize::One)
+        thin.paint_diamond(4, 5, 13, 11, "纯黑", false, BrushSize::One)
             .unwrap();
         let thin_cells = cells_with(&thin, black());
-        let fill: HashSet<(u32, u32)> = shapes::diamond_fill_points(10, 10, 6, 5)
+        let fill: HashSet<(u32, u32)> = shapes::diamond_fill_points(4, 5, 13, 11)
             .into_iter()
             .map(|(x, y)| (x as u32, y as u32))
             .collect();
@@ -3875,7 +4071,7 @@ mod tests {
 
         let mut thick = Canvas::new(24, 24, PaletteMode::Colors24).unwrap();
         thick
-            .paint_diamond(10, 10, 6, 5, "纯黑", false, BrushSize::Two)
+            .paint_diamond(4, 5, 13, 11, "纯黑", false, BrushSize::Two)
             .unwrap();
         let thick_cells = cells_with(&thick, black());
         assert!(thin_cells.is_subset(&thick_cells));
@@ -3889,7 +4085,7 @@ mod tests {
 
     #[test]
     fn curves_paint_contiguous_paths() {
-        let cases: [&[(u32, u32)]; 3] = [
+        let cases: [&[(i32, i32)]; 3] = [
             &[(1, 12), (8, 1), (15, 12)],
             &[(1, 15), (1, 1), (15, 1), (15, 15)],
             &[(1, 8), (5, 1), (11, 15), (15, 8), (12, 2)],
@@ -3898,11 +4094,13 @@ mod tests {
             let mut canvas = Canvas::new(16, 16, PaletteMode::Colors24).unwrap();
             canvas.paint_curve(points, "纯黑", BrushSize::One).unwrap();
             let cells = cells_with(&canvas, black());
-            assert!(cells.contains(&points[0]), "curve missing start");
-            assert!(
-                cells.contains(&points[points.len() - 1]),
-                "curve missing end"
+            let start = (points[0].0 as u32, points[0].1 as u32);
+            let end = (
+                points[points.len() - 1].0 as u32,
+                points[points.len() - 1].1 as u32,
             );
+            assert!(cells.contains(&start), "curve missing start");
+            assert!(cells.contains(&end), "curve missing end");
             assert!(
                 is_8_connected_region(&cells),
                 "curve {points:?} has a gap ({ } cells)",
@@ -4155,16 +4353,16 @@ mod tests {
                 "ellipse brush {brush:?}"
             );
 
-            // The diamond's left and top tips sit outside the canvas, so its
+            // The diamond's left and top sides sit outside the canvas, so its
             // stroke reaches negative coordinates; only the down-right brush
             // footprint lets those points touch the canvas.
             let mut diamond = Canvas::new(W, H, PaletteMode::Colors24).unwrap();
             diamond
-                .paint_diamond(1, 1, 6, 4, "纯黑", false, brush)
+                .paint_diamond(-4, -3, 10, 8, "纯黑", false, brush)
                 .unwrap();
             assert_eq!(
                 cells_with(&diamond, black()),
-                stamped(&shapes::diamond_stroke_points(1, 1, 6, 4), brush),
+                stamped(&shapes::diamond_stroke_points(-4, -3, 10, 8), brush),
                 "diamond brush {brush:?}"
             );
             assert_eq!(diamond.undo_len(), 1, "diamond brush {brush:?}");
@@ -4217,11 +4415,11 @@ mod tests {
     #[test]
     fn maximal_diamond_hits_the_canvas_only_when_filled() {
         let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
-        // A maximal diamond stroke hugs `|x| + |y| = 255`. The canvas corner
-        // lies inside that diamond, far from the outline, so no brush stamp
-        // reaches it and the fully clipped call records no undo step.
+        // A 255x255 diamond centered on the canvas: its 1-cell outline hugs the
+        // bounding box far outside the canvas, so no brush stamp reaches the
+        // canvas and the fully clipped call records no undo step.
         let written = canvas
-            .paint_diamond(0, 0, 255, 255, "纯黑", false, BrushSize::Eight)
+            .paint_diamond(-123, -123, 255, 255, "纯黑", false, BrushSize::Eight)
             .unwrap();
         assert_eq!(written, 0);
         assert_eq!(canvas.undo_len(), 0);
@@ -4230,9 +4428,9 @@ mod tests {
                 .iter()
                 .all(|pixel| *pixel == PaletteMode::Colors24.white_rgb())
         );
-        // The same shape as a fill covers the canvas corner.
+        // The same bounding box as a fill covers the canvas completely.
         let filled = canvas
-            .paint_diamond(0, 0, 255, 255, "纯黑", true, BrushSize::Eight)
+            .paint_diamond(-123, -123, 255, 255, "纯黑", true, BrushSize::Eight)
             .unwrap();
         assert_eq!(filled, 64);
         assert_eq!(canvas.undo_len(), 1);

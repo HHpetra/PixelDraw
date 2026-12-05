@@ -1,7 +1,7 @@
 use rmcp::schemars;
 use serde::Deserialize;
 
-use crate::canvas::{MAX_SIZE, PixelUpdate};
+use crate::canvas::{COORD_MAX, COORD_MIN, MAX_SIZE, PixelUpdate};
 
 pub(crate) const MAX_PIXEL_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_STAMPS: usize = 65_536;
@@ -123,15 +123,19 @@ pub(crate) struct DrawPixelsRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawLineRequest {
-    /// 起点 X，必须在图纸范围内
-    pub(crate) x0: u32,
-    /// 起点 Y
-    pub(crate) y0: u32,
-    /// 终点 X
-    pub(crate) x1: u32,
-    /// 终点 Y
-    pub(crate) y1: u32,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
+    /// 起点 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x0: i32,
+    /// 起点 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y0: i32,
+    /// 终点 X。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x1: i32,
+    /// 终点 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y1: i32,
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
     /// 线宽笔刷：1、2、4 或 8，默认 1。按画笔大小加粗，不要求网格对齐。
     #[serde(default)]
@@ -142,15 +146,19 @@ pub(crate) struct DrawLineRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawRectRequest {
-    /// 对角起点 X（可大于 x1，自动归一化）
-    pub(crate) x0: u32,
-    /// 对角起点 Y
-    pub(crate) y0: u32,
-    /// 对角终点 X
-    pub(crate) x1: u32,
-    /// 对角终点 Y
-    pub(crate) y1: u32,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
+    /// 对角起点 X（可大于 x1，自动归一化）。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x0: i32,
+    /// 对角起点 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y0: i32,
+    /// 对角终点 X。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x1: i32,
+    /// 对角终点 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y1: i32,
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
     /// true 为填充，false 为描边
     pub(crate) fill: bool,
@@ -163,19 +171,25 @@ pub(crate) struct DrawRectRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawTriangleRequest {
-    /// 顶点 A 的 X，必须在图纸内
-    pub(crate) x0: u32,
-    /// 顶点 A 的 Y
-    pub(crate) y0: u32,
-    /// 顶点 B 的 X
-    pub(crate) x1: u32,
-    /// 顶点 B 的 Y
-    pub(crate) y1: u32,
-    /// 顶点 C 的 X
-    pub(crate) x2: u32,
-    /// 顶点 C 的 Y
-    pub(crate) y2: u32,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
+    /// 顶点 A 的 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x0: i32,
+    /// 顶点 A 的 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y0: i32,
+    /// 顶点 B 的 X。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x1: i32,
+    /// 顶点 B 的 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y1: i32,
+    /// 顶点 C 的 X。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x2: i32,
+    /// 顶点 C 的 Y。同 x0 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y2: i32,
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
     /// true 为填充，false 为描边
     pub(crate) fill: bool,
@@ -188,14 +202,16 @@ pub(crate) struct DrawTriangleRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawCircleRequest {
-    /// 占据方形的左上角 X，必须在图纸内；右侧超出部分裁剪
-    pub(crate) x: u32,
-    /// 占据方形的左上角 Y，必须在图纸内；下方超出部分裁剪
-    pub(crate) y: u32,
+    /// 占据方形的左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x: i32,
+    /// 占据方形的左上角 Y。同 x 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y: i32,
     /// 直径（格子数），必须 ≥ 1；超过 512 按 512。圆占据 diameter×diameter 格
     #[schemars(range(min = 1))]
     pub(crate) diameter: u32,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
     /// true 为填充，false 为该填充的 1 格轮廓
     pub(crate) fill: bool,
@@ -208,14 +224,48 @@ pub(crate) struct DrawCircleRequest {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawEllipseRequest {
-    /// 占据矩形的左上角 X，必须在图纸内；右侧超出部分裁剪
-    pub(crate) x: u32,
-    /// 占据矩形的左上角 Y，必须在图纸内；下方超出部分裁剪
-    pub(crate) y: u32,
+    /// 占据矩形的左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x: i32,
+    /// 占据矩形的左上角 Y。同 x 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y: i32,
     /// 宽度（格子数），必须 ≥ 1；超过 512 按 512
     #[schemars(range(min = 1))]
     pub(crate) width: u32,
     /// 高度（格子数），必须 ≥ 1；超过 512 按 512。宽高相等时与同直径的圆逐格相同
+    #[schemars(range(min = 1))]
+    pub(crate) height: u32,
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
+    pub(crate) color: String,
+    /// true 为填充，false 为该填充的 1 格轮廓
+    pub(crate) fill: bool,
+    /// 描边线宽笔刷 1/2/4/8，默认 1；填充时忽略
+    #[serde(default)]
+    #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
+    pub(crate) brush: Option<u32>,
+}
+
+/// The single `diamond` request and the `draw_batch` `diamond` op payload (the
+/// op wraps this very struct).
+///
+/// `Deserialize` is hand-written (see below) so the retired `cx`/`cy`/`rx`/`ry`
+/// fail by name instead of as generic unknown fields; strictness and the error
+/// text for ordinary typos stay exactly the derive's. The `deny_unknown_fields`
+/// attribute keeps `additionalProperties: false` in the JSON Schema.
+#[derive(Debug, Clone, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DrawDiamondRequest {
+    /// 外接矩形左上角 X。几何坐标为有界有符号整数：范围内的负坐标与右下越界自动裁剪，范围外整次拒绝
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) x: i32,
+    /// 外接矩形左上角 Y。同 x 的范围与裁剪规则
+    #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
+    pub(crate) y: i32,
+    /// 外接矩形宽度（格子数），必须 ≥ 1；超过 512 按 512。奇数与偶数宽高的填充都严格左右、上下对称
+    #[schemars(range(min = 1))]
+    pub(crate) width: u32,
+    /// 外接矩形高度（格子数），必须 ≥ 1；超过 512 按 512。格心落在菱形内才计入
     #[schemars(range(min = 1))]
     pub(crate) height: u32,
     /// 规范化色号（当前色表的中文名或 MARD 色号）
@@ -228,38 +278,136 @@ pub(crate) struct DrawEllipseRequest {
     pub(crate) brush: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DrawDiamondRequest {
-    /// 中心格 X，必须在图纸内。不是左上角锚点；越过边缘的部分裁剪
-    pub(crate) cx: u32,
-    /// 中心格 Y，必须在图纸内。不是左上角锚点；越过边缘的部分裁剪
-    pub(crate) cy: u32,
-    /// 水平菱形半轴（从中心格向一侧的格数）。宽度为 2*rx+1。超过 255 按 255。不是已废止的椭圆 rx
-    pub(crate) rx: u32,
-    /// 垂直菱形半轴（从中心格向一侧的格数）。高度为 2*ry+1。超过 255 按 255。不是已废止的椭圆 ry
-    pub(crate) ry: u32,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
-    pub(crate) color: String,
-    /// true 为填充，false 为该填充的 1 格轮廓
-    pub(crate) fill: bool,
-    /// 描边线宽笔刷 1/2/4/8，默认 1；填充时忽略
-    #[serde(default)]
-    #[schemars(with = "u32", extend("enum" = [1, 2, 4, 8]))]
-    pub(crate) brush: Option<u32>,
+impl DrawDiamondRequest {
+    /// The wire field set, shared by the deserializer and its error texts.
+    const FIELDS: &'static [&'static str] =
+        &["x", "y", "width", "height", "color", "fill", "brush"];
+    /// The retired center/half-axis parameters that must fail by name.
+    const RETIRED: &'static [&'static str] = &["cx", "cy", "rx", "ry"];
 }
+
+/// Field-by-field map visitor: the retired `cx`/`cy`/`rx`/`ry` produce the
+/// "retired parameter" error naming the bounding-box replacement, ordinary
+/// unknown fields and missing fields keep the derive's standard wording.
+struct DrawDiamondVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DrawDiamondVisitor {
+    type Value = DrawDiamondRequest;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("diamond 参数对象（x、y、width、height、color、fill、brush）")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        use serde::de::Error as _;
+        let mut x = None;
+        let mut y = None;
+        let mut width = None;
+        let mut height = None;
+        let mut color = None;
+        let mut fill = None;
+        let mut brush = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "x" => {
+                    if x.is_some() {
+                        return Err(A::Error::duplicate_field("x"));
+                    }
+                    x = Some(map.next_value::<i32>()?);
+                }
+                "y" => {
+                    if y.is_some() {
+                        return Err(A::Error::duplicate_field("y"));
+                    }
+                    y = Some(map.next_value::<i32>()?);
+                }
+                "width" => {
+                    if width.is_some() {
+                        return Err(A::Error::duplicate_field("width"));
+                    }
+                    width = Some(map.next_value::<u32>()?);
+                }
+                "height" => {
+                    if height.is_some() {
+                        return Err(A::Error::duplicate_field("height"));
+                    }
+                    height = Some(map.next_value::<u32>()?);
+                }
+                "color" => {
+                    if color.is_some() {
+                        return Err(A::Error::duplicate_field("color"));
+                    }
+                    color = Some(map.next_value::<String>()?);
+                }
+                "fill" => {
+                    if fill.is_some() {
+                        return Err(A::Error::duplicate_field("fill"));
+                    }
+                    fill = Some(map.next_value::<bool>()?);
+                }
+                "brush" => {
+                    if brush.is_some() {
+                        return Err(A::Error::duplicate_field("brush"));
+                    }
+                    brush = Some(map.next_value::<Option<u32>>()?);
+                }
+                other if DrawDiamondRequest::RETIRED.contains(&other) => {
+                    return Err(A::Error::custom(format!(
+                        "diamond 的旧参数 {} 已废弃、不可再传入（本次传入：{other}）；\
+                         diamond 现用左上角外接矩形 x、y、width、height 指定：\
+                         宽和高至少 1，超过 512 按 512，奇数与偶数宽高都支持。",
+                        DrawDiamondRequest::RETIRED.join("、")
+                    )));
+                }
+                other => return Err(A::Error::unknown_field(other, DrawDiamondRequest::FIELDS)),
+            }
+        }
+        Ok(DrawDiamondRequest {
+            x: x.ok_or_else(|| A::Error::missing_field("x"))?,
+            y: y.ok_or_else(|| A::Error::missing_field("y"))?,
+            width: width.ok_or_else(|| A::Error::missing_field("width"))?,
+            height: height.ok_or_else(|| A::Error::missing_field("height"))?,
+            color: color.ok_or_else(|| A::Error::missing_field("color"))?,
+            fill: fill.ok_or_else(|| A::Error::missing_field("fill"))?,
+            brush: brush.flatten(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for DrawDiamondRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_struct("DrawDiamondRequest", Self::FIELDS, DrawDiamondVisitor)
+    }
+}
+
+/// Schema stand-in for one bounded signed coordinate, so the `points` items of
+/// `curve` publish the same `COORD_MIN..=COORD_MAX` range as the plain
+/// coordinate fields. Deserialization still uses plain `i32` pairs.
+#[allow(dead_code)] // Schema-only marker type: the field is never read.
+#[derive(schemars::JsonSchema)]
+pub(crate) struct BoundedCoord(#[schemars(range(min = COORD_MIN, max = COORD_MAX))] i32);
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawCurveRequest {
-    /// 路径点列表，每项为 [x, y]，至少 2 个点、最多 1024 个点，且都必须在图纸内。
+    /// 路径点列表，每项为 [x, y]，至少 2 个点、最多 1024 个点。
     /// 2 点画直线；3 点为二次贝塞尔（中点为控制点）；4 点为三次贝塞尔（中间两点为控制点）；5 点及以上为过点平滑样条（Catmull-Rom，曲线经过每个点）。
+    /// 每个路径点都是有界有符号坐标：范围内的负坐标与右下越界自动裁剪出贴边曲线，范围外整次拒绝。
     // `minItems` 2 mirrors `Canvas::paint_curve`'s "at least 2 path points"
     // rejection and `maxItems` reads `MAX_CURVE_POINTS` directly, so neither
     // bound can drift from the runtime limit (locked in `mod tests`).
-    #[schemars(extend("minItems" = 2, "maxItems" = MAX_CURVE_POINTS))]
-    pub(crate) points: Vec<[u32; 2]>,
-    /// 规范化色号（当前色表的中文名或 MARD 色号）
+    #[schemars(
+        with = "Vec<[BoundedCoord; 2]>",
+        extend("minItems" = 2, "maxItems" = MAX_CURVE_POINTS)
+    )]
+    pub(crate) points: Vec<[i32; 2]>,
+    /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
     /// 线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 draw_pixels 一致），坐标不必对齐网格。
     #[serde(default)]
@@ -357,7 +505,7 @@ pub(crate) enum DrawOp {
     Circle(DrawCircleRequest),
     /// 椭圆。左上角 (x,y)，宽 width、高 height（≥1，超过 512 按 512）
     Ellipse(DrawEllipseRequest),
-    /// 像素菱形。中心格 (cx, cy) 与菱形半轴 rx、ry（宽高为 2*rx+1 与 2*ry+1，总是奇数；超过 255 按 255）
+    /// 像素菱形。左上角 (x, y) 与外接矩形宽 width、高 height（≥1，超过 512 按 512，奇数与偶数宽高都支持），格心落在菱形内才计入；fill=false 取该填充的 1 格轮廓。旧参数 cx、cy、rx、ry 已废弃，传入会报错
     Diamond(DrawDiamondRequest),
     /// 曲线：points 为 [x,y] 列表；2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条
     Curve(DrawCurveRequest),
@@ -613,31 +761,31 @@ mod tests {
     }
 
     #[test]
-    fn diamond_rejects_unknown_fields_and_keeps_half_axes() {
+    fn diamond_uses_the_bounding_box_and_rejects_unknown_fields() {
         let diamond: DrawDiamondRequest = serde_json::from_str(
-            r#"{"cx":3,"cy":4,"rx":2,"ry":5,"color":"纯黑","fill":true,"brush":2}"#,
+            r#"{"x":3,"y":4,"width":2,"height":5,"color":"纯黑","fill":true,"brush":2}"#,
         )
         .unwrap();
         assert_eq!(
             (
-                diamond.cx,
-                diamond.cy,
-                diamond.rx,
-                diamond.ry,
+                diamond.x,
+                diamond.y,
+                diamond.width,
+                diamond.height,
                 diamond.brush
             ),
             (3, 4, 2, 5, Some(2))
         );
         for json in [
-            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"x":0}"#,
-            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"y":0}"#,
-            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"width":5}"#,
-            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"height":5}"#,
-            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"diameter":5}"#,
-            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"radius":2}"#,
-            r#"{"x":0,"y":0,"width":5,"height":5,"color":"纯黑","fill":true}"#,
-            r#"{"cx":1,"cy":1,"color":"纯黑","fill":true}"#,
-            r#"{"cx":1,"cy":1,"rx":-1,"ry":2,"color":"纯黑","fill":true}"#,
+            r#"{"x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"cx":0}"#,
+            r#"{"x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"cy":0}"#,
+            r#"{"x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"rx":5}"#,
+            r#"{"x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"ry":5}"#,
+            r#"{"x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"diameter":5}"#,
+            r#"{"x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"radius":2}"#,
+            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true}"#,
+            r#"{"x":1,"y":1,"color":"纯黑","fill":true}"#,
+            r#"{"x":1,"y":1,"width":-2,"height":2,"color":"纯黑","fill":true}"#,
         ] {
             assert!(
                 serde_json::from_str::<DrawDiamondRequest>(json).is_err(),
@@ -645,7 +793,7 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<DrawOp>(
-            r#"{"type":"diamond","cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true,"width":4}"#
+            r#"{"type":"diamond","x":1,"y":1,"width":2,"height":2,"color":"纯黑","fill":true,"width2":4}"#
         )
         .is_err());
         assert!(serde_json::from_str::<DrawOp>(
@@ -653,20 +801,68 @@ mod tests {
         )
         .is_err());
         let op: DrawOp = serde_json::from_str(
-            r#"{"type":"diamond","cx":4,"cy":5,"rx":0,"ry":3,"color":"纯黑","fill":false}"#,
+            r#"{"type":"diamond","x":4,"y":5,"width":1,"height":7,"color":"纯黑","fill":false}"#,
         )
         .unwrap();
         assert!(matches!(
             op,
             DrawOp::Diamond(DrawDiamondRequest {
-                cx: 4,
-                cy: 5,
-                rx: 0,
-                ry: 3,
+                x: 4,
+                y: 5,
+                width: 1,
+                height: 7,
                 fill: false,
                 ..
             })
         ));
+    }
+
+    /// #59 (T4): the retired diamond parameters `cx`/`cy`/`rx`/`ry` fail by
+    /// name — the error points at the retired parameter and says the diamond
+    /// now takes the top-left bounding box `x`/`y`/`width`/`height`, because a
+    /// generic unknown-field error alone never tells the caller the parameter
+    /// was retired rather than mistyped.
+    #[test]
+    fn diamond_names_the_retired_parameters_in_the_error() {
+        for json in [
+            r#"{"cx":1,"cy":1,"rx":2,"ry":2,"color":"纯黑","fill":true}"#,
+            r#"{"x":1,"y":1,"width":5,"height":5,"color":"纯黑","fill":true,"cx":0}"#,
+            r#"{"x":1,"y":1,"width":5,"height":5,"color":"纯黑","fill":true,"cy":0}"#,
+            r#"{"x":1,"y":1,"width":5,"height":5,"color":"纯黑","fill":true,"rx":2}"#,
+            r#"{"x":1,"y":1,"width":5,"height":5,"color":"纯黑","fill":true,"ry":2}"#,
+        ] {
+            let err = serde_json::from_str::<DrawDiamondRequest>(json)
+                .unwrap_err()
+                .to_string();
+            for name in ["cx", "cy", "rx", "ry"] {
+                assert!(err.contains(name), "{json}: {err}");
+            }
+            assert!(err.contains("废弃"), "{json}: {err}");
+            assert!(err.contains("外接矩形"), "{json}: {err}");
+            for name in ["x", "y", "width", "height"] {
+                assert!(err.contains(name), "{json}: {err}");
+            }
+        }
+        // The batch payload reports the same error text as the single request.
+        let single = serde_json::from_value::<DrawDiamondRequest>(serde_json::json!({
+            "x": 1, "y": 1, "width": 5, "height": 5, "color": "纯黑", "fill": true, "rx": 2
+        }))
+        .unwrap_err()
+        .to_string();
+        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "diamond", "x": 1, "y": 1, "width": 5, "height": 5, "color": "纯黑", "fill": true, "rx": 2
+        }))
+        .unwrap_err()
+        .to_string();
+        assert_eq!(batch, single);
+        // An ordinary typo keeps the standard unknown-field rejection.
+        let err = serde_json::from_str::<DrawDiamondRequest>(
+            r#"{"x":1,"y":1,"width":5,"height":5,"color":"纯黑","fill":true,"radius":2}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(err.contains("radius"), "{err}");
     }
 
     fn find_properties_with<'a>(
@@ -938,10 +1134,10 @@ mod tests {
         );
         assert_strict::<DrawDiamondRequest>(
             "draw_diamond",
-            r#"{"cx":2,"cy":2,"rx":1,"ry":1,"color":"纯黑","fill":true}"#,
+            r#"{"x":2,"y":2,"width":3,"height":3,"color":"纯黑","fill":true}"#,
             &[
-                r#"{"cx":2,"cy":2,"rx":1,"ry":1,"color":"纯黑","fill":true,"x":0}"#,
-                r#"{"cx":2,"cy":2,"rx":1,"ry":1,"color":"纯黑","fill":true,"radius":1}"#,
+                r#"{"x":2,"y":2,"width":3,"height":3,"color":"纯黑","fill":true,"radius":1}"#,
+                r#"{"x":2,"y":2,"width":3,"height":3,"color":"纯黑","fill":true,"diameter":2}"#,
             ],
         );
         assert_strict::<DrawCurveRequest>(
@@ -1162,8 +1358,8 @@ mod tests {
     }
 
     /// Every `draw_batch` op payload rejects unknown fields exactly like its
-    /// single-tool request, including the retired circle/ellipse parameters,
-    /// while the diamond half-axes `rx`/`ry` stay legal on `diamond`.
+    /// single-tool request, including the retired circle/ellipse parameters
+    /// and the retired diamond `cx`/`cy`/`rx`/`ry`.
     #[test]
     fn draw_batch_ops_reject_unknown_fields() {
         let valid = [
@@ -1172,7 +1368,7 @@ mod tests {
             r#"{"type":"triangle","x0":0,"y0":0,"x1":3,"y1":0,"x2":1,"y2":3,"color":"纯黑","fill":false}"#,
             r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true}"#,
             r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true}"#,
-            r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":0,"color":"纯黑","fill":false}"#,
+            r#"{"type":"diamond","x":2,"y":2,"width":1,"height":3,"color":"纯黑","fill":false}"#,
             r#"{"type":"curve","points":[[0,0],[4,4]],"color":"纯黑"}"#,
             r#"{"type":"flood_fill","x":0,"y":0,"color":"纯黑"}"#,
             r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2}"#,
@@ -1189,7 +1385,7 @@ mod tests {
             r#"{"type":"triangle","x0":0,"y0":0,"x1":3,"y1":0,"x2":1,"y2":3,"color":"纯黑","fill":false,"width":2}"#,
             r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"bg_color":"纯黑"}"#,
             r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"format":"png"}"#,
-            r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":0,"color":"纯黑","fill":false,"width":2}"#,
+            r#"{"type":"diamond","x":2,"y":2,"width":1,"height":3,"color":"纯黑","fill":false,"diameter":2}"#,
             r#"{"type":"curve","points":[[0,0],[4,4]],"color":"纯黑","width":2}"#,
             r#"{"type":"flood_fill","x":0,"y":0,"color":"纯黑","tolerance":2}"#,
             r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2,"offset_x":1}"#,
@@ -1208,8 +1404,8 @@ mod tests {
             r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"radius":2}"#,
             r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"rx":2}"#,
             r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":2,"color":"纯黑","fill":true,"ry":2}"#,
-            // The diamond keeps its own rx/ry half-axes but nothing else.
-            r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":0,"color":"纯黑","fill":false,"radius":1}"#,
+            // The diamond keeps only its bounding-box sides and nothing else.
+            r#"{"type":"diamond","x":2,"y":2,"width":1,"height":3,"color":"纯黑","fill":false,"radius":1}"#,
         ];
         for json in bad {
             let err = serde_json::from_str::<DrawOp>(json)
@@ -1296,6 +1492,24 @@ mod tests {
                 "replace_color",
                 "triangle",
             ]
+        );
+        // #59 (T4): the diamond payload's field set is frozen to the bounding
+        // box contract — the retired `cx`/`cy`/`rx`/`ry` are gone.
+        let diamond = variants
+            .iter()
+            .find(|variant| variant["properties"]["type"]["const"] == "diamond")
+            .expect("diamond variant");
+        let mut diamond_fields: Vec<&str> = diamond["properties"]
+            .as_object()
+            .expect("diamond properties")
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "type")
+            .collect();
+        diamond_fields.sort_unstable();
+        assert_eq!(
+            diamond_fields,
+            ["brush", "color", "fill", "height", "width", "x", "y"]
         );
     }
 
@@ -1415,6 +1629,79 @@ mod tests {
                 .paint_curve(&[(0, 0), (1, 1)], "纯黑", BrushSize::One)
                 .is_ok()
         );
+    }
+
+    /// #59 (T4): the machine-readable JSON Schema bounds match the runtime
+    /// coordinate contract one-for-one — every geometry coordinate of the
+    /// seven primitives (curve path points included) declares the signed
+    /// `COORD_MIN..=COORD_MAX` range, the diamond sides declare `>= 1` with no
+    /// maximum (they clamp at 512 at runtime), and the diamond payload stays
+    /// strict (`additionalProperties: false` rejects the retired fields).
+    #[test]
+    fn geometry_coordinates_and_diamond_bounds_are_machine_readable() {
+        fn assert_coord_range(schema: &serde_json::Value, owner: &str, name: &str) {
+            let field = &schema["properties"][name];
+            assert_eq!(field["type"], "integer", "{owner}.{name}: {field}");
+            assert_eq!(field["minimum"], COORD_MIN, "{owner}.{name}: {field}");
+            assert_eq!(field["maximum"], COORD_MAX, "{owner}.{name}: {field}");
+        }
+        for (request, coords) in [
+            (
+                serde_json::to_value(schemars::schema_for!(DrawLineRequest)).unwrap(),
+                ["x0", "y0", "x1", "y1"].as_slice(),
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(DrawRectRequest)).unwrap(),
+                ["x0", "y0", "x1", "y1"].as_slice(),
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(DrawTriangleRequest)).unwrap(),
+                ["x0", "y0", "x1", "y1", "x2", "y2"].as_slice(),
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(DrawCircleRequest)).unwrap(),
+                ["x", "y"].as_slice(),
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(DrawEllipseRequest)).unwrap(),
+                ["x", "y"].as_slice(),
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(DrawDiamondRequest)).unwrap(),
+                ["x", "y"].as_slice(),
+            ),
+        ] {
+            for name in coords {
+                assert_coord_range(&request, "request", name);
+            }
+        }
+        // Curve path points are pairs of the same signed coordinates (the item
+        // schema is a `$ref` into the schema's `$defs`, so follow it).
+        let curve = serde_json::to_value(schemars::schema_for!(DrawCurveRequest)).unwrap();
+        let mut item = &curve["properties"]["points"]["items"]["items"];
+        while let Some(reference) = item.get("$ref").and_then(|r| r.as_str()) {
+            item = curve
+                .pointer(reference.trim_start_matches('#'))
+                .unwrap_or_else(|| panic!("unresolvable $ref {reference} in {curve}"));
+        }
+        assert_eq!(item["minimum"], COORD_MIN, "{item}");
+        assert_eq!(item["maximum"], COORD_MAX, "{item}");
+
+        // The diamond sides clamp at runtime, so they declare `>= 1` and no
+        // maximum, and the retired fields stay rejected by name.
+        let diamond = serde_json::to_value(schemars::schema_for!(DrawDiamondRequest)).unwrap();
+        for name in ["width", "height"] {
+            let field = &diamond["properties"][name];
+            assert_eq!(field["minimum"], 1, "{name}: {field}");
+            assert!(field.get("maximum").is_none(), "{name}: {field}");
+        }
+        assert_eq!(diamond["additionalProperties"], false, "{diamond}");
+        for retired in ["cx", "cy", "rx", "ry"] {
+            assert!(
+                diamond["properties"].get(retired).is_none(),
+                "{retired} in {diamond}"
+            );
+        }
     }
 
     /// #58 (T3): `create_canvas` publishes the optional initial `ops` (at least
