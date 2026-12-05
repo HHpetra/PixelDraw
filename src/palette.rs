@@ -133,9 +133,10 @@ pub fn parse_pack_json(text: &str) -> Result<PackTable, String> {
         if !codes.insert(code.to_ascii_uppercase()) {
             return Err(format!("色卡包色号重复：「{code}」。"));
         }
-        let name_zh = row.get("name_zh").and_then(serde_json::Value::as_str).ok_or_else(|| {
-            format!("色卡包第 {entry} 条颜色缺少字段 name_zh（或不是字符串）。")
-        })?;
+        let name_zh = row
+            .get("name_zh")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("色卡包第 {entry} 条颜色缺少字段 name_zh（或不是字符串）。"))?;
         let name_zh = name_zh.trim();
         if name_zh.is_empty() {
             return Err(format!("色卡包第 {entry} 条颜色的中文名不能为空。"));
@@ -247,6 +248,11 @@ impl PalettePack {
     }
 
     /// The pack's deterministic [`palette_sha256`], 64 lowercase hex digits.
+    ///
+    /// The accessor stays test-only for now: no export path prints it yet —
+    /// T80's log `palette_packs[].sha256` and T83's ADR are its first
+    /// production consumers — while the value itself is pinned by tests.
+    #[cfg(test)]
     pub fn sha256(&self) -> &'static str {
         self.sha256
     }
@@ -346,329 +352,46 @@ pub fn mard_221() -> &'static PalettePack {
     load_mard_221().unwrap_or_else(|err| panic!("内置 mard-221 色卡包无效：{err}"))
 }
 
-/// Palette locked onto a canvas at creation time.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum PaletteMode {
-    Colors24,
-    Colors144,
-    #[default]
-    Colors221,
+/// Parse the tools' `palette` argument into the requested color-card pack.
+///
+/// Missing, empty and whitespace-only input default to `mard-221`, and `"221"`
+/// names it explicitly. Anything else — the removed `"24"` / `"144"` MARD
+/// tables included — is a clear tool-level error naming `mard-221`
+/// (`pack_id = 1`) as the only supported pack: an illegal value is never
+/// silently ignored and never falls back to the default.
+pub fn parse_pack_choice(input: Option<&str>) -> Result<&'static PalettePack, String> {
+    match input.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some("221") => Ok(mard_221()),
+        Some(other) => Err(format!(
+            "色卡包参数无效：「{other}」。MARD 24 / 144 色表模式已移除，当前仅支持唯一的 mard-221 色卡包（pack_id=1）：请省略 palette 参数或传 \"221\"。"
+        )),
+    }
 }
 
-impl PaletteMode {
-    /// Parse `"24"` / `"144"` / `"221"`. Missing or empty input defaults to 221.
-    pub fn parse(input: Option<&str>) -> Result<Self, String> {
-        match input.map(str::trim).filter(|value| !value.is_empty()) {
-            None => Ok(Self::Colors221),
-            Some("24") => Ok(Self::Colors24),
-            Some("144") => Ok(Self::Colors144),
-            Some("221") => Ok(Self::Colors221),
-            Some(other) => Err(format!(
-                "色表参数无效：「{other}」。请使用 \"24\"、\"144\" 或 \"221\"。"
-            )),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Colors24 => "24",
-            Self::Colors144 => "144",
-            Self::Colors221 => "221",
-        }
-    }
-
-    pub fn colors(self) -> &'static [Color] {
-        match self {
-            Self::Colors24 => COLORS_24,
-            Self::Colors144 => COLORS_144,
-            Self::Colors221 => COLORS_221,
-        }
-    }
-
+#[cfg(test)]
+impl PalettePack {
     /// Display color of the white bead (`H2`).
     ///
-    /// Kept for tests that compare rendered pixels; the canvas itself reads RGB
-    /// back from the cell's stored palette entry.
-    #[cfg(test)]
-    pub fn white_rgb(self) -> [u8; 3] {
-        resolve_color(self, "H2")
-            .map(|color| color.rgb)
-            .expect("H2 exists in all palettes")
+    /// Kept for tests that compare rendered pixels; the canvas itself reads
+    /// RGB back from the cell's stored pack entry.
+    pub fn white_rgb(&self) -> [u8; 3] {
+        self.resolve_rgb("H2").expect("H2 exists in mard-221")
     }
-}
 
-macro_rules! colors {
-    ($($name:literal, $code:literal, $r:expr, $g:expr, $b:expr);+ $(;)?) => {
-        &[
-            $(
-                Color {
-                    name: $name,
-                    code: $code,
-                    rgb: [$r, $g, $b],
-                }
-            ),+
-        ]
-    };
-}
-
-#[path = "palette_221.rs"]
-mod palette_221;
-pub use palette_221::COLORS_221;
-
-/// Byte-wise comparison for MARD codes; `str` equality is not usable in `const`.
-const fn code_eq(left: &str, right: &str) -> bool {
-    let (left, right) = (left.as_bytes(), right.as_bytes());
-    if left.len() != right.len() {
-        return false;
+    /// Resolve a Chinese name or MARD code to its RGB against the locked pack.
+    ///
+    /// Kept for tests: production reads RGB from the stored pack entry of a
+    /// cell instead of converting a bead code back to a color.
+    pub fn resolve_rgb(&self, input: &str) -> Option<[u8; 3]> {
+        self.resolve(input).map(|(_, color)| color.rgb)
     }
-    let mut i = 0;
-    while i < left.len() {
-        if left[i] != right[i] {
-            return false;
-        }
-        i += 1;
+
+    /// Resolve identity as well as RGB; different bead codes may share an RGB
+    /// value. Kept for tests: production resolves a color once into a stored
+    /// cell and reads its entry back.
+    pub fn resolve_color(&self, input: &str) -> Option<&'static Color> {
+        self.resolve(input).map(|(_, color)| color)
     }
-    true
-}
-
-/// Look up one MARD code in `COLORS_221`, the single source of truth for the
-/// Chinese name and RGB of every code.
-const fn color_from_221(code: &str) -> Option<Color> {
-    let mut palette = COLORS_221;
-    loop {
-        match palette {
-            [first, rest @ ..] => {
-                if code_eq(first.code, code) {
-                    return Some(*first);
-                }
-                palette = rest;
-            }
-            [] => return None,
-        }
-    }
-}
-
-/// Declare a subset palette as an ordered list of MARD codes. The name and RGB
-/// of each entry are derived from `COLORS_221`; a code missing there fails
-/// compilation with the offending code named in the panic.
-macro_rules! derived_colors {
-    ($($code:literal);+ $(;)?) => {
-        &[
-            $(
-                match color_from_221($code) {
-                    Some(color) => color,
-                    None => panic!(concat!("MARD code ", $code, " missing from COLORS_221")),
-                }
-            ),+
-        ]
-    };
-}
-
-/// 24-color subset. Each code uses the same name and RGB as the 221 palette.
-pub const COLORS_24: &[Color] = derived_colors![
-    "H2";
-    "H3";
-    "H4";
-    "H7";
-    "A4";
-    "A6";
-    "A7";
-    "F5";
-    "F2";
-    "E6";
-    "E11";
-    "E16";
-    "G8";
-    "G13";
-    "B5";
-    "B8";
-    "B2";
-    "C4";
-    "C8";
-    "C12";
-    "C11";
-    "D7";
-    "D13";
-    "F11";
-];
-
-/// 144-color subset. Each code uses the same name and RGB as the 221 palette.
-pub const COLORS_144: &[Color] = derived_colors![
-    "A1";
-    "A3";
-    "A4";
-    "A5";
-    "A6";
-    "A7";
-    "A8";
-    "A9";
-    "A10";
-    "A11";
-    "A12";
-    "A13";
-    "A14";
-    "A15";
-    "A17";
-    "A18";
-    "A19";
-    "A26";
-    "B1";
-    "B2";
-    "B3";
-    "B4";
-    "B5";
-    "B6";
-    "B7";
-    "B8";
-    "B9";
-    "B10";
-    "B11";
-    "B12";
-    "B13";
-    "B14";
-    "B15";
-    "B17";
-    "B19";
-    "B21";
-    "B22";
-    "B23";
-    "B25";
-    "B32";
-    "C2";
-    "C3";
-    "C4";
-    "C5";
-    "C6";
-    "C7";
-    "C8";
-    "C9";
-    "C11";
-    "C12";
-    "C13";
-    "C15";
-    "C16";
-    "C18";
-    "C19";
-    "C20";
-    "C22";
-    "C24";
-    "C26";
-    "C29";
-    "D1";
-    "D2";
-    "D3";
-    "D4";
-    "D5";
-    "D6";
-    "D7";
-    "D8";
-    "D10";
-    "D12";
-    "D13";
-    "D14";
-    "D15";
-    "D18";
-    "D21";
-    "D25";
-    "E1";
-    "E4";
-    "E5";
-    "E6";
-    "E7";
-    "E9";
-    "E10";
-    "E11";
-    "E12";
-    "E13";
-    "E14";
-    "E16";
-    "E18";
-    "E21";
-    "E22";
-    "E24";
-    "F1";
-    "F2";
-    "F3";
-    "F4";
-    "F5";
-    "F6";
-    "F7";
-    "F8";
-    "F9";
-    "F10";
-    "F11";
-    "F12";
-    "F13";
-    "F14";
-    "F15";
-    "F17";
-    "F19";
-    "F25";
-    "G1";
-    "G2";
-    "G3";
-    "G4";
-    "G6";
-    "G7";
-    "G8";
-    "G10";
-    "G13";
-    "G14";
-    "G16";
-    "G17";
-    "G19";
-    "G20";
-    "H2";
-    "H3";
-    "H4";
-    "H5";
-    "H6";
-    "H7";
-    "H9";
-    "H12";
-    "H13";
-    "H15";
-    "H16";
-    "H20";
-    "M1";
-    "M2";
-    "M4";
-    "M6";
-    "M9";
-    "M12";
-    "M13";
-    "M14";
-];
-
-/// Resolve a Chinese name or MARD code to its RGB against the locked palette.
-///
-/// Kept for tests: production reads RGB from the stored palette entry of a cell
-/// instead of converting a bead code back to a color.
-#[cfg(test)]
-pub fn resolve(mode: PaletteMode, input: &str) -> Option<[u8; 3]> {
-    resolve_color(mode, input).map(|color| color.rgb)
-}
-
-/// Resolve identity as well as RGB; different bead codes may share an RGB value.
-///
-/// Kept for tests: the canvas resolves a color once into a stored cell and reads
-/// its entry back, so production never converts a bead code to a color.
-#[cfg(test)]
-pub fn resolve_color(mode: PaletteMode, input: &str) -> Option<&'static Color> {
-    resolve_index(mode, input).map(|(_, color)| color)
-}
-
-/// Resolve a Chinese name or MARD code to its 0-based palette index and entry.
-///
-/// The index is stable for the palette locked at canvas creation time, so the
-/// canvas can store one compact cell value per grid cell and read the canonical
-/// code and RGB back in O(1).
-pub fn resolve_index(mode: PaletteMode, input: &str) -> Option<(usize, &'static Color)> {
-    let input = input.trim();
-    mode.colors()
-        .iter()
-        .enumerate()
-        .find(|(_, color)| color.name == input || color.code.eq_ignore_ascii_case(input))
 }
 
 /// Lower bound on one [`suggest_colors`] answer: a thin match list is padded
@@ -680,7 +403,7 @@ pub(crate) const MAX_SUGGESTIONS: usize = 5;
 /// Closest locked-palette candidates for an unknown color input, each formatted
 /// `中文名(色号)`.
 ///
-/// The lookup never leaves `mode.colors()`: a candidate is always a color of
+/// The lookup never leaves `pack.colors()`: a candidate is always a color of
 /// the palette locked at canvas creation time. Matching runs in priority
 /// order — an ASCII-case-insensitive MARD code prefix first, then the input as
 /// a substring of the Chinese name, then a simple edit distance against the
@@ -689,23 +412,23 @@ pub(crate) const MAX_SUGGESTIONS: usize = 5;
 /// stable across calls and carries between [`MIN_SUGGESTIONS`] and
 /// [`MAX_SUGGESTIONS`] entries. A blank input carries no signal at all and
 /// answers with no candidates.
-pub fn suggest_colors(mode: PaletteMode, input: &str) -> Vec<String> {
+pub fn suggest_colors(pack: &PalettePack, input: &str) -> Vec<String> {
     let input = input.trim();
     if input.is_empty() {
         return Vec::new();
     }
     let upper = input.to_ascii_uppercase();
-    let prefix: Vec<&Color> = mode
+    let prefix: Vec<&Color> = pack
         .colors()
         .iter()
         .filter(|color| color.code.to_ascii_uppercase().starts_with(&upper))
         .collect();
-    let substring: Vec<&Color> = mode
+    let substring: Vec<&Color> = pack
         .colors()
         .iter()
         .filter(|color| color.name.contains(input))
         .collect();
-    let mut distant: Vec<(usize, &Color)> = mode
+    let mut distant: Vec<(usize, &Color)> = pack
         .colors()
         .iter()
         .map(|color| {
@@ -790,22 +513,28 @@ fn illegal_series(raw: &str) -> String {
     )
 }
 
-pub fn format_list(mode: PaletteMode, series: Option<&str>) -> Result<String, String> {
+/// The `list_colors` answer over one locked color-card pack: a single-pack
+/// header naming `mard-221（pack_id=1）`, then one `中文名 色号 #RRGGBB` line
+/// per color in pack order — optionally narrowed to one MARD series. The line
+/// format and the `series` filter are unchanged from the retired table days.
+pub fn format_list(pack: &PalettePack, series: Option<&str>) -> Result<String, String> {
     let series = parse_series(series)?;
-    let colors: Vec<&Color> = mode
+    let colors: Vec<&Color> = pack
         .colors()
         .iter()
         .filter(|color| series.is_none_or(|series| color.code.starts_with(series)))
         .collect();
     let mut out = match series {
         Some(series) => format!(
-            "{} 色模式，色系 {series}，共 {} 色。请使用下列中文名或 MARD 色号（色号大小写不敏感）：\n",
-            mode.as_str(),
+            "色卡包 {}（pack_id={}），色系 {series}，共 {} 色。请使用下列中文名或 MARD 色号（色号大小写不敏感）：\n",
+            pack.name,
+            pack.pack_id,
             colors.len()
         ),
         None => format!(
-            "{} 色模式，共 {} 色。请使用下列中文名或 MARD 色号（色号大小写不敏感）：\n",
-            mode.as_str(),
+            "色卡包 {}（pack_id={}），共 {} 色。请使用下列中文名或 MARD 色号（色号大小写不敏感）：\n",
+            pack.name,
+            pack.pack_id,
             colors.len()
         ),
     };
@@ -933,69 +662,20 @@ mod tests {
         }
     }
 
+    /// #78 (T1): the frozen runtime pack carries unique codes and unique
+    /// Chinese names — the loader refuses anything else, and this re-checks
+    /// the loaded form through an independent set-based pass.
     #[test]
-    fn default_mode_is_221() {
-        assert_eq!(PaletteMode::parse(None).unwrap(), PaletteMode::Colors221);
-        assert_eq!(
-            PaletteMode::parse(Some("")).unwrap(),
-            PaletteMode::Colors221
-        );
-        assert_eq!(
-            PaletteMode::parse(Some("221")).unwrap(),
-            PaletteMode::Colors221
-        );
-        assert_eq!(
-            PaletteMode::parse(Some("144")).unwrap(),
-            PaletteMode::Colors144
-        );
-        assert_eq!(
-            PaletteMode::parse(Some("24")).unwrap(),
-            PaletteMode::Colors24
-        );
-        assert!(PaletteMode::parse(Some("96")).is_err());
-        assert_eq!(PaletteMode::default(), PaletteMode::Colors221);
+    fn names_and_codes_unique_in_the_pack() {
+        assert_unique(mard_221().colors());
     }
 
+    /// #78 (T1): the per-series counts of the frozen `mard-221` table are
+    /// pinned — A 26、B 32、C 29、D 26、E 24、F 25、G 21、H 23、M 15.
     #[test]
-    fn palette_lengths() {
-        assert_eq!(COLORS_24.len(), 24);
-        assert_eq!(COLORS_144.len(), 144);
-        assert_eq!(COLORS_221.len(), 221);
-    }
-
-    #[test]
-    fn names_and_codes_unique_within_each_mode() {
-        assert_unique(COLORS_24);
-        assert_unique(COLORS_144);
-        assert_unique(COLORS_221);
-    }
-
-    #[test]
-    fn colors_144_series_quotas() {
+    fn mard_221_series_counts() {
         let mut counts = HashMap::new();
-        for color in COLORS_144 {
-            let series = color
-                .code
-                .chars()
-                .next()
-                .expect("MARD codes start with a letter");
-            *counts.entry(series).or_insert(0usize) += 1;
-        }
-        assert_eq!(counts.get(&'A'), Some(&18));
-        assert_eq!(counts.get(&'B'), Some(&22));
-        assert_eq!(counts.get(&'C'), Some(&20));
-        assert_eq!(counts.get(&'D'), Some(&16));
-        assert_eq!(counts.get(&'E'), Some(&16));
-        assert_eq!(counts.get(&'F'), Some(&18));
-        assert_eq!(counts.get(&'G'), Some(&14));
-        assert_eq!(counts.get(&'H'), Some(&12));
-        assert_eq!(counts.get(&'M'), Some(&8));
-    }
-
-    #[test]
-    fn colors_221_series_counts() {
-        let mut counts = HashMap::new();
-        for color in COLORS_221 {
+        for color in mard_221().colors() {
             let series = color
                 .code
                 .chars()
@@ -1014,81 +694,38 @@ mod tests {
         assert_eq!(counts.get(&'M'), Some(&15));
     }
 
+    /// #78 (T1): a Chinese name resolves to the pack's published RGB after
+    /// surrounding whitespace is ignored — the spec #18 pinned values
+    /// (`中国红 F5 #E7002F`, `正红 F2 #FC3D46`, `纯白 H1 #FDFBFF`,
+    /// `雪白 H2 #FEFFFF`) stay byte-exact in the single pack.
     #[test]
-    fn shared_codes_use_the_same_name_and_rgb() {
-        for subset in [COLORS_24, COLORS_144] {
-            for color in subset {
-                let found = COLORS_221
-                    .iter()
-                    .find(|candidate| candidate.code == color.code)
-                    .unwrap_or_else(|| panic!("221 missing code {}", color.code));
-                assert_eq!(found.name, color.name, "name mismatch for {}", color.code);
-                assert_eq!(found.rgb, color.rgb, "rgb mismatch for {}", color.code);
-            }
-        }
+    fn resolves_chinese_names() {
+        assert_eq!(mard_221().resolve_rgb("中国红"), Some([0xE7, 0x00, 0x2F]));
+        assert_eq!(mard_221().resolve_rgb(" 雪白 "), Some([0xFE, 0xFF, 0xFF]));
+        assert_eq!(mard_221().resolve_rgb("正红"), Some([0xFC, 0x3D, 0x46]));
+        assert_eq!(mard_221().resolve_rgb("纯白"), Some([0xFD, 0xFB, 0xFF]));
     }
 
+    /// #78 (T1): MARD codes resolve ASCII-case-insensitively, keep the two
+    /// near-whites apart (`H1` 纯白 vs `H2` 雪白) and never move the frozen
+    /// pack index of the bead they name.
     #[test]
-    fn resolves_in_locked_mode_only() {
+    fn resolves_mard_codes_case_insensitively() {
+        assert_eq!(mard_221().resolve_rgb("H7"), Some([0, 0, 0]));
+        assert_eq!(mard_221().resolve_rgb("h2"), Some([0xFE, 0xFF, 0xFF]));
+        assert_eq!(mard_221().resolve_rgb("H1"), Some([0xFD, 0xFB, 0xFF]));
         assert_eq!(
-            resolve(PaletteMode::Colors24, "中国红"),
-            Some([0xE7, 0x00, 0x2F])
-        );
-        assert_eq!(
-            resolve(PaletteMode::Colors24, " 雪白 "),
-            Some([0xFE, 0xFF, 0xFF])
-        );
-        assert_eq!(
-            resolve(PaletteMode::Colors24, "中国红"),
-            resolve(PaletteMode::Colors221, "中国红")
-        );
-        assert_eq!(
-            resolve(PaletteMode::Colors144, "正红"),
-            Some([0xFC, 0x3D, 0x46])
-        );
-        assert_eq!(
-            resolve(PaletteMode::Colors221, "正红"),
-            Some([0xFC, 0x3D, 0x46])
-        );
-        assert_eq!(
-            resolve(PaletteMode::Colors24, "正红"),
-            Some([0xFC, 0x3D, 0x46])
-        );
-        assert_eq!(
-            resolve(PaletteMode::Colors221, "纯白"),
-            Some([0xFD, 0xFB, 0xFF])
-        );
-        assert_eq!(resolve(PaletteMode::Colors144, "纯白"), None);
-        assert_eq!(resolve(PaletteMode::Colors24, "纯白"), None);
-        assert_eq!(resolve(PaletteMode::Colors24, "鹅黄"), None);
-    }
-
-    #[test]
-    fn resolves_mard_code_in_mode() {
-        assert_eq!(resolve(PaletteMode::Colors24, "H7"), Some([0, 0, 0]));
-        assert_eq!(
-            resolve(PaletteMode::Colors24, "h2"),
-            Some([0xFE, 0xFF, 0xFF])
-        );
-        assert_eq!(
-            resolve(PaletteMode::Colors144, "h2"),
-            Some([0xFE, 0xFF, 0xFF])
-        );
-        assert_eq!(
-            resolve(PaletteMode::Colors221, "h2"),
-            Some([0xFE, 0xFF, 0xFF])
-        );
-        assert_eq!(
-            resolve(PaletteMode::Colors221, "H1"),
-            Some([0xFD, 0xFB, 0xFF])
+            mard_221().resolve("h2").map(|(idx, _)| idx),
+            Some(185),
+            "the spelling must not move the frozen index"
         );
     }
 
     #[test]
     fn rejects_unknown_color() {
-        assert_eq!(resolve(PaletteMode::Colors221, "彩虹"), None);
-        assert_eq!(resolve(PaletteMode::Colors24, ""), None);
-        assert_eq!(resolve(PaletteMode::Colors221, "#FF0000"), None);
+        assert_eq!(mard_221().resolve_rgb("彩虹"), None);
+        assert_eq!(mard_221().resolve_rgb(""), None);
+        assert_eq!(mard_221().resolve_rgb("#FF0000"), None);
     }
 
     /// Every `format_list` line is exactly `{name} {code} #RRGGBB`: the hex
@@ -1098,38 +735,33 @@ mod tests {
     /// byte-exact.
     #[test]
     fn format_list_lines_carry_uppercase_hex_matching_rgb() {
-        for mode in [
-            PaletteMode::Colors24,
-            PaletteMode::Colors144,
-            PaletteMode::Colors221,
-        ] {
-            let text = format_list(mode, None).unwrap();
-            for color in mode.colors() {
-                let prefix = format!("{} {}", color.name, color.code);
-                let line = text
-                    .lines()
-                    .find(|line| line.starts_with(&prefix))
-                    .unwrap_or_else(|| panic!("{prefix} missing from {} list", mode.as_str()));
-                let mut fields = line.split_whitespace();
-                assert_eq!(fields.next(), Some(color.name), "{line}");
-                assert_eq!(fields.next(), Some(color.code), "{line}");
-                let hex = fields.next().expect("hex value").to_string();
-                assert_eq!(fields.next(), None, "{line} must be name code #RRGGBB");
-                assert!(hex.starts_with('#') && hex.len() == 7, "{hex}");
-                let digits = &hex[1..];
-                assert!(
-                    digits
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c)),
-                    "{hex} must use uppercase hex digits"
-                );
-                let value = u32::from_str_radix(digits, 16).unwrap();
-                assert_eq!(
-                    [(value >> 16) as u8, (value >> 8) as u8, value as u8],
-                    color.rgb,
-                    "{line}"
-                );
-            }
+        let pack = mard_221();
+        let text = format_list(pack, None).unwrap();
+        for color in pack.colors() {
+            let prefix = format!("{} {}", color.name, color.code);
+            let line = text
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("{prefix} missing from {} list", pack.name));
+            let mut fields = line.split_whitespace();
+            assert_eq!(fields.next(), Some(color.name), "{line}");
+            assert_eq!(fields.next(), Some(color.code), "{line}");
+            let hex = fields.next().expect("hex value").to_string();
+            assert_eq!(fields.next(), None, "{line} must be name code #RRGGBB");
+            assert!(hex.starts_with('#') && hex.len() == 7, "{hex}");
+            let digits = &hex[1..];
+            assert!(
+                digits
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c)),
+                "{hex} must use uppercase hex digits"
+            );
+            let value = u32::from_str_radix(digits, 16).unwrap();
+            assert_eq!(
+                [(value >> 16) as u8, (value >> 8) as u8, value as u8],
+                color.rgb,
+                "{line}"
+            );
         }
         for literal in [
             "雪白 H2 #FEFFFF",
@@ -1140,9 +772,7 @@ mod tests {
             "纯黑 H7 #000000",
         ] {
             assert!(
-                format_list(PaletteMode::Colors221, None)
-                    .unwrap()
-                    .contains(literal),
+                format_list(mard_221(), None).unwrap().contains(literal),
                 "{literal}"
             );
         }
@@ -1165,7 +795,7 @@ mod tests {
             ("H", 23, "纯白 H1", "橄榄灰 H23"),
             ("M", 15, "莫兰迪绿 M1", "莫兰迪中灰 M15"),
         ] {
-            let text = format_list(PaletteMode::Colors221, Some(series)).unwrap();
+            let text = format_list(mard_221(), Some(series)).unwrap();
             let mut codes = Vec::new();
             for line in text.lines().skip(1) {
                 let mut fields = line.split_whitespace();
@@ -1186,34 +816,23 @@ mod tests {
                 assert!(!text.contains("正红 F2"), "series {series} leaked F2");
             }
         }
-
-        let f24 = format_list(PaletteMode::Colors24, Some("F")).unwrap();
-        let codes: Vec<&str> = f24
-            .lines()
-            .skip(1)
-            .map(|line| line.split_whitespace().nth(1).unwrap())
-            .collect();
-        assert_eq!(codes, ["F5", "F2", "F11"]);
-        assert!(f24.contains("中国红 F5 #E7002F"));
-        let m24 = format_list(PaletteMode::Colors24, Some("M")).unwrap();
-        assert_eq!(m24.lines().count(), 1, "{m24}");
     }
 
     /// The `series` value ignores surrounding whitespace and letter case: a
     /// padded lowercase letter lists exactly what the uppercase one lists.
     #[test]
     fn format_list_series_ignores_case_and_surrounding_whitespace() {
-        let expected = format_list(PaletteMode::Colors221, Some("H")).unwrap();
+        let expected = format_list(mard_221(), Some("H")).unwrap();
         for input in ["h", " H ", "\tH\r\n", "  h"] {
             assert_eq!(
-                format_list(PaletteMode::Colors221, Some(input)).unwrap(),
+                format_list(mard_221(), Some(input)).unwrap(),
                 expected,
                 "{input:?}"
             );
         }
         assert_eq!(
-            format_list(PaletteMode::Colors144, Some(" m ")).unwrap(),
-            format_list(PaletteMode::Colors144, Some("M")).unwrap()
+            format_list(mard_221(), Some(" m ")).unwrap(),
+            format_list(mard_221(), Some("M")).unwrap()
         );
     }
 
@@ -1222,29 +841,29 @@ mod tests {
     #[test]
     fn format_list_rejects_illegal_series_by_naming_the_legal_ones() {
         for input in ["Z", "", "   ", "\t", "AA", "A1", "1", "-"] {
-            let err = format_list(PaletteMode::Colors221, Some(input)).unwrap_err();
+            let err = format_list(mard_221(), Some(input)).unwrap_err();
             assert!(
                 err.contains("A、B、C、D、E、F、G、H、M"),
                 "{input:?} must name the legal series: {err}"
             );
         }
-        assert!(format_list(PaletteMode::Colors221, None).is_ok());
+        assert!(format_list(mard_221(), None).is_ok());
     }
 
     /// #61 (T6): an unknown input that looks like the start of a MARD code is
-    /// answered with the locked palette's code-prefix matches in palette order,
-    /// each formatted `中文名(色号)`, and the prefix match ignores ASCII case.
-    /// The 24 palette's whole F series is the hand-checked expectation from the
-    /// AGENTS.md 221 table (F5 中国红, F2 正红, F11 深棕) in `COLORS_24` order.
+    /// answered with the pack's code-prefix matches in pack order, each
+    /// formatted `中文名(色号)`, and the prefix match ignores ASCII case. The
+    /// hand-checked expectation is the head of the frozen F series in
+    /// `mard-221` order (F1 珊瑚红 … F5 中国红), cut off at five candidates.
     #[test]
     fn suggest_colors_prefers_case_insensitive_mard_code_prefixes() {
         assert_eq!(
-            suggest_colors(PaletteMode::Colors24, "f").join("、"),
-            "中国红(F5)、正红(F2)、深棕(F11)"
+            suggest_colors(mard_221(), "f").join("、"),
+            "珊瑚红(F1)、正红(F2)、火红(F3)、大红(F4)、中国红(F5)"
         );
         assert_eq!(
-            suggest_colors(PaletteMode::Colors24, "F").join("、"),
-            "中国红(F5)、正红(F2)、深棕(F11)"
+            suggest_colors(mard_221(), "F").join("、"),
+            "珊瑚红(F1)、正红(F2)、火红(F3)、大红(F4)、中国红(F5)"
         );
     }
 
@@ -1256,7 +875,7 @@ mod tests {
     #[test]
     fn suggest_colors_matches_chinese_name_substrings() {
         assert_eq!(
-            suggest_colors(PaletteMode::Colors221, "红").join("、"),
+            suggest_colors(mard_221(), "红").join("、"),
             "朱红(A14)、品红(D13)、紫红(D21)、粉红(E2)、洋红(E5)"
         );
     }
@@ -1265,10 +884,10 @@ mod tests {
     /// candidates fall back to a simple edit distance against the Chinese name
     /// and the MARD code, padded out to at least three entries. The
     /// hand-checked top of the list is 正红(F2): 「正缸」 is exactly one
-    /// substitution away from 「正红」 and nothing in the 24 palette is closer.
+    /// substitution away from 「正红」 and nothing in the pack is closer.
     #[test]
     fn suggest_colors_falls_back_to_a_simple_edit_distance() {
-        let suggestions = suggest_colors(PaletteMode::Colors24, "正缸");
+        let suggestions = suggest_colors(mard_221(), "正缸");
         assert_eq!(suggestions.first().map(String::as_str), Some("正红(F2)"));
         assert!(
             (3..=MAX_SUGGESTIONS).contains(&suggestions.len()),
@@ -1276,30 +895,25 @@ mod tests {
         );
     }
 
-    /// #61 (T6): suggestions never leave the palette locked at canvas creation
-    /// time. 「莫兰迪」 is a name substring of six 221 colors (M1、M2、M4、M9、
-    /// M10、M15), but the 144 palette only carries four of them and the answer
-    /// is exactly those four in `COLORS_144` order; the 24 palette's F prefix
-    /// answer carries no 221/144-only code such as F1 珊瑚红 or F3 火红.
+    /// #78 (T1): a long match tier is cut off at [`MAX_SUGGESTIONS`]
+    /// candidates in pack order — 「莫兰迪」 names six pack colors
+    /// (M1、M2、M4、M9、M10、M15) and the answer keeps the first five.
     #[test]
-    fn suggest_colors_stays_inside_the_locked_palette() {
+    fn suggest_colors_truncates_a_long_match_tier_to_five() {
         assert_eq!(
-            suggest_colors(PaletteMode::Colors144, "莫兰迪").join("、"),
-            "莫兰迪绿(M1)、莫兰迪灰绿(M2)、莫兰迪米(M4)、莫兰迪灰棕(M9)"
+            suggest_colors(mard_221(), "莫兰迪").join("、"),
+            "莫兰迪绿(M1)、莫兰迪灰绿(M2)、莫兰迪米(M4)、莫兰迪灰棕(M9)、莫兰迪灰紫(M10)"
         );
-        let in_24 = suggest_colors(PaletteMode::Colors24, "f").join("、");
-        assert!(!in_24.contains("珊瑚红(F1)"), "{in_24}");
-        assert!(!in_24.contains("火红(F3)"), "{in_24}");
     }
 
     /// #61 (T6): a tier that only finds one or two colors is padded with the
     /// closest edit-distance colors up to three candidates, so an unknown-color
     /// error always carries 3~5 suggestions. 「正」 is a name substring of
-    /// exactly one 24-palette color (正红 F2), and that match keeps the front
+    /// exactly one pack color (正红 F2), and that match keeps the front
     /// of the list.
     #[test]
     fn suggest_colors_pads_a_short_match_list_up_to_three() {
-        let suggestions = suggest_colors(PaletteMode::Colors24, "正");
+        let suggestions = suggest_colors(mard_221(), "正");
         assert_eq!(suggestions.first().map(String::as_str), Some("正红(F2)"));
         assert!(
             (3..=MAX_SUGGESTIONS).contains(&suggestions.len()),
@@ -1309,45 +923,44 @@ mod tests {
 
     /// #61 (T6): pure noise input still answers with a stable suggestion list —
     /// the same candidates on every call, 3~5 of them, each a `中文名(色号)` of
-    /// the locked palette — while an empty input reports no candidates at all
+    /// the locked pack — while an empty input reports no candidates at all
     /// instead of padding half the palette in.
     #[test]
     fn suggest_colors_is_stable_for_pure_noise_and_empty_for_no_input() {
-        for mode in [PaletteMode::Colors24, PaletteMode::Colors221] {
-            let first = suggest_colors(mode, "！！！");
-            assert_eq!(first, suggest_colors(mode, "！！！"));
-            assert!((3..=MAX_SUGGESTIONS).contains(&first.len()), "{first:?}");
-            for entry in &first {
-                let (name, code) = entry.split_once('(').unwrap_or_else(|| panic!("{entry}"));
-                let code = code.strip_suffix(')').unwrap_or_else(|| panic!("{entry}"));
-                assert!(
-                    mode.colors()
-                        .iter()
-                        .any(|c| c.name == name && c.code == code),
-                    "{entry} is not a {} palette entry",
-                    mode.as_str()
-                );
-            }
+        let pack = mard_221();
+        let first = suggest_colors(pack, "！！！");
+        assert_eq!(first, suggest_colors(pack, "！！！"));
+        assert!((3..=MAX_SUGGESTIONS).contains(&first.len()), "{first:?}");
+        for entry in &first {
+            let (name, code) = entry.split_once('(').unwrap_or_else(|| panic!("{entry}"));
+            let code = code.strip_suffix(')').unwrap_or_else(|| panic!("{entry}"));
+            assert!(
+                pack.colors()
+                    .iter()
+                    .any(|c| c.name == name && c.code == code),
+                "{entry} is not a {} pack entry",
+                pack.name
+            );
         }
-        assert!(suggest_colors(PaletteMode::Colors221, "").is_empty());
-        assert!(suggest_colors(PaletteMode::Colors221, "   ").is_empty());
+        assert!(suggest_colors(mard_221(), "").is_empty());
+        assert!(suggest_colors(mard_221(), "   ").is_empty());
     }
 
+    /// #78 (T1): the `list_colors` header names the single color-card pack and
+    /// never the retired 「N 色模式」 wording, while the name / code / hex
+    /// lines stay byte-exact.
     #[test]
-    fn format_list_mentions_mode_and_a_name() {
-        let list_221 = format_list(PaletteMode::Colors221, None).unwrap();
-        assert!(list_221.contains("221 色模式"));
-        assert!(list_221.contains("正红 F2"));
-        assert!(list_221.contains("纯白 H1"));
-        assert!(list_221.contains("中国红 F5"));
-        let list_144 = format_list(PaletteMode::Colors144, None).unwrap();
-        assert!(list_144.contains("144 色模式"));
-        assert!(list_144.contains("正红 F2"));
-        assert!(list_144.contains("中国红 F5"));
-        let list_24 = format_list(PaletteMode::Colors24, None).unwrap();
-        assert!(list_24.contains("24 色模式"));
-        assert!(list_24.contains("中国红 F5"));
-        assert!(list_24.contains("雪白 H2"));
+    fn format_list_mentions_the_pack_and_a_name() {
+        let list = format_list(mard_221(), None).unwrap();
+        assert!(
+            list.starts_with("色卡包 mard-221（pack_id=1），共 221 色。"),
+            "{list}"
+        );
+        assert!(!list.contains("色模式"), "{list}");
+        assert!(list.contains("正红 F2"));
+        assert!(list.contains("纯白 H1"));
+        assert!(list.contains("中国红 F5"));
+        assert!(list.contains("雪白 H2 #FEFFFF"));
     }
 
     /// #55 / #73 (T1): a `match_colors` target color is an optional `#` plus
@@ -1395,12 +1008,12 @@ mod tests {
     /// Δ=0.000 — `#FEFFFF` is 雪白 H2 and `#000000` is 纯黑 H7 in the 221 table.
     #[test]
     fn nearest_colors_hits_an_exact_bead_at_delta_zero() {
-        let white = nearest_colors(COLORS_221, [0xFE, 0xFF, 0xFF], 3);
+        let white = nearest_colors(mard_221().colors(), [0xFE, 0xFF, 0xFF], 3);
         assert_eq!(white[0].1.name, "雪白");
         assert_eq!(white[0].1.code, "H2");
         assert_eq!(white[0].2, 0.0);
-        assert_eq!(COLORS_221[white[0].0].code, "H2");
-        let black = nearest_colors(COLORS_221, [0, 0, 0], 3);
+        assert_eq!(mard_221().colors()[white[0].0].code, "H2");
+        let black = nearest_colors(mard_221().colors(), [0, 0, 0], 3);
         assert_eq!(black[0].1.name, "纯黑");
         assert_eq!(black[0].1.code, "H7");
         assert_eq!(black[0].2, 0.0);
@@ -1414,7 +1027,7 @@ mod tests {
     /// (#FC3D46), 火红 F3 (#F74941) are the three nearest reds to #FF0000.
     #[test]
     fn nearest_colors_ranks_perceptually_close_beads_first() {
-        let red = nearest_colors(COLORS_221, [0xFF, 0x00, 0x00], 3);
+        let red = nearest_colors(mard_221().colors(), [0xFF, 0x00, 0x00], 3);
         let codes: Vec<&str> = red.iter().map(|(_, color, _)| color.code).collect();
         assert_eq!(codes, ["F4", "F2", "F3"], "{red:?}");
         assert!(
@@ -1424,7 +1037,11 @@ mod tests {
 
         // #EDE3D2 is a light warm gray: 米白 H13, 暖灰 H10 and 暖白 H19 all
         // rank ahead of 冷灰 H17, 青灰 H14 and 蓝灰 H11, in that order.
-        let ranked = nearest_colors(COLORS_221, [0xED, 0xE3, 0xD2], COLORS_221.len());
+        let ranked = nearest_colors(
+            mard_221().colors(),
+            [0xED, 0xE3, 0xD2],
+            mard_221().colors().len(),
+        );
         let position = |code: &str| {
             ranked
                 .iter()
@@ -1478,33 +1095,22 @@ mod tests {
         }
     }
 
-    /// #55 / #73 (T1): the 24 / 144 / 221 tables never leak into each other —
-    /// 纯白 H1 is 221-only, so `#FDFBFF` matches H1 at Δ=0 in the 221 table
-    /// while the 24 and 144 answers stay inside their own table and lead with
-    /// 雪白 H2.
+    /// #55 / #73 (T1): the two near-whites stay apart in the matching too —
+    /// `#FDFBFF` is 纯白 H1 at Δ=0.000 and 雪白 H2 only ranks behind it, so a
+    /// matching answer can never swap one for the other.
     #[test]
-    fn nearest_colors_stays_inside_the_subset_palette() {
+    fn nearest_colors_keeps_the_two_near_whites_apart() {
         let target = [0xFD, 0xFB, 0xFF];
-        let full = nearest_colors(COLORS_221, target, 3);
-        assert_eq!(full[0].1.code, "H1");
-        assert_eq!(full[0].2, 0.0);
-        for subset in [COLORS_24, COLORS_144] {
-            let hits = nearest_colors(subset, target, 3);
-            assert_eq!(hits[0].1.code, "H2", "{:?}", subset);
-            for (index, color, _) in &hits {
-                assert_eq!(
-                    subset[*index].code, color.code,
-                    "{:?} answered a bead outside the subset",
-                    subset
-                );
-                assert_ne!(color.code, "H1", "{:?} leaked H1", subset);
-            }
-        }
+        let hits = nearest_colors(mard_221().colors(), target, 3);
+        assert_eq!(hits[0].1.code, "H1");
+        assert_eq!(hits[0].2, 0.0);
+        let second = hits.iter().position(|(_, color, _)| color.code == "H2");
+        assert!(second.is_some_and(|index| index > 0), "{hits:?}");
     }
 
     /// #55 / #73 (T1): `top_k` above the palette length truncates to the
-    /// palette length — the tool's 1..=10 range can never exceed the 24 table,
-    /// so the clamp is observable on a short table.
+    /// palette length — the tool's 1..=10 range can never exceed a two-color
+    /// table, so the clamp is observable on a short table.
     #[test]
     fn nearest_colors_clamps_top_k_to_the_palette_length() {
         let palette = [
@@ -1520,7 +1126,7 @@ mod tests {
             },
         ];
         assert_eq!(nearest_colors(&palette, [0, 0, 0], 10).len(), 2);
-        assert_eq!(nearest_colors(COLORS_24, [0, 0, 0], 10).len(), 10);
+        assert_eq!(nearest_colors(mard_221().colors(), [0, 0, 0], 10).len(), 10);
     }
 
     /// #78 (T1): the external pack JSON is the single source of truth for the
@@ -1538,12 +1144,22 @@ mod tests {
         assert_eq!(table.colors.len(), 221);
         let first = &table.colors[0];
         assert_eq!(
-            (first.idx, first.code.as_str(), first.name_zh.as_str(), first.rgb),
+            (
+                first.idx,
+                first.code.as_str(),
+                first.name_zh.as_str(),
+                first.rgb
+            ),
             (1, "A1", "淡鹅黄", [0xFA, 0xF4, 0xC8])
         );
         let white = &table.colors[184];
         assert_eq!(
-            (white.idx, white.code.as_str(), white.name_zh.as_str(), white.rgb),
+            (
+                white.idx,
+                white.code.as_str(),
+                white.name_zh.as_str(),
+                white.rgb
+            ),
             (185, "H2", "雪白", [0xFE, 0xFF, 0xFF])
         );
         let last = &table.colors[220];
@@ -1620,7 +1236,12 @@ mod tests {
         assert!(good.check_mard_221_frozen().is_ok());
         let mut wrong_id = good.clone();
         wrong_id.pack_id = 2;
-        assert!(wrong_id.check_mard_221_frozen().unwrap_err().contains("pack_id"));
+        assert!(
+            wrong_id
+                .check_mard_221_frozen()
+                .unwrap_err()
+                .contains("pack_id")
+        );
         let mut wrong_name = good.clone();
         wrong_name.name = "mard-24".to_string();
         assert!(
@@ -1682,24 +1303,6 @@ mod tests {
         assert_eq!(pack.color_at(0), None, "color_idx 0 is reserved for 空格");
     }
 
-    /// 一次性迁移核对（随旧内联表一起删除）：外置 JSON 加载出的 221 条与
-    /// `COLORS_221` 旧主表逐条 1:1（顺序、code、中文名、RGB 全等）。
-    #[test]
-    fn migration_cross_check_against_the_retired_inline_table() {
-        let pack = mard_221();
-        assert_eq!(pack.colors().len(), COLORS_221.len());
-        for (position, (fresh, retired)) in
-            pack.colors().iter().zip(COLORS_221.iter()).enumerate()
-        {
-            assert_eq!(
-                (fresh.name, fresh.code, fresh.rgb),
-                (retired.name, retired.code, retired.rgb),
-                "row {} diverges",
-                position + 1
-            );
-        }
-    }
-
     /// #78 (T1): `palette_sha256` is the SHA-256 over the pack JSON's UTF-8
     /// bytes normalized to LF line endings (no BOM), rendered as 64 lowercase
     /// hex digits. The pinned digest was computed independently over the
@@ -1747,5 +1350,24 @@ mod tests {
             }
         );
         assert_eq!(pack.bead_id(0), BeadId::EMPTY, "color_idx 0 is 空格");
+    }
+
+    /// #78 (T1): the tools' `palette` argument only selects the one supported
+    /// pack. Missing, empty or `"221"` input all mean `mard-221`; anything
+    /// else — the removed `"24"` / `"144"` MARD tables included — is a clear
+    /// tool-level error that names `mard-221` (`pack_id = 1`) as the only
+    /// supported pack instead of silently falling back to it.
+    #[test]
+    fn parse_pack_choice_only_takes_the_mard_221_pack() {
+        for input in [None, Some(""), Some("   "), Some("221"), Some(" 221 ")] {
+            let pack = parse_pack_choice(input).unwrap_or_else(|err| panic!("{input:?}: {err}"));
+            assert_eq!(pack.name, "mard-221");
+            assert_eq!(pack.pack_id, 1);
+        }
+        for input in ["24", "144", "  24  ", "25", "mard-221", "96"] {
+            let err = parse_pack_choice(Some(input)).unwrap_err();
+            assert!(err.contains("mard-221"), "{input}: {err}");
+            assert!(err.contains(input.trim()), "{input}: {err}");
+        }
     }
 }

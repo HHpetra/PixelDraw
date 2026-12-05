@@ -14,7 +14,7 @@ use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, InspectOutcome}
 use crate::export::{
     ExportPlan, ExportRole, persist_exports, plan_exports, sanitize_filename, timestamp_filename,
 };
-use crate::palette::{self, PaletteMode};
+use crate::palette::{self, PalettePack};
 use crate::pattern;
 use crate::schema::{
     Background, CreateCanvasRequest, DEFAULT_MATCH_TOP_K, DrawBatchRequest, DrawCircleRequest,
@@ -46,7 +46,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "创建指定尺寸的像素图纸并锁定色表：宽和高为 1 到 128 的像素数，(0,0) 为左上角。palette 为 \"24\"、\"144\" 或 \"221\"（默认 \"221\"），色表创建时锁定、绘制中途不可更改，要换色表请重新 create_canvas 覆盖当前图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明、不计豆数）；background_color 为当前色表的中文名或 MARD 色号，整张铺该色豆，与 background 为 empty 互斥；颜色非法时不创建、不覆盖已有图纸。可选 ops 携带首轮绘制、可选 sprites 传入请求级模板：与 draw_batch 的 ops/sprites 同构（含 grid、sprite、polygon、rounded_rect、curve、mirror、outline、symmetry 在内的 18 种操作，契约见 draw_batch 描述与各操作 Schema），1 到 1024 步按顺序原子执行，任一步非法整次失败、不覆盖已有图纸与历史；初始 ops 就是初始画面、undo 从 0 步开始。可选 preview 取 pixel（8 倍 PNG）/grid（带 1px 细网格线与外围 0 基坐标标注）/none（只回文本）：带 ops 时省略默认 pixel，未传 ops 且省略只回文本；带 ops 时成功文本内含画布摘要。",
+        description = "创建指定尺寸的像素图纸并锁定色卡包：宽和高为 1 到 128 的像素数，(0,0) 为左上角。palette 只接受 \"221\"（唯一支持的 mard-221 色卡包，pack_id=1），可省略；色卡包创建时锁定、绘制中途不可更改，要换色卡包请重新 create_canvas 覆盖当前图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明、不计豆数）；background_color 为当前色卡包的中文名或 MARD 色号，整张铺该色豆，与 background 为 empty 互斥；颜色非法时不创建、不覆盖已有图纸。可选 ops 携带首轮绘制、可选 sprites 传入请求级模板：与 draw_batch 的 ops/sprites 同构（含 grid、sprite、polygon、rounded_rect、curve、mirror、outline、symmetry 在内的 18 种操作，契约见 draw_batch 描述与各操作 Schema），1 到 1024 步按顺序原子执行，任一步非法整次失败、不覆盖已有图纸与历史；初始 ops 就是初始画面、undo 从 0 步开始。可选 preview 取 pixel（8 倍 PNG）/grid（带 1px 细网格线与外围 0 基坐标标注）/none（只回文本）：带 ops 时省略默认 pixel，未传 ops 且省略只回文本；带 ops 时成功文本内含画布摘要。",
         annotations(
             title = "新建像素图纸",
             read_only_hint = false,
@@ -68,8 +68,8 @@ impl PixelDraw {
             preview,
         }): Parameters<CreateCanvasRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let mode = match PaletteMode::parse(palette.as_deref()) {
-            Ok(mode) => mode,
+        let pack = match palette::parse_pack_choice(palette.as_deref()) {
+            Ok(pack) => pack,
             Err(err) => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
             }
@@ -84,10 +84,10 @@ impl PixelDraw {
             )]));
         }
         let canvas = match background_color {
-            Some(color) => Canvas::new_with_color(width, height, mode, color),
+            Some(color) => Canvas::new_with_color(width, height, pack, color),
             None => match background {
-                Background::White => Canvas::new(width, height, mode),
-                Background::Empty => Canvas::new_empty(width, height, mode),
+                Background::White => Canvas::new(width, height, pack),
+                Background::Empty => Canvas::new_empty(width, height, pack),
             },
         };
         let mut canvas = match canvas {
@@ -107,7 +107,7 @@ impl PixelDraw {
         let ops_used = ops.is_some();
         let mut warnings = Vec::new();
         if let Some(ops) = &ops {
-            let parsed = match prepare_ops(ops, &sprites, Some(mode)) {
+            let parsed = match prepare_ops(ops, &sprites, Some(pack)) {
                 Ok(parsed) => parsed,
                 Err(message) => {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
@@ -128,7 +128,7 @@ impl PixelDraw {
             // and the per-template budget — so no silent error survives.
             if let Err(message) = check_grid_budget(&[], &sprites)
                 .map_err(|budget| budget.message())
-                .and_then(|()| check_sprites(&sprites, Some(mode)))
+                .and_then(|()| check_sprites(&sprites, Some(pack)))
             {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
             }
@@ -146,8 +146,8 @@ impl PixelDraw {
             *guard = Some(canvas);
         }
         let mut text = format!(
-            "已创建 {width}x{height} 像素图纸，已锁定 {} 色模式。多笔绘制请用 draw_batch 一次提交（原子、顺序执行，只回最终预览），尽量用 pixels 散点落豆、大面积再用图元；需要查色时再 list_colors（可按 series 过滤色系）。画完可查看返回的预览图，再继续修改和调整；画错可用 undo 撤回。绘制中途不能切换色表。",
-            mode.as_str()
+            "已创建 {width}x{height} 像素图纸，已锁定色卡包 {}（pack_id={}）。多笔绘制请用 draw_batch 一次提交（原子、顺序执行，只回最终预览），尽量用 pixels 散点落豆、大面积再用图元；需要查色时再 list_colors（可按 series 过滤色系）。画完可查看返回的预览图，再继续修改和调整；画错可用 undo 撤回。绘制中途不能切换色卡包。",
+            pack.name, pack.pack_id
         );
         if ops_used {
             // The one-call build embeds the canvas summary with the batch's
@@ -175,7 +175,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "列出可用颜色，每行为「中文名 色号 #RRGGBB」。已创建图纸时列出该图纸锁定的色表；未创建时可传 palette（\"24\"、\"144\" 或 \"221\"，默认 \"221\"）。可选 series 只列出一个 MARD 色系，合法值为 A、B、C、D、E、F、G、H、M（忽略首尾空白、大小写不敏感），非法值返回工具错误并列出合法色系。",
+        description = "列出可用颜色，每行为「中文名 色号 #RRGGBB」。已创建图纸时列出该图纸锁定的色卡包；未创建时可传 palette（只接受 \"221\"，即 mard-221 色卡包，可省略）。可选 series 只列出一个 MARD 色系，合法值为 A、B、C、D、E、F、G、H、M（忽略首尾空白、大小写不敏感），非法值返回工具错误并列出合法色系。",
         annotations(
             title = "查询色表",
             read_only_hint = true,
@@ -188,24 +188,27 @@ impl PixelDraw {
         &self,
         Parameters(ListColorsRequest { palette, series }): Parameters<ListColorsRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let (mode, locked) = match self.read_only_palette(palette.as_deref()) {
+        let (pack, locked) = match self.read_only_pack(palette.as_deref()) {
             Ok(resolved) => resolved,
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         };
-        let mut text = match palette::format_list(mode, series.as_deref()) {
+        let mut text = match palette::format_list(pack, series.as_deref()) {
             Ok(text) => text,
             Err(err) => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
             }
         };
         if locked {
-            text = format!("当前图纸已锁定以下色表。\n{text}");
+            text = format!(
+                "当前图纸已锁定色卡包 {}（pack_id={}），以下为该色卡包的颜色。\n{text}",
+                pack.name, pack.pack_id
+            );
         }
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
     #[tool(
-        description = "感知色差匹配：给一批十六进制目标色，按 Oklab 感知色差 Δ 在当前色表中由近到远给出最接近的 MARD 色号、中文名、真实 #RRGGBB 与 Δ。colors 为 1 到 64 个十六进制色值：可带 #、忽略首尾空白、6 位 ASCII 十六进制、大小写混写；拒绝 3 位简写、8 位含透明度、非法字符与空字符串，多个非法项一次聚合报错（带 1 基序号与原值，最多列前 10 条）。每个输入色一行，Δ=0.000 为精确命中、越小越接近。可选 palette 为 \"24\"、\"144\" 或 \"221\"（默认 \"221\"），未创建图纸时生效；已有图纸时忽略并按画布锁定的色表匹配，首行注明已锁定。可选 top_k 为每个输入色的候选数，1 到 10、默认 3，超过色表长度时截断，0 或超范围整次拒绝。等距候选按色表既有顺序稳定排序。纯只读，不改画布与 undo 历史。",
+        description = "感知色差匹配：给一批十六进制目标色，按 Oklab 感知色差 Δ 在当前色卡包中由近到远给出最接近的 MARD 色号、中文名、真实 #RRGGBB 与 Δ。colors 为 1 到 64 个十六进制色值：可带 #、忽略首尾空白、6 位 ASCII 十六进制、大小写混写；拒绝 3 位简写、8 位含透明度、非法字符与空字符串，多个非法项一次聚合报错（带 1 基序号与原值，最多列前 10 条）。每个输入色一行，Δ=0.000 为精确命中、越小越接近。可选 palette 只接受 \"221\"（即 mard-221 色卡包，可省略），未创建图纸时生效；已有图纸时忽略并按画布锁定的色卡包匹配，首行注明已锁定。可选 top_k 为每个输入色的候选数，1 到 10、默认 3，超过色卡包长度时截断，0 或超范围整次拒绝。等距候选按色卡包既有顺序稳定排序。纯只读，不改画布与 undo 历史。",
         annotations(
             title = "感知色差匹配",
             read_only_hint = true,
@@ -255,25 +258,25 @@ impl PixelDraw {
                 aggregated_hex_errors(&invalid),
             )]));
         }
-        // The palette is the one locked at canvas creation time; without a
-        // canvas the request picks the table exactly like `list_colors` does.
-        let (mode, locked) = match self.read_only_palette(palette.as_deref()) {
+        // The pack is the one locked at canvas creation time; without a
+        // canvas the request picks the pack exactly like `list_colors` does.
+        let (pack, locked) = match self.read_only_pack(palette.as_deref()) {
             Ok(resolved) => resolved,
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
         };
         let mut text = if locked {
             format!(
-                "当前图纸已锁定 {} 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：",
-                mode.as_str()
+                "当前图纸已锁定色卡包 {}（pack_id={}），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：",
+                pack.name, pack.pack_id
             )
         } else {
             format!(
-                "{} 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：",
-                mode.as_str()
+                "色卡包 {}（pack_id={}），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：",
+                pack.name, pack.pack_id
             )
         };
         for rgb in parsed {
-            let candidates: Vec<String> = palette::nearest_colors(mode.colors(), rgb, top_k)
+            let candidates: Vec<String> = palette::nearest_colors(pack.colors(), rgb, top_k)
                 .into_iter()
                 .map(|(_, color, delta)| {
                     format!(
@@ -357,7 +360,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "批量绘制：多笔合并进一次提交、按顺序原子执行、只回最终结果，不要拆成多次调用、不要并行调用绘制工具。ops 每项以 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry（字段契约见各操作 Schema；grid 是字符点阵操作，与 preview 的 grid 网格预览互不相干）。任一步非法（含颜色非法）整批拒绝、画布不变，成功整批记 1 步 undo。执行前预校验并聚合报错：最多列前 10 条带步骤序号的错误（更多时文末注明总数），未知色号附最接近的候选。上限：最多 1024 步（symmetry 子操作按展开计数、嵌套不超过 2 层）；pixels 累计原始字节不超过 2 MiB（2097152 字节）、总落点数不超过 65536；curve 的 points 最多 1024 个路径点；单个 grid 展开前不超过 16384 格，grid 与 sprite 摆放的非跳过单元（非 . 字符，展开前、不含 scale 放大）合计不超过 65536；超出一律执行前整批拒绝。可选 preview 取 pixel（默认，8 倍 PNG）/grid（带 1px 细网格线与外围 0 基坐标标注）/none（只回文本）；成功文本内含画布摘要（宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数与 code: count 列表）。几何图元 line/rect/rounded_rect/triangle/circle/ellipse/diamond/curve/polygon（含 curve 全部路径点与 polygon 全部顶点）的坐标为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；裁剪后 0 格写入不报错，按 1 基步骤序号给非阻塞警告，整批 0 写入不记 undo。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y) 与宽 width、高 height，diamond 用左上角 (x,y) 与外接矩形 width/height（尺寸为 ≥1 的整数、超过 512 按 512，格心落在形状内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius：radius 为 0 等同同坐标的 rect，超过短边一半自动钳位（不报错），四角按像素圆的格心判据裁出圆角。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，fill=true 把采样折线首尾闭合后按格心奇偶规则填充内部（至少 3 个路径点），填充忽略 brush。polygon 用 3 到 1024 个 [x,y] 顶点（末点到首点闭合），fill 按格心奇偶规则填充、fill=false 沿顶点连线首尾闭合描边。rect/rounded_rect/triangle/circle/ellipse/diamond/polygon/curve 用 fill=true|false 区分填充/描边（curve 默认 false）；brush=1|2|4|8 从落点向右下涂满 N×N 并裁剪、不要求网格对齐，填充与 flood_fill 忽略 brush。所有 color 可用 - 清为空格（不是 H2 白豆）。grid 的 rows 为字符矩阵、legend 把单字符映射到色号或 -，. 跳过不覆盖；每行剔除 ASCII 空白后等宽，x/y 为左上角，可选 scale 1..=8 逐格放大、flip_x/flip_y 先于 scale 翻转。flood_fill 四连通替换种子点同色号区域。replace_color 有两种互斥写法：from/to 成对，或非空 map 批量映射（单遍原子替换、不串色，同源冲突拒绝）；可选含端点区域 x0/y0/x1/y1 全给或全省略（反序自动归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 互斥、二选一），源区域保留；skip_empty 默认 false 为整块覆盖、true 为透明叠加（源空格不覆盖目标），目标矩形超出画布自动裁剪、全裁空给非阻塞警告。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 为 horizontal/vertical，center 为 0.5 的整数倍中轴（省略默认几何中心），可选源区域 x0/y0/x1/y1 全给或全省略，skip_empty 默认 true。outline 自动外轮廓描边：connectivity 为 4（默认）或 8，background 指定视为外部底色的格（默认 - 空格），只改写紧邻主体的 1 格宽外圈、绝不连锁蔓延。sprite 用 name 引用 sprites 请求级模板（模板名→{legend,rows}，最多 64 个、不跨调用，未引用也校验），以 (x,y) 为左上角摆放，变换顺序固定：rotate 顺时针 0/90/180/270 → flip_x/flip_y → scale 1..=8，op 的 legend 局部覆盖、op 侧优先。symmetry 对称绘制作用域：非空子 ops 每步写入即时同步到对称位置，axis 取 x/y/both（both 为四向对称），center_x/center_y 为 0.5 的整数倍中轴（省略默认几何中心），嵌套不超过 2 层。严格拒绝未知字段。颜色用当前色表的中文名或 MARD 色号，完整色表调用 list_colors。",
+        description = "批量绘制：多笔合并进一次提交、按顺序原子执行、只回最终结果，不要拆成多次调用、不要并行调用绘制工具。ops 每项以 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry（字段契约见各操作 Schema；grid 是字符点阵操作，与 preview 的 grid 网格预览互不相干）。任一步非法（含颜色非法）整批拒绝、画布不变，成功整批记 1 步 undo。执行前预校验并聚合报错：最多列前 10 条带步骤序号的错误（更多时文末注明总数），未知色号附最接近的候选。上限：最多 1024 步（symmetry 子操作按展开计数、嵌套不超过 2 层）；pixels 累计原始字节不超过 2 MiB（2097152 字节）、总落点数不超过 65536；curve 的 points 最多 1024 个路径点；单个 grid 展开前不超过 16384 格，grid 与 sprite 摆放的非跳过单元（非 . 字符，展开前、不含 scale 放大）合计不超过 65536；超出一律执行前整批拒绝。可选 preview 取 pixel（默认，8 倍 PNG）/grid（带 1px 细网格线与外围 0 基坐标标注）/none（只回文本）；成功文本内含画布摘要（宽×高、锁定色卡包、剩余可撤回步数、已用颜色数、总豆子数与 code: count 列表）。几何图元 line/rect/rounded_rect/triangle/circle/ellipse/diamond/curve/polygon（含 curve 全部路径点与 polygon 全部顶点）的坐标为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；裁剪后 0 格写入不报错，按 1 基步骤序号给非阻塞警告，整批 0 写入不记 undo。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y) 与宽 width、高 height，diamond 用左上角 (x,y) 与外接矩形 width/height（尺寸为 ≥1 的整数、超过 512 按 512，格心落在形状内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。rounded_rect 用对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius：radius 为 0 等同同坐标的 rect，超过短边一半自动钳位（不报错），四角按像素圆的格心判据裁出圆角。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，fill=true 把采样折线首尾闭合后按格心奇偶规则填充内部（至少 3 个路径点），填充忽略 brush。polygon 用 3 到 1024 个 [x,y] 顶点（末点到首点闭合），fill 按格心奇偶规则填充、fill=false 沿顶点连线首尾闭合描边。rect/rounded_rect/triangle/circle/ellipse/diamond/polygon/curve 用 fill=true|false 区分填充/描边（curve 默认 false）；brush=1|2|4|8 从落点向右下涂满 N×N 并裁剪、不要求网格对齐，填充与 flood_fill 忽略 brush。所有 color 可用 - 清为空格（不是 H2 白豆）。grid 的 rows 为字符矩阵、legend 把单字符映射到色号或 -，. 跳过不覆盖；每行剔除 ASCII 空白后等宽，x/y 为左上角，可选 scale 1..=8 逐格放大、flip_x/flip_y 先于 scale 翻转。flood_fill 四连通替换种子点同色号区域。replace_color 有两种互斥写法：from/to 成对，或非空 map 批量映射（单遍原子替换、不串色，同源冲突拒绝）；可选含端点区域 x0/y0/x1/y1 全给或全省略（反序自动归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 互斥、二选一），源区域保留；skip_empty 默认 false 为整块覆盖、true 为透明叠加（源空格不覆盖目标），目标矩形超出画布自动裁剪、全裁空给非阻塞警告。mirror 把源区域镜像复制到轴线另一侧、源区域保留：axis 为 horizontal/vertical，center 为 0.5 的整数倍中轴（省略默认几何中心），可选源区域 x0/y0/x1/y1 全给或全省略，skip_empty 默认 true。outline 自动外轮廓描边：connectivity 为 4（默认）或 8，background 指定视为外部底色的格（默认 - 空格），只改写紧邻主体的 1 格宽外圈、绝不连锁蔓延。sprite 用 name 引用 sprites 请求级模板（模板名→{legend,rows}，最多 64 个、不跨调用，未引用也校验），以 (x,y) 为左上角摆放，变换顺序固定：rotate 顺时针 0/90/180/270 → flip_x/flip_y → scale 1..=8，op 的 legend 局部覆盖、op 侧优先。symmetry 对称绘制作用域：非空子 ops 每步写入即时同步到对称位置，axis 取 x/y/both（both 为四向对称），center_x/center_y 为 0.5 的整数倍中轴（省略默认几何中心），嵌套不超过 2 层。严格拒绝未知字段。颜色用当前色表的中文名或 MARD 色号，完整色表调用 list_colors。",
         annotations(
             title = "批量有序绘制",
             read_only_hint = false,
@@ -386,7 +389,7 @@ impl PixelDraw {
         } else {
             let guard = self.lock_canvas();
             match guard.as_ref() {
-                Some(canvas) => Some(canvas.mode()),
+                Some(canvas) => Some(canvas.pack()),
                 None => {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(
                         "尚未创建图纸。请先调用 create_canvas。",
@@ -455,17 +458,23 @@ impl PixelDraw {
         self.canvas.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The palette a read-only color query works against.
+    /// The color-card pack a read-only color query works against.
     ///
-    /// An existing canvas pins the table it locked at creation time, so both
-    /// `list_colors` and `match_colors` report that lock instead of honoring
-    /// the request's optional `palette`; only a canvas-less server takes the
-    /// requested table (ADR-0002: the palette is a canvas property).
-    fn read_only_palette(&self, palette: Option<&str>) -> Result<(PaletteMode, bool), String> {
+    /// The request's `palette` is validated first — the removed `"24"` /
+    /// `"144"` tables and any other illegal value are clear tool errors on
+    /// every tool, never silently ignored. An existing canvas then pins the
+    /// pack it locked at creation time (ADR-0002: the pack is a canvas
+    /// property), so both `list_colors` and `match_colors` report that lock;
+    /// only a canvas-less server takes the requested pack.
+    fn read_only_pack(
+        &self,
+        palette: Option<&str>,
+    ) -> Result<(&'static PalettePack, bool), String> {
+        let requested = palette::parse_pack_choice(palette)?;
         let guard = self.lock_canvas();
         match guard.as_ref() {
-            Some(canvas) => Ok((canvas.mode(), true)),
-            None => PaletteMode::parse(palette).map(|mode| (mode, false)),
+            Some(canvas) => Ok((canvas.pack(), true)),
+            None => Ok((requested, false)),
         }
     }
 
@@ -593,7 +602,7 @@ impl ServerHandler for PixelDraw {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "PixelDraw：用强约束像素指令绘图，不要直接文生图，共 6 个工具：create_canvas 建图、draw_batch 批量绘制、undo 撤回、save_image 导出、match_colors 选色、list_colors 列色。推荐单轮工作流：match_colors / list_colors 定精简色盘 → create_canvas（可带首轮 ops 与 sprites 模板）铺底与主体 → draw_batch 补色块与细节（按需 preview: \"grid\" 自查坐标）→ save_image 导出。多笔合并进一次 draw_batch 提交（原子、顺序执行、只回最终结果），禁止并行调用多个绘制工具；画错用 undo({steps?}) 撤回：最多 16 步、撤回后无法再恢复，create_canvas 清空历史。拼豆风格：用干净的扁平色块（flat shading），克制总色数，避免抖动和无意义的零散单颗豆子；精细局部优先 grid/sprite，大块面优先 polygon/rounded_rect/curve(fill)（自动闭合填充），对称结构用 symmetry/mirror，外缘用 outline 自动包边。ops 用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry。grid 是字符点阵（legend 映色），与 preview 的 grid 网格预览互不相干；symmetry 的 axis 取 x/y/both（both 为四向对称）、center_x/center_y 为 0.5 的整数倍中轴、嵌套不超过 2 层。颜色只用当前锁定色表的中文名或 MARD 色号，非法即整批拒绝；契约细节见各工具描述与 Schema。",
+                "PixelDraw：用强约束像素指令绘图，不要直接文生图，共 6 个工具：create_canvas 建图、draw_batch 批量绘制、undo 撤回、save_image 导出、match_colors 选色、list_colors 列色。推荐单轮工作流：match_colors / list_colors 定精简色盘 → create_canvas（可带首轮 ops 与 sprites 模板）铺底与主体 → draw_batch 补色块与细节（按需 preview: \"grid\" 自查坐标）→ save_image 导出。多笔合并进一次 draw_batch 提交（原子、顺序执行、只回最终结果），禁止并行调用多个绘制工具；画错用 undo({steps?}) 撤回：最多 16 步、撤回后无法再恢复，create_canvas 清空历史。拼豆风格：用干净的扁平色块（flat shading），克制总色数，避免抖动和无意义的零散单颗豆子；精细局部优先 grid/sprite，大块面优先 polygon/rounded_rect/curve(fill)（自动闭合填充），对称结构用 symmetry/mirror，外缘用 outline 自动包边。ops 用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry。grid 是字符点阵（legend 映色），与 preview 的 grid 网格预览互不相干；symmetry 的 axis 取 x/y/both（both 为四向对称）、center_x/center_y 为 0.5 的整数倍中轴、嵌套不超过 2 层。颜色只用当前锁定色卡包的中文名或 MARD 色号，非法即整批拒绝；契约细节见各工具描述与 Schema。",
             )
     }
 }
@@ -608,13 +617,13 @@ impl ServerHandler for PixelDraw {
 /// every `pixels` payload is parsed exactly once so execution replays the parse
 /// instead of tokenizing twice.
 ///
-/// `mode` is the locked palette mode the `sprites` legend values resolve
+/// `pack` is the locked color-card pack the `sprites` legend values resolve
 /// against; it is required whenever `sprites` is non-empty and unused
 /// otherwise.
 fn prepare_ops(
     ops: &[DrawOp],
     sprites: &BTreeMap<String, SpriteDef>,
-    mode: Option<PaletteMode>,
+    pack: Option<&'static PalettePack>,
 ) -> Result<Vec<PreparedOp>, String> {
     let steps = expanded_op_count(ops);
     if steps > MAX_BATCH_OPS {
@@ -632,7 +641,7 @@ fn prepare_ops(
     check_grid_budget(ops, sprites).map_err(|budget| budget.message())?;
     // Every `sprites` template definition — referenced or not — validates at
     // request level so no malformed template survives as a silent error.
-    check_sprites(sprites, mode)?;
+    check_sprites(sprites, pack)?;
     Ok(parsed)
 }
 
@@ -1306,10 +1315,11 @@ async fn persist_exports_on_disk(
 /// rare.
 fn inspect_message(outcome: &InspectOutcome) -> String {
     let mut text = format!(
-        "画布 {}x{}，色表 {}（已锁定），可撤回 {} 步，已用颜色 {} 种、豆子共 {} 颗。\n",
+        "画布 {}x{}，锁定色卡包 {}（pack_id={}），可撤回 {} 步，已用颜色 {} 种、豆子共 {} 颗。\n",
         outcome.width,
         outcome.height,
-        outcome.mode.as_str(),
+        outcome.pack.name,
+        outcome.pack.pack_id,
         outcome.undo_steps,
         outcome.used_colors,
         outcome.total_beads,
@@ -1498,7 +1508,7 @@ mod tests {
 
     #[test]
     fn parsed_invalid_color_rejects_whole_batch() {
-        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors144).unwrap();
+        let mut canvas = Canvas::new(4, 4, palette::mard_221()).unwrap();
         let updates = parse_pixels("0 0 正红 1 1 彩虹").unwrap();
         let err = canvas.paint(&updates, BrushSize::One).unwrap_err();
         assert!(err.to_string().contains("未知颜色"));
@@ -1507,13 +1517,13 @@ mod tests {
         let img = image::load_from_memory(&png).unwrap().to_rgb8();
         assert_eq!(
             img.get_pixel(0, 0),
-            &image::Rgb(PaletteMode::Colors144.white_rgb())
+            &image::Rgb(palette::mard_221().white_rgb())
         );
     }
 
     #[test]
     fn parsed_string_paints_pixels() {
-        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors144).unwrap();
+        let mut canvas = Canvas::new(4, 4, palette::mard_221()).unwrap();
         let updates = parse_pixels("0 0 正红\n1 2 纯黑").unwrap();
         assert_eq!(canvas.paint(&updates, BrushSize::One).unwrap(), 2);
         let png = canvas.encode_png_8x().unwrap();
@@ -1524,7 +1534,7 @@ mod tests {
 
     #[test]
     fn parsed_string_paints_with_brush_two() {
-        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors144).unwrap();
+        let mut canvas = Canvas::new(8, 8, palette::mard_221()).unwrap();
         let updates = parse_pixels("0 0 正红\n2 0 纯黑").unwrap();
         assert_eq!(canvas.paint(&updates, BrushSize::Two).unwrap(), 8);
         let png = canvas.encode_png_8x().unwrap();
@@ -1533,7 +1543,7 @@ mod tests {
         assert_eq!(img.get_pixel(16, 0), &image::Rgb([0, 0, 0]));
         assert_eq!(
             img.get_pixel(32, 0),
-            &image::Rgb(PaletteMode::Colors144.white_rgb())
+            &image::Rgb(palette::mard_221().white_rgb())
         );
     }
 
@@ -1555,7 +1565,7 @@ mod tests {
                 background_color: None,
                 width: 4,
                 height: 4,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
             }))
             .await
             .unwrap()
@@ -1739,7 +1749,7 @@ mod tests {
                 background_color: None,
                 width: 16,
                 height: 16,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
             }))
             .await
             .unwrap();
@@ -1926,7 +1936,7 @@ mod tests {
                 background_color: None,
                 width: 16,
                 height: 16,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
             }))
             .await
             .unwrap();
@@ -2280,7 +2290,7 @@ mod tests {
                 background_color: None,
                 width: 5,
                 height: 1,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
             }))
             .await
             .unwrap();
@@ -2936,9 +2946,156 @@ mod tests {
             assert_eq!(result.is_error, Some(true));
             let guard = server.canvas.lock().unwrap();
             let canvas = guard.as_ref().unwrap();
-            assert_eq!(canvas.mode(), PaletteMode::Colors24);
+            assert_eq!(canvas.pack(), palette::mard_221());
             assert_eq!(canvas.encode_png_8x().unwrap(), expected);
         }
+    }
+
+    /// #78 (T1): the removed `24` / `144` MARD tables — and any other
+    /// non-`"221"` `palette` value — are clear tool-level errors on
+    /// `create_canvas`, `list_colors` and `match_colors`, each naming
+    /// `mard-221` as the only supported pack. Nothing falls back to 221 and
+    /// nothing is silently ignored, and a rejected `create_canvas` neither
+    /// creates nor overwrites the canvas or its history.
+    #[tokio::test]
+    async fn removed_palette_tables_are_tool_errors_on_every_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let before = response_png(&create(&server).await);
+        for bad in ["24", "144", "96"] {
+            for result in [
+                server
+                    .create_canvas(Parameters(CreateCanvasRequest {
+                        sprites: None,
+                        ops: None,
+                        preview: Some(PreviewMode::Pixel),
+                        background: Background::White,
+                        background_color: None,
+                        width: 8,
+                        height: 8,
+                        palette: Some(bad.into()),
+                    }))
+                    .await
+                    .unwrap(),
+                server
+                    .list_colors(Parameters(ListColorsRequest {
+                        palette: Some(bad.into()),
+                        series: None,
+                    }))
+                    .await
+                    .unwrap(),
+                server
+                    .match_colors(Parameters(MatchColorsRequest {
+                        colors: vec!["#FEFFFF".into()],
+                        palette: Some(bad.into()),
+                        top_k: None,
+                    }))
+                    .await
+                    .unwrap(),
+            ] {
+                assert_eq!(result.is_error, Some(true));
+                let text = tool_text(&result);
+                assert!(text.contains("mard-221"), "{text}");
+                assert!(text.contains(bad), "{text}");
+            }
+            let guard = server.canvas.lock().unwrap();
+            let canvas = guard.as_ref().unwrap();
+            assert_eq!(canvas.encode_png_8x().unwrap(), before);
+            assert_eq!(canvas.undo_len(), 0);
+        }
+    }
+
+    /// #78 (T1): every user-facing summary speaks the single locked
+    /// color-card pack — 「色卡包 mard-221（pack_id=1）」 — in the created
+    /// note, the canvas summary and the `list_colors` / `match_colors`
+    /// headers (locked and canvas-less alike), and the retired table wording
+    /// (「N 色模式」) never appears again.
+    #[tokio::test]
+    async fn summaries_name_the_locked_mard_221_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        let listed = server
+            .list_colors(Parameters(ListColorsRequest {
+                palette: None,
+                series: Some("H".into()),
+            }))
+            .await
+            .unwrap();
+        let text = tool_text(&listed);
+        assert!(
+            text.starts_with("色卡包 mard-221（pack_id=1），色系 H，共 23 色。"),
+            "{text}"
+        );
+        assert!(!text.contains("色模式"), "{text}");
+        let matched = server
+            .match_colors(Parameters(MatchColorsRequest {
+                colors: vec!["#FEFFFF".into()],
+                palette: None,
+                top_k: None,
+            }))
+            .await
+            .unwrap();
+        assert!(
+            tool_text(&matched).starts_with(
+                "色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）："
+            ),
+            "{}",
+            tool_text(&matched)
+        );
+        let created = server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                sprites: None,
+                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
+                    pixels: "0 0 H7".into(),
+                    brush: None,
+                })]),
+                preview: Some(PreviewMode::None),
+                background: Background::White,
+                background_color: None,
+                width: 4,
+                height: 4,
+                palette: Some("221".into()),
+            }))
+            .await
+            .unwrap();
+        let text = tool_text(&created);
+        assert!(
+            text.starts_with("已创建 4x4 像素图纸，已锁定色卡包 mard-221（pack_id=1）。"),
+            "{text}"
+        );
+        assert!(
+            text.contains("画布 4x4，锁定色卡包 mard-221（pack_id=1），可撤回 0 步，已用颜色 2 种、豆子共 16 颗。"),
+            "{text}"
+        );
+        assert!(!text.contains("色模式"), "{text}");
+        let listed = server
+            .list_colors(Parameters(ListColorsRequest {
+                palette: Some("221".into()),
+                series: None,
+            }))
+            .await
+            .unwrap();
+        assert!(
+            tool_text(&listed)
+                .starts_with("当前图纸已锁定色卡包 mard-221（pack_id=1），以下为该色卡包的颜色。"),
+            "{}",
+            tool_text(&listed)
+        );
+        let matched = server
+            .match_colors(Parameters(MatchColorsRequest {
+                colors: vec!["#FEFFFF".into()],
+                palette: Some("221".into()),
+                top_k: None,
+            }))
+            .await
+            .unwrap();
+        assert!(
+            tool_text(&matched).starts_with(
+                "当前图纸已锁定色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）："
+            ),
+            "{}",
+            tool_text(&matched)
+        );
     }
 
     #[tokio::test]
@@ -2953,7 +3110,7 @@ mod tests {
             // colors and over-budget payloads still reject the whole batch.
             ("0 0 F5".into(), Some(3)),
             ("0 0 F5 1".into(), None),
-            ("0 0 纯白".into(), None),
+            ("0 0 彩虹".into(), None),
             (" ".repeat(MAX_PIXEL_BYTES + 1), None),
             ("0 0 F5 ".repeat(MAX_STAMPS + 1), None),
         ] {
@@ -2989,7 +3146,7 @@ mod tests {
         assert_eq!(response_png(&create(&second).await), initial);
         let listed = first
             .list_colors(Parameters(ListColorsRequest {
-                palette: Some("invalid".into()),
+                palette: Some("221".into()),
                 series: None,
             }))
             .await
@@ -2999,8 +3156,8 @@ mod tests {
         assert_eq!(
             text,
             &format!(
-                "当前图纸已锁定以下色表。\n{}",
-                palette::format_list(PaletteMode::Colors24, None).unwrap()
+                "当前图纸已锁定色卡包 mard-221（pack_id=1），以下为该色卡包的颜色。\n{}",
+                palette::format_list(palette::mard_221(), None).unwrap()
             )
         );
         let painted = first
@@ -3020,7 +3177,7 @@ mod tests {
         assert_eq!(image.get_pixel(15, 15), &image::Rgb([0, 0, 0]));
         assert_eq!(
             image.get_pixel(16, 16),
-            &image::Rgb(PaletteMode::Colors24.white_rgb())
+            &image::Rgb(palette::mard_221().white_rgb())
         );
         assert_ne!(png, initial);
         assert_eq!(
@@ -3038,10 +3195,10 @@ mod tests {
     }
 
     /// #55 / #73 (T1): before any canvas exists `match_colors` matches inside
-    /// the requested table (`palette: "24"`), normalizes each input color to an
-    /// uppercase `#RRGGBB` and answers one line per input color with the
-    /// closest MARD beads — Chinese name, 色号, real `#RRGGBB` and `Δ` —
-    /// nearest first. `top_k` picks the candidate count and defaults to 3.
+    /// the requested pack, normalizes each input color to an uppercase
+    /// `#RRGGBB` and answers one line per input color with the closest MARD
+    /// beads — Chinese name, 色号, real `#RRGGBB` and `Δ` — nearest first.
+    /// `top_k` picks the candidate count and defaults to 3.
     #[tokio::test]
     async fn match_colors_matches_in_the_requested_palette_before_a_canvas_exists() {
         let dir = tempfile::tempdir().unwrap();
@@ -3049,7 +3206,7 @@ mod tests {
         let matched = server
             .match_colors(Parameters(MatchColorsRequest {
                 colors: vec!["#FEFFFF".into(), " #fF8800 ".into()],
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 top_k: Some(2),
             }))
             .await
@@ -3057,9 +3214,9 @@ mod tests {
         assert_ne!(matched.is_error, Some(true));
         assert_eq!(
             tool_text(&matched),
-            "24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
-             #FEFFFF -> 雪白 H2 #FEFFFF (Δ=0.000) | 米粉 E16 #FFF3EB (Δ=0.033)\n\
-             #FF8800 -> 橙黄 A7 #FE8B4C (Δ=0.035) | 橘黄 A6 #FEAC4C (Δ=0.079)"
+            "色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+             #FEFFFF -> 雪白 H2 #FEFFFF (Δ=0.000) | 纯白 H1 #FDFBFF (Δ=0.010)\n\
+             #FF8800 -> 橙黄 A7 #FE8B4C (Δ=0.035) | 橘橙 A10 #F77C31 (Δ=0.039)"
         );
 
         let defaulted = server
@@ -3072,15 +3229,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             tool_text(&defaulted),
-            "221 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+            "色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
              #FEFFFF -> 雪白 H2 #FEFFFF (Δ=0.000) | 纯白 H1 #FDFBFF (Δ=0.010) | 乳白 H18 #FFFDF0 (Δ=0.019)"
         );
     }
 
-    /// #55 / #73 (T1): with a canvas the answer matches inside the palette
-    /// locked at creation time — an explicit `palette` is ignored and the first
-    /// line says so in the `list_colors` wording — and the whole call is pure
-    /// reading: the cells, the locked table and the undo history are exactly
+    /// #55 / #73 (T1): with a canvas the answer matches inside the pack locked
+    /// at creation time — the first line says so — and the whole call is pure
+    /// reading: the cells, the locked pack and the undo history are exactly
     /// what they were before.
     #[tokio::test]
     async fn match_colors_locks_the_canvas_palette_and_stays_read_only() {
@@ -3123,8 +3279,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             tool_text(&matched),
-            "当前图纸已锁定 24 色模式，Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
-             #FDFBFF -> 雪白 H2 #FEFFFF (Δ=0.010) | 米粉 E16 #FFF3EB (Δ=0.027) | 肉粉 E11 #FCDDD2 (Δ=0.080)"
+            "当前图纸已锁定色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
+             #FDFBFF -> 纯白 H1 #FDFBFF (Δ=0.000) | 雪白 H2 #FEFFFF (Δ=0.010) | 乳白 H18 #FFFDF0 (Δ=0.022)"
         );
 
         let after = {
@@ -3259,7 +3415,7 @@ mod tests {
                 preview: Some(PreviewMode::Pixel),
                 width: 2,
                 height: 2,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: Some("正红".into()),
             }))
@@ -3268,7 +3424,10 @@ mod tests {
         assert_ne!(created.is_error, Some(true));
         let created_text = &created.content[0].as_text().unwrap().text;
         assert!(!created_text.contains("背景"), "{created_text}");
-        assert!(created_text.contains("已锁定 24 色模式"), "{created_text}");
+        assert!(
+            created_text.contains("已锁定色卡包 mard-221（pack_id=1）"),
+            "{created_text}"
+        );
         let img = image::load_from_memory(&response_png(&created))
             .unwrap()
             .to_rgb8();
@@ -3296,7 +3455,7 @@ mod tests {
                 preview: Some(PreviewMode::Pixel),
                 width: 2,
                 height: 2,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: None,
             }))
@@ -3304,7 +3463,10 @@ mod tests {
             .unwrap();
         let white_text = &white.content[0].as_text().unwrap().text;
         assert!(!white_text.contains("背景"), "{white_text}");
-        assert!(white_text.contains("已锁定 24 色模式"), "{white_text}");
+        assert!(
+            white_text.contains("已锁定色卡包 mard-221（pack_id=1）"),
+            "{white_text}"
+        );
         assert!(
             server
                 .canvas
@@ -3324,9 +3486,9 @@ mod tests {
                 preview: Some(PreviewMode::Pixel),
                 width: 2,
                 height: 2,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
-                background_color: Some("淡鹅黄".into()),
+                background_color: Some("彩虹".into()),
             }))
             .await
             .unwrap();
@@ -3357,7 +3519,7 @@ mod tests {
                 preview: Some(PreviewMode::Pixel),
                 width: 2,
                 height: 2,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::Empty,
                 background_color: Some("正红".into()),
             }))
@@ -3390,7 +3552,7 @@ mod tests {
                 preview: Some(PreviewMode::Pixel),
                 width: 2,
                 height: 2,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::Empty,
                 background_color: Some("   ".into()),
             }))
@@ -3418,7 +3580,7 @@ mod tests {
                 preview: Some(PreviewMode::Pixel),
                 width: 2,
                 height: 2,
-                palette: Some("144".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: Some("f2".into()),
             }))
@@ -3446,7 +3608,7 @@ mod tests {
     /// mentions one.
     #[test]
     fn inspect_message_reports_the_summary_without_background_state() {
-        let mut canvas = Canvas::new_with_color(2, 2, PaletteMode::Colors24, "正红").unwrap();
+        let mut canvas = Canvas::new_with_color(2, 2, palette::mard_221(), "正红").unwrap();
         canvas
             .paint(
                 &[PixelUpdate {
@@ -3458,7 +3620,10 @@ mod tests {
             )
             .unwrap();
         let text = inspect_message(&canvas.inspect(None, None, None, None).unwrap());
-        assert!(text.contains("画布 2x2，色表 24（已锁定）"), "{text}");
+        assert!(
+            text.contains("画布 2x2，锁定色卡包 mard-221（pack_id=1）"),
+            "{text}"
+        );
         assert!(text.contains("H7: 1"), "{text}");
         assert!(text.contains("F2: 3"), "{text}");
         assert!(!text.contains("背景"), "{text}");
@@ -3468,7 +3633,7 @@ mod tests {
     /// undo steps and never mentions a redo counter.
     #[test]
     fn inspect_message_counts_only_undo_steps() {
-        let mut canvas = Canvas::new(2, 1, PaletteMode::Colors24).unwrap();
+        let mut canvas = Canvas::new(2, 1, palette::mard_221()).unwrap();
         canvas
             .paint(
                 &[PixelUpdate {
@@ -3491,7 +3656,7 @@ mod tests {
     /// the clipping-warning producers land.
     #[test]
     fn batch_summary_renders_the_warning_list_only_when_present() {
-        let mut canvas = Canvas::new_empty(2, 1, PaletteMode::Colors24).unwrap();
+        let mut canvas = Canvas::new_empty(2, 1, palette::mard_221()).unwrap();
         canvas
             .paint(
                 &[PixelUpdate {
@@ -3506,8 +3671,9 @@ mod tests {
 
         let quiet = summary_message(&outcome, &[]);
         assert!(
-            quiet
-                .contains("画布 2x1，色表 24（已锁定），可撤回 1 步，已用颜色 1 种、豆子共 1 颗。"),
+            quiet.contains(
+                "画布 2x1，锁定色卡包 mard-221（pack_id=1），可撤回 1 步，已用颜色 1 种、豆子共 1 颗。"
+            ),
             "{quiet}"
         );
         assert!(quiet.contains("颜色计数（按色表顺序）：H7: 1"), "{quiet}");
@@ -3536,7 +3702,7 @@ mod tests {
     /// canvas included) the line is omitted entirely.
     #[test]
     fn batch_summary_appends_the_low_frequency_bead_reference() {
-        let mut canvas = Canvas::new_empty(10, 1, PaletteMode::Colors24).unwrap();
+        let mut canvas = Canvas::new_empty(10, 1, palette::mard_221()).unwrap();
         canvas
             .paint(
                 &[
@@ -3597,7 +3763,7 @@ mod tests {
             )
             .unwrap();
         let text = summary_message(&canvas.inspect(None, None, None, None).unwrap(), &[]);
-        let line = "低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：H7(2)、F2(1)、B5(3)";
+        let line = "低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：B5(3)、F2(1)、H7(2)";
         assert!(text.contains(line), "{text}");
         assert!(
             text.trim_end().ends_with(line),
@@ -3620,7 +3786,7 @@ mod tests {
         }
 
         // A canvas whose every code holds four beads renders no line at all.
-        let mut busy = Canvas::new_empty(8, 1, PaletteMode::Colors24).unwrap();
+        let mut busy = Canvas::new_empty(8, 1, palette::mard_221()).unwrap();
         busy.paint(
             &[
                 PixelUpdate {
@@ -3671,7 +3837,7 @@ mod tests {
         assert!(!text.contains("低频色号参考"), "{text}");
 
         // An all-empty canvas (0 beads) keeps the reply clean too.
-        let empty = Canvas::new_empty(4, 4, PaletteMode::Colors24).unwrap();
+        let empty = Canvas::new_empty(4, 4, palette::mard_221()).unwrap();
         let text = summary_message(&empty.inspect(None, None, None, None).unwrap(), &[]);
         assert!(text.contains("颜色计数（按色表顺序）：无"), "{text}");
         assert!(!text.contains("低频色号参考"), "{text}");
@@ -3690,7 +3856,7 @@ mod tests {
                 background_color: None,
                 width: 128,
                 height: 128,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
             }))
             .await
             .unwrap();
@@ -3797,7 +3963,7 @@ mod tests {
                 preview: Some(PreviewMode::None),
                 width: 8,
                 height: 8,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: None,
             }))
@@ -3826,7 +3992,7 @@ mod tests {
                 preview: Some(PreviewMode::None),
                 width: 8,
                 height: 8,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: None,
             }))
@@ -3872,7 +4038,7 @@ mod tests {
                 preview: Some(PreviewMode::None),
                 width: 8,
                 height: 8,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: None,
             }))
@@ -4163,7 +4329,7 @@ mod tests {
                 preview: Some(PreviewMode::None),
                 width: 8,
                 height: 8,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: None,
             }))
@@ -4260,7 +4426,7 @@ mod tests {
             .create_canvas(Parameters(CreateCanvasRequest {
                 width: 8,
                 height: 8,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: None,
                 ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
@@ -4310,7 +4476,7 @@ mod tests {
             .create_canvas(Parameters(CreateCanvasRequest {
                 width: 8,
                 height: 8,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: None,
                 ops: Some(vec![sprite("full"); 5]),
@@ -4333,7 +4499,7 @@ mod tests {
             .create_canvas(Parameters(CreateCanvasRequest {
                 width: 2,
                 height: 2,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: None,
                 ops: None,
@@ -4356,7 +4522,7 @@ mod tests {
             .create_canvas(Parameters(CreateCanvasRequest {
                 width: 2,
                 height: 2,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: None,
                 ops: None,
@@ -4388,7 +4554,7 @@ mod tests {
                 background_color: None,
                 width: 8,
                 height: 8,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
             }))
             .await
             .unwrap();
@@ -4561,7 +4727,7 @@ mod tests {
                 sprites: None,
                 width: 2,
                 height: 2,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: None,
                 ops: None,
@@ -4585,10 +4751,8 @@ mod tests {
             let guard = server.canvas.lock().unwrap();
             guard.as_ref().unwrap().frame()
         };
-        let black = palette::resolve_color(PaletteMode::Colors24, "纯黑")
-            .unwrap()
-            .rgb;
-        let white = PaletteMode::Colors24.white_rgb();
+        let black = palette::mard_221().resolve_color("纯黑").unwrap().rgb;
+        let white = palette::mard_221().white_rgb();
 
         // The grid PNG encodes with the canvas lock already released.
         let (grid, _probe) = tokio::join!(
@@ -5288,7 +5452,7 @@ mod tests {
                 preview: Some(PreviewMode::None),
                 width: 8,
                 height: 8,
-                palette: Some("24".into()),
+                palette: Some("221".into()),
                 background: Background::White,
                 background_color: None,
             }))

@@ -106,6 +106,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("pixeldraw {}", env!("CARGO_PKG_VERSION"));
         }
         Action::Serve { output_dir } => {
+            // The built-in color-card pack is validated before the server
+            // starts: a broken pack refuses startup with its clear reason
+            // instead of surfacing mid-call (#78 (T1)).
+            palette::load_mard_221()?;
+
             tracing_subscriber::fmt()
                 .with_writer(std::io::stderr)
                 .with_env_filter(EnvFilter::from_default_env())
