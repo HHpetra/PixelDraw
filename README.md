@@ -24,13 +24,13 @@ reviews the returned preview, keeps adjusting (undo is available), then saves wh
   width. An invalid batch is rejected without partially painting it.
 - **Immediate previews:** creation and drawing return an 8x nearest-neighbor
   PNG so an image-capable client can display the current canvas.
-- **Undo, redo and curves:** reverse recent strokes with `undo`, replay them
+- **Undo, redo and curves:** reverse recent strokes with `undo`, redo them
   with `redo`, and draw quadratic / cubic Bezier or smooth multi-point curves
   with `draw_curve`.
 - **Read-only checks and stateless edits:** `inspect_canvas` reads back exact
   bead codes, counts and history depth without ever writing, while
-  `replace_color` and `flip_region` recolor or mirror a region without keeping
-  any selection state.
+  `replace_color` and `flip_region` replace colors or mirror a region without
+  keeping any selection state.
 - **Local export:** save PNGs to a configurable directory without overwriting
   existing work. The model and its API billing remain the client's responsibility.
 
@@ -222,7 +222,7 @@ The server exposes 22 tools:
 | `draw_pixels` | Whitespace-separated `x y color` triples; `-` clears a cell. |
 | `draw_motif` | Places one embedded motif by Chinese name at the top-left `(x, y)` of its bounding box (the scaled box when `scale` is set). One canonical color per call; `-` clears cells to empty, which is distinct from an H2 white bead. `scale` is an integer 1–8; omitting it means 1, and JSON `null` is rejected. Each occupied cell becomes a solid `scale×scale` block. Gaps in the bitmap are not painted. The anchor must be on the canvas; overflow is clipped. Existing cells are overwritten. The remembered background color is unchanged. One undo step per call, or none when every occupied cell is clipped away. Unknown names, a missing or out-of-range dice `face`, a `face` on any other name, a `scale` outside 1–8, an unknown color, or an anchor outside the canvas reject the call with the canvas unchanged. Also a `draw_batch` op (`type: motif`). |
 | `undo` | Reverses recent drawing steps (`steps` optional, an integer ≥ 1 — passing 0 is an error; default 1). Successful draws are one step each; `draw_batch` is one step; `create_canvas` clears history. An effective new draw drops the redo stack; error calls, zero-change calls and failed batches keep it. |
-| `redo` | Replays the steps `undo` most recently reverted (`steps` optional, an integer ≥ 1 — passing 0 is an error; default 1; over-asking replays every available step), restoring cells and the remembered background color together; an empty redo stack is a tool error. Undo and redo each keep up to 64 steps. An effective new draw or `create_canvas` clears the redo stack. |
+| `redo` | Redoes the steps `undo` most recently reverted (`steps` optional, an integer ≥ 1 — passing 0 is an error; default 1; over-asking redoes every available step), restoring cells and the remembered background color together; an empty redo stack is a tool error. Undo and redo each keep up to 64 steps. An effective new draw or `create_canvas` clears the redo stack. |
 | `save_image` | Exports `pixel` (default), `pattern`, or `both` as PNG without overwriting existing files. |
 
 - Prefer `draw_batch` for multi-stroke work; do not call drawing tools in parallel. Review the preview and keep adjusting.

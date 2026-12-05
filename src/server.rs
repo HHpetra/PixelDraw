@@ -170,8 +170,9 @@ impl PixelDraw {
             grid_preview,
         }): Parameters<InspectCanvasRequest>,
     ) -> Result<CallToolResult, McpError> {
-        // The critical section is a pure read ending in the summary and a frame
-        // snapshot; the optional grid preview encodes after the lock is gone.
+        // The critical section is a pure read ending in the summary and, only
+        // when a grid preview was asked for, a frame snapshot; the optional
+        // grid preview encodes after the lock is gone.
         let prepared = {
             let guard = self.lock_canvas();
             let Some(canvas) = guard.as_ref() else {
@@ -180,21 +181,18 @@ impl PixelDraw {
                 )]));
             };
             match canvas.inspect(x0, y0, x1, y1) {
-                Ok(outcome) => Ok((outcome, canvas.frame())),
+                Ok(outcome) => Ok((outcome, grid_preview.then(|| canvas.frame()))),
                 Err(err) => Err(err.to_string()),
             }
         };
         match prepared {
             Ok((outcome, frame)) => {
                 let text = inspect_message(&outcome);
-                if !grid_preview {
+                let Some(frame) = frame else {
                     return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
-                }
+                };
                 let png = encode_grid_preview(frame, outcome.preview_bounds()).await?;
-                Ok(CallToolResult::success(vec![
-                    ContentBlock::text(text),
-                    ContentBlock::image(STANDARD.encode(png), "image/png"),
-                ]))
+                image_result(text, png)
             }
             Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
         }
@@ -483,7 +481,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "撤回最近的绘制步骤。每次成功的绘制工具调用记为一步；draw_batch 整批只记一步；create_canvas 会清空历史且不可撤回。可选 steps 指定一次撤回几步，必须是大于等于 1 的整数，默认 1。返回撤回后的 8 倍预览图。",
+        description = "撤回最近的绘制步骤。每次成功的绘制工具调用记为一步；draw_batch 整批只记一步；create_canvas 会清空历史且不可撤回。可选 steps 指定一次撤回几步，必须是大于等于 1 的整数，默认 1。被撤回的步骤会进入可重做历史，可用 redo 恢复；新的有效绘制或 create_canvas 会清空可重做历史。返回撤回后的 8 倍预览图。",
         annotations(
             title = "撤回绘制步骤",
             read_only_hint = false,
