@@ -298,6 +298,29 @@ pub(crate) struct FillBackgroundRequest {
     pub(crate) color: String,
 }
 
+/// The single `replace_color` request and the `draw_batch` `replace_color` op
+/// payload (the op wraps this very struct).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReplaceColorRequest {
+    /// 要替换的源颜色：当前色表的中文名、MARD 色号，或 -（空格，不是 H2 白豆）。只替换该目标的格子，空格与 H2 白豆分开处理
+    pub(crate) from: String,
+    /// 替换成的目标颜色：当前色表的中文名、MARD 色号，或 -（清为空格，不是 H2 白豆）
+    pub(crate) to: String,
+    /// 可选区域起点 X，含端点，可大于 x1，自动归一化。x0/y0/x1/y1 必须 4 个全给或全省略，省略时替换整张图纸
+    #[serde(default)]
+    pub(crate) x0: Option<u32>,
+    /// 可选区域起点 Y。与 x0/x1/y1 同时给出或同时省略
+    #[serde(default)]
+    pub(crate) y0: Option<u32>,
+    /// 可选区域终点 X。与 x0/y0/y1 同时给出或同时省略
+    #[serde(default)]
+    pub(crate) x1: Option<u32>,
+    /// 可选区域终点 Y。与 x0/y0/x1 同时给出或同时省略
+    #[serde(default)]
+    pub(crate) y1: Option<u32>,
+}
+
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RegionRequest {
@@ -353,6 +376,8 @@ pub(crate) enum DrawOp {
     FloodFill(FloodFillRequest),
     /// 填充背景：用 color 覆盖每一个格子，强行替换已有内容
     FillBackground(FillBackgroundRequest),
+    /// 无状态换色：把 from 目标的格子整图或区域内替换为 to，不改变记住的背景色
+    ReplaceColor(ReplaceColorRequest),
     /// 移动区域：源矩形整块搬到目标，源区域改回当前背景色
     MoveRegion(RegionRequest),
     /// 复制区域：源矩形整块覆盖目标，源区域保留
@@ -1221,6 +1246,15 @@ mod tests {
                 r#"{"colour":"纯黑"}"#,
             ],
         );
+        assert_strict::<ReplaceColorRequest>(
+            "replace_color",
+            r#"{"from":"正红","to":"-","x0":0,"y0":0,"x1":1,"y1":1}"#,
+            &[
+                r#"{"from":"正红","to":"-","src":"正红"}"#,
+                r#"{"from":"正红","to":"-","region":{"x0":0}}"#,
+                r#"{"from":"正红","to":"-","brush":1}"#,
+            ],
+        );
         assert_strict::<RegionRequest>(
             "move_region",
             r#"{"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0}"#,
@@ -1328,6 +1362,126 @@ mod tests {
         );
     }
 
+    /// #48: `ReplaceColorRequest` takes required `from` / `to` color strings —
+    /// a Chinese name, a MARD code or `-` — plus the optional inclusive region
+    /// whose four coordinates are all-or-none at runtime. It keeps
+    /// `deny_unknown_fields`, and the JSON Schema publishes Chinese field
+    /// descriptions with `from` / `to` required and every coordinate optional.
+    #[test]
+    fn replace_color_declares_from_to_and_the_optional_region() {
+        let request: ReplaceColorRequest =
+            serde_json::from_str(r#"{"from":"正红","to":"-","x0":0,"y0":1,"x1":2,"y1":3}"#)
+                .unwrap();
+        assert_eq!(request.from, "正红");
+        assert_eq!(request.to, "-");
+        assert_eq!(
+            (request.x0, request.y0, request.x1, request.y1),
+            (Some(0), Some(1), Some(2), Some(3))
+        );
+        let request: ReplaceColorRequest =
+            serde_json::from_str(r#"{"from":"-","to":"纯黑"}"#).unwrap();
+        assert_eq!(
+            (request.x0, request.y0, request.x1, request.y1),
+            (None, None, None, None)
+        );
+        for json in [
+            r#"{"from":"正红"}"#,
+            r#"{"to":"纯黑"}"#,
+            r#"{}"#,
+            r#"{"from":"正红","to":"纯黑","x0":-1}"#,
+            r#"{"from":"正红","to":"纯黑","x0":1.5}"#,
+            r#"{"from":"正红","to":"纯黑","y1":"2"}"#,
+            r#"{"from":1,"to":"纯黑"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ReplaceColorRequest>(json).is_err(),
+                "{json}"
+            );
+        }
+
+        let schema = serde_json::to_value(schemars::schema_for!(ReplaceColorRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let required = schema["required"].as_array().expect("required");
+        for name in ["from", "to", "x0", "y0", "x1", "y1"] {
+            let field = &schema["properties"][name];
+            let description = field["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{name}: {field}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{name}: {description}"
+            );
+            if name == "from" || name == "to" {
+                assert_eq!(field["type"], "string", "{name}: {field}");
+                assert!(required.iter().any(|item| item == name), "{required:?}");
+            } else {
+                assert!(
+                    required.iter().all(|item| item != name),
+                    "{name} must stay optional: {required:?}"
+                );
+                // Plain `Option<u32>`, the same shape as the transplant
+                // addressing fields: an optional JSON integer coordinate.
+                assert_eq!(
+                    field["type"],
+                    serde_json::json!(["integer", "null"]),
+                    "{name}: {field}"
+                );
+            }
+        }
+    }
+
+    /// #48: the `draw_batch` `replace_color` op wraps the single-tool request
+    /// struct — same fields, same strict unknown-field rejection with the same
+    /// error text — and the JSON Schema variant carries the same per-field
+    /// Chinese descriptions under the `replace_color` discriminator.
+    #[test]
+    fn replace_color_op_reuses_the_request_struct_with_matching_errors() {
+        let op: DrawOp = serde_json::from_str(
+            r#"{"type":"replace_color","from":"正红","to":"-","x0":1,"y0":0,"x1":0,"y1":2}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::ReplaceColor(ReplaceColorRequest {
+                ref from,
+                ref to,
+                x0: Some(1),
+                y0: Some(0),
+                x1: Some(0),
+                y1: Some(2),
+            }) if from == "正红" && to == "-"
+        ));
+
+        let single = serde_json::from_value::<ReplaceColorRequest>(serde_json::json!({
+            "from": "正红", "to": "纯黑", "brush": 1
+        }))
+        .unwrap_err()
+        .to_string();
+        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "replace_color", "from": "正红", "to": "纯黑", "brush": 1
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(single.contains("unknown field"), "{single}");
+        assert_eq!(batch, single);
+
+        let request = serde_json::to_value(schemars::schema_for!(ReplaceColorRequest)).unwrap();
+        let op = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
+        let owner = find_properties_with(&op, "from").expect("replace_color op");
+        assert_eq!(
+            owner["properties"]["type"]["const"], "replace_color",
+            "{owner}"
+        );
+        for name in ["from", "to", "x0", "y0", "x1", "y1"] {
+            assert_eq!(
+                owner["properties"][name]["description"],
+                request["properties"][name]["description"],
+                "{name}"
+            );
+        }
+    }
+
     /// Every `draw_batch` op payload rejects unknown fields exactly like its
     /// single-tool request, including the retired circle/ellipse parameters,
     /// while the diamond half-axes `rx`/`ry` stay legal on `diamond`.
@@ -1346,6 +1500,8 @@ mod tests {
             r#"{"type":"move_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0}"#,
             r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2}"#,
             r#"{"type":"pixels","pixels":"0 0 纯黑"}"#,
+            r#"{"type":"replace_color","from":"正红","to":"-"}"#,
+            r#"{"type":"replace_color","from":"-","to":"纯黑","x0":0,"y0":0,"x1":1,"y1":1}"#,
             r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"纯黑"}"#,
         ];
         for json in valid {
@@ -1364,6 +1520,8 @@ mod tests {
             r#"{"type":"move_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}"#,
             r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"tx":2,"ty":2,"offset_x":1}"#,
             r#"{"type":"pixels","pixels":"0 0 纯黑","width":2}"#,
+            r#"{"type":"replace_color","from":"正红","to":"纯黑","tolerance":2}"#,
+            r#"{"type":"replace_color","from":"正红","to":"纯黑","colour":"纯黑"}"#,
             r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"纯黑","brush":1}"#,
             // Retired circle parameters: the whole batch is rejected.
             r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"cx":0}"#,
@@ -1475,7 +1633,7 @@ mod tests {
     fn draw_batch_schema_describes_every_operation_field() {
         let schema = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
         let variants = schema["oneOf"].as_array().expect("oneOf variants");
-        assert_eq!(variants.len(), 13, "{schema}");
+        assert_eq!(variants.len(), 14, "{schema}");
         let mut tags = Vec::new();
         for variant in variants {
             let description = variant["description"].as_str().unwrap_or_default();
@@ -1508,6 +1666,7 @@ mod tests {
                 "move_region",
                 "pixels",
                 "rect",
+                "replace_color",
                 "triangle",
             ]
         );

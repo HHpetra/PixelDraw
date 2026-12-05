@@ -179,6 +179,21 @@ pub struct RegionOutcome {
 /// Maximum number of undo snapshots kept per canvas.
 pub const MAX_UNDO: usize = 64;
 
+/// Result of [`Canvas::replace_color`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplaceOutcome {
+    /// Cells whose bead value changed. Zero when nothing was rewritten, which
+    /// happens when `from` and `to` resolve to the same target or when no cell
+    /// in the scanned area matched.
+    pub written: usize,
+    /// Normalized inclusive bounds of the scanned area: the whole canvas when
+    /// no region was given, otherwise the normalized region rectangle.
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
 /// One grid cell.
 ///
 /// `None` is an empty cell (空格, no bead). `Some(index + 1)` is the cell's entry
@@ -421,6 +436,19 @@ impl Canvas {
                 color: input.to_string(),
                 mode: self.mode,
             })
+    }
+
+    /// Resolve one tool color that may be `-` for an empty cell (空格).
+    ///
+    /// Everything else goes through [`Self::resolve_cell`]; the trimmed `-` is
+    /// the empty-cell spelling shared by `draw_pixels`, `flood_fill`, `draw_motif`
+    /// and `replace_color`, never an H2 white bead.
+    fn resolve_optional_cell(&self, input: &str) -> Result<Cell, CanvasError> {
+        if input.trim() == "-" {
+            Ok(None)
+        } else {
+            self.resolve_cell(input)
+        }
     }
 
     pub fn width(&self) -> u32 {
@@ -1180,6 +1208,78 @@ impl Canvas {
             self.commit_undo(snapshot);
         }
         Ok(written)
+    }
+
+    /// Replace every `from` cell with `to`, over the whole canvas or one
+    /// inclusive region.
+    ///
+    /// `from` and `to` each take a canonical bead code (the locked palette's
+    /// Chinese name or MARD code) or `-` for an empty cell, and both resolve
+    /// before any cell is written — an unknown color rejects the whole call
+    /// even when the pair would be a no-op. The four region coordinates must be
+    /// given together or omitted together; reversed endpoints are normalized
+    /// like the transplant tools, and an endpoint outside the canvas rejects
+    /// the call.
+    ///
+    /// The remembered background color is never changed, not even when `from`
+    /// is that very bead. Cells already holding `to` are left alone, so a pair
+    /// resolving to one target or an area with zero matches writes nothing,
+    /// records no undo step and keeps the redo stack; an effective replace
+    /// records one undo step through the shared commit entry, which drops the
+    /// redo stack. Inside a batch the writes join the batch step instead.
+    #[allow(clippy::too_many_arguments)] // Parameters mirror the drawing tool parameters.
+    pub fn replace_color(
+        &mut self,
+        from: &str,
+        to: &str,
+        x0: Option<u32>,
+        y0: Option<u32>,
+        x1: Option<u32>,
+        y1: Option<u32>,
+    ) -> Result<ReplaceOutcome, CanvasError> {
+        let from_cell = self.resolve_optional_cell(from)?;
+        let to_cell = self.resolve_optional_cell(to)?;
+        let (sx0, sy0, sx1, sy1) = match (x0, y0, x1, y1) {
+            (None, None, None, None) => (0, 0, self.width - 1, self.height - 1),
+            (Some(x0), Some(y0), Some(x1), Some(y1)) => {
+                self.require_point(x0, y0)?;
+                self.require_point(x1, y1)?;
+                let (left, top, right, bottom) =
+                    shapes::rect_bounds(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+                (left as u32, top as u32, right as u32, bottom as u32)
+            }
+            _ => {
+                return Err(CanvasError::InvalidOp {
+                    message: "区域坐标 x0/y0/x1/y1 必须 4 个全给或全省略，省略时替换整张图纸；当前只给了一部分。"
+                        .into(),
+                });
+            }
+        };
+        let outcome = ReplaceOutcome {
+            written: 0,
+            x0: sx0,
+            y0: sy0,
+            x1: sx1,
+            y1: sy1,
+        };
+        if from_cell == to_cell {
+            return Ok(outcome);
+        }
+        let width = self.width;
+        let matches: Vec<usize> = (sy0..=sy1)
+            .flat_map(|y| (sx0..=sx1).map(move |x| (y * width + x) as usize))
+            .filter(|&index| self.cells[index] == from_cell)
+            .collect();
+        if matches.is_empty() {
+            return Ok(outcome);
+        }
+        let written = matches.len();
+        let snapshot = self.undo_snapshot();
+        for index in matches {
+            self.write_cell(index, to_cell);
+        }
+        self.commit_undo(snapshot);
+        Ok(ReplaceOutcome { written, ..outcome })
     }
 
     /// Replace every cell with `color`, overwriting beads and empty cells alike.
@@ -2664,6 +2764,396 @@ mod tests {
         // Clearing already-empty is a no-op and records no undo.
         let undo_before = canvas.undo_len();
         assert_eq!(canvas.flood_fill(0, 0, "-").unwrap(), 0);
+        assert_eq!(canvas.undo_len(), undo_before);
+    }
+
+    /// #48: `replace_color` over the whole canvas rewrites every cell holding
+    /// the `from` bead code in one call — names, MARD codes and `-` all resolve
+    /// — records exactly one undo step, and the undo restores the previous
+    /// beads cell by cell.
+    #[test]
+    fn replace_color_rewrites_the_whole_canvas_and_undoes_once() {
+        let mut canvas = Canvas::new(4, 2, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(0, 0, "正红"),
+                    stamp(1, 0, "纯黑"),
+                    stamp(2, 0, "F2"),
+                    stamp(3, 1, "纯黑"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let undo_before = canvas.undo_len();
+
+        let outcome = canvas
+            .replace_color("正红", "明黄", None, None, None, None)
+            .unwrap();
+        assert_eq!(outcome.written, 2);
+        assert_eq!(
+            (outcome.x0, outcome.y0, outcome.x1, outcome.y1),
+            (0, 0, 3, 1)
+        );
+        let codes = canvas.codes();
+        assert_eq!(codes[0], Some("A4"));
+        assert_eq!(codes[1], Some("H7"));
+        assert_eq!(codes[2], Some("A4"));
+        assert_eq!(codes[3], Some("H2"));
+        assert_eq!(codes[7], Some("H7"));
+        assert_eq!(canvas.undo_len(), undo_before + 1);
+
+        // MARD codes work as `from` too, matching the same stored bead.
+        let outcome = canvas
+            .replace_color("a4", "纯黑", None, None, None, None)
+            .unwrap();
+        assert_eq!(outcome.written, 2);
+        assert_eq!(canvas.codes()[0], Some("H7"));
+        assert_eq!(canvas.codes()[2], Some("H7"));
+        assert_eq!(canvas.undo_len(), undo_before + 2);
+
+        canvas.undo(2).unwrap();
+        let codes = canvas.codes();
+        assert_eq!(codes[0], Some("F2"));
+        assert_eq!(codes[1], Some("H7"));
+        assert_eq!(codes[2], Some("F2"));
+        assert_eq!(codes[3], Some("H2"));
+        assert_eq!(codes[7], Some("H7"));
+    }
+
+    /// #48: the optional region limits the replacement to one inclusive
+    /// rectangle; reversed endpoints are normalized exactly like the transplant
+    /// tools, and cells outside the region keep their beads.
+    #[test]
+    fn replace_color_scans_only_the_normalized_region() {
+        let mut canvas = Canvas::new(4, 3, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(0, 0, "正红"),
+                    stamp(3, 0, "正红"),
+                    stamp(0, 2, "正红"),
+                    stamp(3, 2, "正红"),
+                    stamp(1, 1, "正红"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+
+        let outcome = canvas
+            .replace_color("F2", "纯黑", Some(3), Some(1), Some(0), Some(0))
+            .unwrap();
+        assert_eq!(outcome.written, 3);
+        assert_eq!(
+            (outcome.x0, outcome.y0, outcome.x1, outcome.y1),
+            (0, 0, 3, 1)
+        );
+
+        // A one-cell region touches only that cell; the other red bead at
+        // (3,2) survives.
+        let outcome = canvas
+            .replace_color("正红", "明黄", Some(0), Some(2), Some(1), Some(2))
+            .unwrap();
+        assert_eq!(outcome.written, 1);
+        assert_eq!(
+            (outcome.x0, outcome.y0, outcome.x1, outcome.y1),
+            (0, 2, 1, 2)
+        );
+        let codes = canvas.codes();
+        assert_eq!(codes[0], Some("H7"));
+        assert_eq!(codes[3], Some("H7"));
+        assert_eq!(codes[5], Some("H7"));
+        assert_eq!(codes[8], Some("A4"));
+        assert_eq!(codes[11], Some("F2"));
+    }
+
+    /// #48: `-` is the empty cell on both sides — as `from` it matches only
+    /// empty cells (never H2 white beads), as `to` it clears matches back to
+    /// empty cells (never H2 white beads).
+    #[test]
+    fn replace_color_converts_between_beads_and_empty_cells() {
+        let mut canvas = Canvas::new_empty(3, 1, PaletteMode::Colors24).unwrap();
+        canvas.paint(&[stamp(1, 0, "H2")], BrushSize::One).unwrap();
+
+        // `-` matches the two empty cells only; the white bead is untouched.
+        let outcome = canvas
+            .replace_color("-", "纯黑", None, None, None, None)
+            .unwrap();
+        assert_eq!(outcome.written, 2);
+        let codes = canvas.codes();
+        assert_eq!(codes[0], Some("H7"));
+        assert_eq!(codes[1], Some("H2"));
+        assert_eq!(codes[2], Some("H7"));
+
+        // Clearing with `-` empties cells instead of writing white beads.
+        let outcome = canvas
+            .replace_color("H7", " - ", None, None, None, None)
+            .unwrap();
+        assert_eq!(outcome.written, 2);
+        let codes = canvas.codes();
+        assert_eq!(codes[0], None);
+        assert_eq!(codes[1], Some("H2"));
+        assert_eq!(codes[2], None);
+    }
+
+    /// #48: `from` and `to` resolving to one target, or a scan area with zero
+    /// matching cells, writes nothing: no undo step is recorded and the redo
+    /// stack keeps the replayable step. An effective replace records one step
+    /// through the shared commit entry, which drops the redo stack.
+    #[test]
+    fn replace_color_zero_change_keeps_undo_and_redo_but_an_effective_replace_clears_redo() {
+        let mut canvas = Canvas::new(4, 1, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红")], BrushSize::One)
+            .unwrap();
+        canvas
+            .paint(&[stamp(1, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.redo_len(), 1);
+        let before = canvas.codes().to_vec();
+        let undo_before = canvas.undo_len();
+
+        // Same target through two spellings of one bead and `-` to `-` ...
+        assert_eq!(
+            canvas
+                .replace_color("正红", "F2", None, None, None, None)
+                .unwrap()
+                .written,
+            0
+        );
+        assert_eq!(
+            canvas
+                .replace_color("H2", "雪白", None, None, None, None)
+                .unwrap()
+                .written,
+            0
+        );
+        assert_eq!(
+            canvas
+                .replace_color("-", "-", None, None, None, None)
+                .unwrap()
+                .written,
+            0
+        );
+        // ... and a target with zero matching cells in the scanned area.
+        assert_eq!(
+            canvas
+                .replace_color("明黄", "纯黑", None, None, None, None)
+                .unwrap()
+                .written,
+            0
+        );
+        assert_eq!(
+            canvas
+                .replace_color("正红", "明黄", Some(2), Some(0), Some(3), Some(0))
+                .unwrap()
+                .written,
+            0
+        );
+        assert_eq!(canvas.codes(), &before[..]);
+        assert_eq!(canvas.undo_len(), undo_before);
+        assert_eq!(canvas.redo_len(), 1);
+
+        // The kept redo step is still replayable ...
+        canvas.redo(1).unwrap();
+        assert_eq!(canvas.codes()[1], Some("H7"));
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.redo_len(), 1);
+
+        // ... while an effective replace records one step and drops it.
+        assert_eq!(
+            canvas
+                .replace_color("H2", "纯黑", None, None, None, None)
+                .unwrap()
+                .written,
+            3
+        );
+        assert_eq!(
+            canvas.codes(),
+            &[Some("F2"), Some("H7"), Some("H7"), Some("H7")][..]
+        );
+        assert_eq!(canvas.undo_len(), undo_before + 1);
+        assert_eq!(canvas.redo_len(), 0);
+    }
+
+    /// #48: the remembered background color survives `replace_color`, even when
+    /// `from` is exactly that bead, and an undo restores cells without ever
+    /// touching it. Only `create_canvas` and `fill_background` write it.
+    #[test]
+    fn replace_color_never_changes_the_remembered_background() {
+        let mut canvas = Canvas::new(2, 2, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        assert_eq!(canvas.background_code(), Some("H2"));
+
+        // `from` is exactly the remembered background bead.
+        assert_eq!(
+            canvas
+                .replace_color("H2", "中国红", None, None, None, None)
+                .unwrap()
+                .written,
+            3
+        );
+        assert_eq!(canvas.background_code(), Some("H2"));
+        assert_eq!(canvas.background_label(), "雪白（H2）");
+        let codes = canvas.codes();
+        assert_eq!(codes[0], Some("H7"));
+        assert!(codes[1..].iter().all(|code| *code == Some("F5")));
+
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.background_code(), Some("H2"));
+        assert_eq!(canvas.codes()[1], Some("H2"));
+
+        // An empty canvas keeps "no background" as well.
+        let mut empty = Canvas::new_empty(2, 1, PaletteMode::Colors24).unwrap();
+        assert_eq!(
+            empty
+                .replace_color("-", "纯黑", None, None, None, None)
+                .unwrap()
+                .written,
+            2
+        );
+        assert_eq!(empty.background_code(), None);
+        assert_eq!(empty.background_label(), "空格");
+    }
+
+    /// #48: `replace_color` joins `draw_batch`'s single undo step: replaces and
+    /// other writes collapse into one step, a batch whose replace changes
+    /// nothing commits no step, and an aborted batch rolls its replace back
+    /// with everything else.
+    #[test]
+    fn replace_color_joins_the_batch_undo_step() {
+        let mut canvas = Canvas::new(4, 2, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes().to_vec();
+        let undo_before = canvas.undo_len();
+
+        canvas.begin_batch();
+        assert_eq!(
+            canvas
+                .replace_color("正红", "纯黑", None, None, None, None)
+                .unwrap()
+                .written,
+            1
+        );
+        canvas
+            .paint(&[stamp(3, 1, "明黄")], BrushSize::One)
+            .unwrap();
+        assert_eq!(
+            canvas
+                .replace_color("明黄", "湖蓝", None, None, None, None)
+                .unwrap()
+                .written,
+            1
+        );
+        canvas.end_batch();
+        assert_eq!(canvas.undo_len(), undo_before + 1);
+        let codes = canvas.codes();
+        assert_eq!(codes[0], Some("H7"));
+        assert_eq!(codes[7], Some("C4"));
+
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.codes(), &before[..]);
+
+        // A batch whose replace changes nothing commits no step.
+        canvas.begin_batch();
+        assert_eq!(
+            canvas
+                .replace_color("正红", "F2", None, None, None, None)
+                .unwrap()
+                .written,
+            0
+        );
+        canvas.end_batch();
+        assert_eq!(canvas.undo_len(), undo_before);
+
+        // An aborted batch rolls the replace back with everything else.
+        canvas.begin_batch();
+        assert_eq!(
+            canvas
+                .replace_color("正红", "纯黑", None, None, None, None)
+                .unwrap()
+                .written,
+            1
+        );
+        canvas.abort_batch();
+        assert_eq!(canvas.codes(), &before[..]);
+        assert_eq!(canvas.undo_len(), undo_before);
+    }
+
+    /// #48: an unknown `from` or `to` rejects the whole call — even a pair of
+    /// identical illegal strings, and even when nothing would match — as does a
+    /// partial region or an out-of-canvas endpoint. None of them writes a cell
+    /// or records an undo step, and inside a batch the failure rejects every
+    /// write of the batch.
+    #[test]
+    fn replace_color_rejects_illegal_input_without_touching_the_canvas() {
+        let mut canvas = Canvas::new(3, 2, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes().to_vec();
+        let undo_before = canvas.undo_len();
+
+        for (from, to) in [
+            ("彩虹", "纯黑"),
+            ("纯黑", "彩虹"),
+            // Identical strings are still unknown colors, never a silent no-op.
+            ("彩虹", "彩虹"),
+            ("A1", "纯黑"),
+            ("纯黑", "淡鹅黄"),
+            ("", "纯黑"),
+            ("纯黑", "  "),
+        ] {
+            let err = canvas
+                .replace_color(from, to, None, None, None, None)
+                .unwrap_err();
+            assert!(
+                matches!(err, CanvasError::UnknownColor { .. }),
+                "{from} -> {to}: {err}"
+            );
+        }
+        assert_eq!(canvas.codes(), &before[..]);
+        assert_eq!(canvas.undo_len(), undo_before);
+
+        // The four region coordinates are all-or-none.
+        for region in [
+            (Some(0), None, Some(1), None),
+            (None, Some(0), None, Some(1)),
+            (Some(0), Some(0), Some(1), None),
+            (None, None, Some(1), Some(1)),
+        ] {
+            let err = canvas
+                .replace_color("正红", "纯黑", region.0, region.1, region.2, region.3)
+                .unwrap_err();
+            assert!(matches!(err, CanvasError::InvalidOp { .. }), "{err}");
+        }
+        // Every endpoint must lie on the canvas, reversed or not.
+        for (x0, y0, x1, y1) in [(3, 0, 0, 0), (0, 2, 1, 1), (0, 0, 9, 9), (0, 0, 3, 1)] {
+            let err = canvas
+                .replace_color("正红", "纯黑", Some(x0), Some(y0), Some(x1), Some(y1))
+                .unwrap_err();
+            assert!(matches!(err, CanvasError::OutOfBounds { .. }), "{err}");
+        }
+        assert_eq!(canvas.codes(), &before[..]);
+        assert_eq!(canvas.undo_len(), undo_before);
+
+        // Inside a batch the failure rejects every write of the batch.
+        canvas.begin_batch();
+        canvas
+            .paint(&[stamp(2, 1, "纯黑")], BrushSize::One)
+            .unwrap();
+        assert!(
+            canvas
+                .replace_color("正红", "彩虹", None, None, None, None)
+                .is_err()
+        );
+        canvas.abort_batch();
+        assert_eq!(canvas.codes(), &before[..]);
         assert_eq!(canvas.undo_len(), undo_before);
     }
 

@@ -9,7 +9,7 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 
-use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, RegionOutcome};
+use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, RegionOutcome, ReplaceOutcome};
 use crate::export::{
     ExportPlan, ExportRole, persist_exports, plan_exports, sanitize_filename, timestamp_filename,
 };
@@ -20,7 +20,8 @@ use crate::schema::{
     DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawMotifRequest, DrawOp,
     DrawPixelsRequest, DrawRectRequest, DrawTriangleRequest, ExportOutput, FillBackgroundRequest,
     FloodFillRequest, ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, ParsedPixels,
-    RedoRequest, RegionRequest, SaveImageRequest, UndoRequest, parse_batch_pixels, parse_pixels,
+    RedoRequest, RegionRequest, ReplaceColorRequest, SaveImageRequest, UndoRequest,
+    parse_batch_pixels, parse_pixels,
 };
 
 #[derive(Clone)]
@@ -617,6 +618,66 @@ impl PixelDraw {
     }
 
     #[tool(
+        description = "无状态换色：把 from 目标的所有格子替换成 to 目标，作用于整张图纸或可选的含端点矩形区域 (x0,y0)-(x1,y1)。from、to 接受当前色表的中文名、MARD 色号或 -（空格，不是 H2 白豆），空格与 H2 白豆分开处理。区域 4 个坐标必须全给或全省略（部分给出报错），反序端点自动归一化；端点越界或颜色非法时整次拒绝，画布不变。不改变记住的背景色（只有 create_canvas 与 fill_background 改背景色），from 恰为背景色时也不例外。from 与 to 解析为同一目标，或范围内 0 格匹配时：画布不变、不记 undo、不清空 redo；有变更时记一步 undo 并清空 redo。也可作为 draw_batch 的 replace_color 操作，与其他操作原子顺序执行、整批一步 undo。返回 8 倍放大 PNG 与改写格数。",
+        annotations(
+            title = "无状态换色",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn replace_color(
+        &self,
+        Parameters(ReplaceColorRequest {
+            from,
+            to,
+            x0,
+            y0,
+            x1,
+            y1,
+        }): Parameters<ReplaceColorRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let region_given = x0.is_some();
+        let outcome = {
+            let mut guard = self.lock_canvas();
+            let Some(canvas) = guard.as_mut() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            match canvas.replace_color(&from, &to, x0, y0, x1, y1) {
+                Ok(outcome) => Ok((
+                    outcome,
+                    canvas.background_label(),
+                    canvas.frame(),
+                    canvas.width(),
+                    canvas.height(),
+                )),
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match outcome {
+            Ok((outcome, background, frame, width, height)) => {
+                let png = encode_preview(frame).await?;
+                image_result(
+                    replace_message(
+                        &outcome,
+                        &from,
+                        &to,
+                        region_given,
+                        &background,
+                        width,
+                        height,
+                    ),
+                    png,
+                )
+            }
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        }
+    }
+
+    #[tool(
         description = "移动一块矩形区域。源区域 (x0,y0)-(x1,y1) 含端点，反序会自动归一化。整块读取（含空格）后再把源区域改回当前背景色并写入目标，因此重叠搬运（如右移 1 格）结果正确；背景为空格时源区域留空格。不改变已记录的背景色。寻址必须且只能给一组：相对位移 dx、dy（可负），或目标左上角绝对坐标 tx、ty。源端点越界或目标区域越界时整次拒绝，画布不变、不记 undo。内容与搬运结果逐格相同时不改画布、不记 undo。返回 8 倍放大 PNG。",
         annotations(
             title = "移动矩形区域",
@@ -691,7 +752,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "批量绘制：将多条有序操作一次提交、原子执行，只返回最终一张预览。适合需要多笔时一次画完，避免并行调用多个绘制工具造成顺序混乱。ops 数组按顺序执行，每项用 type 区分：line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / fill_background / pixels / move_region / copy_region / motif（参数与对应单笔工具相同）。任一步非法则整批拒绝且画布不变。成功时整批只记一次 undo。最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点。尽量使用像素绘制；大面积再用本工具的图元。小图形用 type 为 motif。",
+        description = "批量绘制：将多条有序操作一次提交、原子执行，只返回最终一张预览。适合需要多笔时一次画完，避免并行调用多个绘制工具造成顺序混乱。ops 数组按顺序执行，每项用 type 区分：line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / fill_background / replace_color / pixels / move_region / copy_region / motif（参数与对应单笔工具相同）。任一步非法则整批拒绝且画布不变。成功时整批只记一次 undo。最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点。尽量使用像素绘制；大面积再用本工具的图元。小图形用 type 为 motif。",
         annotations(
             title = "批量有序绘制",
             read_only_hint = false,
@@ -985,6 +1046,16 @@ fn apply_draw_op(
         }
         DrawOp::FloodFill(FloodFillRequest { x, y, color }) => canvas.flood_fill(*x, *y, color),
         DrawOp::FillBackground(FillBackgroundRequest { color }) => canvas.fill_background(color),
+        DrawOp::ReplaceColor(ReplaceColorRequest {
+            from,
+            to,
+            x0,
+            y0,
+            x1,
+            y1,
+        }) => canvas
+            .replace_color(from, to, *x0, *y0, *x1, *y1)
+            .map(|outcome| outcome.written),
         DrawOp::MoveRegion(RegionRequest {
             x0,
             y0,
@@ -1116,6 +1187,37 @@ fn region_message(outcome: &RegionOutcome, copy: bool) -> String {
         outcome.ny0,
         outcome.nx1,
         outcome.ny1
+    )
+}
+
+/// `replace_color` answer text: the scanned scope, the rewritten cell count and
+/// the untouched remembered background color, or the no-change wording that
+/// also spells out the missing undo step and kept redo stack.
+fn replace_message(
+    outcome: &ReplaceOutcome,
+    from: &str,
+    to: &str,
+    region_given: bool,
+    background: &str,
+    width: u32,
+    height: u32,
+) -> String {
+    let scope = if region_given {
+        format!(
+            "区域 ({},{})-({},{}) 内",
+            outcome.x0, outcome.y0, outcome.x1, outcome.y1
+        )
+    } else {
+        "整张图纸".to_string()
+    };
+    if outcome.written == 0 {
+        return format!(
+            "内容无变化：「{from}」与「{to}」解析为同一目标，或{scope}没有匹配格；画布未修改、未记 undo、不清空 redo。当前背景色为 {background}。"
+        );
+    }
+    format!(
+        "已将{scope}的「{from}」替换为「{to}」，改写 {} 个格，当前图纸 {width}x{height}。当前背景色不变，仍为 {background}。",
+        outcome.written
     )
 }
 
