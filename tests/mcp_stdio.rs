@@ -4319,6 +4319,46 @@ fn stdio_tool_descriptions_document_skip_empty_map_and_the_pixels_contract() {
     }
 }
 
+/// #62 (T7): the `undo` description and the server instructions document the
+/// tightened undo limit and its one-way semantics — the history holds at most
+/// 16 steps and 「撤回后无法再恢复」 — without naming any retired capability.
+#[test]
+fn stdio_undo_description_and_instructions_document_the_16_step_limit() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    let initialized = process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "t7-undo-doc-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let listed = process.request(2, "tools/list", json!({}));
+
+    let undo = tool(&listed, "undo")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in ["16 步", "撤回后无法再恢复", "大于等于 1"] {
+        assert!(undo.contains(phrase), "{phrase} missing from: {undo}");
+    }
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in ["16 步", "撤回后无法再恢复"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+}
+
 /// #60 (T5): `create_canvas`'s initial `ops` run through the same structures
 /// and pipeline as `draw_batch` — unaligned thick-brush `pixels`, transparent
 /// `copy_region` and the `replace_color` map behave identically in one call,
