@@ -28,7 +28,9 @@ use crate::schema::{
     RoundedRectRequest, SaveImageRequest, SpriteRequest, SymmetryRequest, UndoRequest,
     check_grid_budget, check_sprites, check_symmetry_depth, expanded_op_count, parse_batch_pixels,
 };
-use crate::session_log::{self, BuildStamp, FinalizeInput, LogArgs, SessionLog, StartSession};
+use crate::session_log::{
+    self, BeadCounts, BuildStamp, FinalizeInput, LogArgs, SessionLog, StartSession,
+};
 use crate::shapes::{self, SpriteDef};
 
 #[derive(Clone)]
@@ -53,7 +55,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "创建指定尺寸的像素图纸并锁定色卡包：宽和高为 1 到 128 的像素数，(0,0) 为左上角。palette 只接受 \"221\"（唯一支持的 mard-221 色卡包，pack_id=1），可省略；色卡包创建时锁定、绘制中途不可更改，要换色卡包请重新 create_canvas 覆盖当前图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明、不计豆数）；background_color 为当前色卡包的中文名或 MARD 色号，整张铺该色豆，与 background 为 empty 互斥；颜色非法时不创建、不覆盖已有图纸。可选 ops 携带首轮绘制、可选 sprites 传入请求级模板：与 draw_batch 的 ops/sprites 同构（含 grid、sprite、polygon、rounded_rect、curve、mirror、outline、symmetry 在内的 18 种操作，契约见 draw_batch 描述与各操作 Schema），1 到 1024 步按顺序原子执行，任一步非法整次失败、不覆盖已有图纸与历史；初始 ops 就是初始画面、undo 从 0 步开始。可选 preview 取 pixel（8 倍 PNG）/grid（带 1px 细网格线与外围 0 基坐标标注）/none（只回文本）：带 ops 时省略默认 pixel，未传 ops 且省略只回文本；带 ops 时成功文本内含画布摘要。",
+        description = "创建指定尺寸的像素图纸并锁定色卡包：宽和高为 1 到 128 的像素数，(0,0) 为左上角。palette 只接受 \"221\"（唯一支持的 mard-221 色卡包，pack_id=1），可省略；色卡包创建时锁定、绘制中途不可更改，要换色卡包请重新 create_canvas 覆盖当前图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明、不计豆数）；background_color 为当前色卡包的中文名或 MARD 色号，整张铺该色豆，与 background 为 empty 互斥；颜色非法时不创建、不覆盖已有图纸。可选 ops 携带首轮绘制、可选 sprites 传入请求级模板：与 draw_batch 的 ops/sprites 同构（含 grid、sprite、polygon、rounded_rect、curve、mirror、outline、symmetry 在内的 18 种操作，契约见 draw_batch 描述与各操作 Schema），1 到 1024 步按顺序原子执行，任一步非法整次失败、不覆盖已有图纸与历史；初始 ops 就是初始画面、undo 从 0 步开始。可选 preview 取 pixel（8 倍 PNG）/grid（带 1px 细网格线与外围 0 基坐标标注）/none（只回文本）：带 ops 时省略默认 pixel，未传 ops 且省略只回文本；带 ops 时成功文本内含画布摘要。可选 context 传私有创作上下文（任意 JSON 对象）：只写入作画日志的 header 行，不参与绘制与重放。",
         annotations(
             title = "新建像素图纸",
             read_only_hint = false,
@@ -1402,10 +1404,11 @@ async fn encode_preview(frame: CanvasFrame) -> Result<Vec<u8>, McpError> {
 }
 
 /// `<stem>.manifest.json` (#81 (T4)): the companion manifest of the data trio,
-/// field order fixed to the spec table. `counts` stays `[code, count]` pairs in
-/// locked-palette order — a JSON object would sort its keys and lose the
-/// palette order. `bfp_file` / `log_file` name the files of the manifest's own
-/// set and are filled in per write attempt.
+/// field order fixed to the spec table. `counts` is an ordered JSON object
+/// `{"A1":4,"F2":1,...}` in locked-palette order — [`BeadCounts`] serializes
+/// its vector order instead of sorting keys like a `BTreeMap` would.
+/// `bfp_file` / `log_file` name the files of the manifest's own set and are
+/// filled in per write attempt.
 #[derive(Debug, Clone, Serialize)]
 struct ManifestFile {
     schema_version: u32,
@@ -1419,7 +1422,7 @@ struct ManifestFile {
     pack_ids: Vec<u16>,
     used_colors: u64,
     total_beads: u64,
-    counts: Vec<(String, u64)>,
+    counts: BeadCounts,
     pixeldraw_version: String,
     git_commit: String,
     created_at_utc: String,
@@ -1505,7 +1508,7 @@ fn build_data_trio(
         pack_ids: vec![frame.pack().pack_id],
         used_colors,
         total_beads,
-        counts,
+        counts: counts.into(),
         pixeldraw_version: stamp.pixeldraw_version,
         git_commit: stamp.git_commit,
         created_at_utc: log.created_at_utc().to_string(),
@@ -5263,10 +5266,15 @@ mod tests {
         assert_eq!(manifest["pack_ids"], serde_json::json!([1]));
         assert_eq!(manifest["used_colors"], 2);
         assert_eq!(manifest["total_beads"], 4);
-        // 画布是 (0,0)=F2 + 三颗 H2 白豆：按色卡包顺序（F2 在 H2 前）计数。
-        assert_eq!(
-            manifest["counts"],
-            serde_json::json!([["F2", 1], ["H2", 3]])
+        // 画布是 (0,0)=F2 + 三颗 H2 白豆：按色卡包顺序（F2 在 H2 前）计数，
+        // 且必须是标准 JSON 对象：值对之外，原文里的键序也必须是色卡包顺序。
+        assert_eq!(manifest["counts"], serde_json::json!({"F2": 1, "H2": 3}));
+        let manifest_text = fs::read_to_string(dir.path().join("kit.manifest.json")).unwrap();
+        let f2_at = manifest_text.find("\"F2\"").expect("counts 里必须有 F2");
+        let h2_at = manifest_text.find("\"H2\"").expect("counts 里必须有 H2");
+        assert!(
+            f2_at < h2_at,
+            "counts 的键序必须是色卡包顺序（F2 在 H2 前）：{manifest_text}"
         );
         assert_eq!(manifest["pixeldraw_version"], env!("CARGO_PKG_VERSION"));
         let git_commit = manifest["git_commit"].as_str().unwrap();
@@ -5342,9 +5350,12 @@ mod tests {
         assert_eq!(finalize["height"], 2);
         assert_eq!(finalize["used_colors"], 2);
         assert_eq!(finalize["total_beads"], 4);
-        assert_eq!(
-            finalize["counts"],
-            serde_json::json!([["F2", 1], ["H2", 3]])
+        // `counts` 是标准 JSON 对象（不是 `[code, count]` 对数组），键序是
+        // 冻结的色卡包顺序：直接钉住这一行的原文片段。
+        assert!(
+            String::from_utf8_lossy(lines[2]).contains("\"counts\":{\"F2\":1,\"H2\":3}"),
+            "counts 必须是保序的 JSON 对象：{}",
+            String::from_utf8_lossy(lines[2])
         );
         // log_body_sha256 = finalize 之前全部行（含 \n）的 SHA-256，独立复算。
         let body = &jsonl[..jsonl.len() - lines[2].len()];
@@ -6685,8 +6696,11 @@ mod tests {
         let created = server
             .create_canvas(Parameters(CreateCanvasRequest {
                 context: Some(BTreeMap::from([
-                    ("model".to_string(), "m1".to_string()),
-                    ("note".to_string(), "初稿".to_string()),
+                    ("model".to_string(), json!("m1")),
+                    ("note".to_string(), json!("初稿")),
+                    ("seed".to_string(), json!(7)),
+                    ("draft".to_string(), json!(true)),
+                    ("tags".to_string(), json!(["猫", "像素"])),
                 ])),
                 width: 2,
                 height: 2,
@@ -6737,12 +6751,21 @@ mod tests {
             "{}",
             header.created_at_utc
         );
+        // #83：`context` 的值可以是任意 JSON —— 字符串、数字、布尔、数组原样
+        // 落进 header 并原样读回（键按字典序）。
         assert_eq!(
             header.context,
             Some(BTreeMap::from([
-                ("model".to_string(), "m1".to_string()),
-                ("note".to_string(), "初稿".to_string()),
+                ("model".to_string(), json!("m1")),
+                ("note".to_string(), json!("初稿")),
+                ("seed".to_string(), json!(7)),
+                ("draft".to_string(), json!(true)),
+                ("tags".to_string(), json!(["猫", "像素"])),
             ]))
+        );
+        assert!(
+            text.contains("\"context\":{\"draft\":true,\"model\":\"m1\",\"note\":\"初稿\",\"seed\":7,\"tags\":[\"猫\",\"像素\"]}"),
+            "context 必须原样写进 header：{text}"
         );
 
         let LogLine::Op(op) = &lines[1] else {
@@ -7095,7 +7118,7 @@ mod tests {
         // 覆盖：新 session_id、seq 从 1 重新开始。
         server
             .create_canvas(Parameters(CreateCanvasRequest {
-                context: Some(BTreeMap::from([("note".to_string(), "第二稿".to_string())])),
+                context: Some(BTreeMap::from([("note".to_string(), json!("第二稿"))])),
                 width: 1,
                 height: 1,
                 palette: Some("221".into()),

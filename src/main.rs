@@ -220,8 +220,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     println!("{text}");
                 }
-                Err(err) => {
-                    eprintln!("{}", err.message());
+                Err(failure) => {
+                    // 版本警告是「日志事实」，与校验结论无关：失败也必须先打印，
+                    // 否则版本不一致的旧日志一失败就再也看不到版本提示。
+                    for warning in &failure.warnings {
+                        println!("{warning}");
+                    }
+                    eprintln!("{}", failure.message());
                     std::process::exit(1);
                 }
             }

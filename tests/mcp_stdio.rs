@@ -359,6 +359,36 @@ fn verify_log_cli_replays_an_exported_trio_and_exits_nonzero_on_tampering() {
         "{stderr}"
     );
 
+    // 版本不一致 + 正文被改：版本警告仍要打印（stdout），错误照旧进 stderr、
+    // 退出码 1 —— 校验失败不能把版本提示一起丢掉。
+    let mut versioned = zstd::decode_all(std::fs::read(&zst).unwrap().as_slice()).unwrap();
+    let marker = b"\"pixeldraw_version\":\"";
+    let at = versioned
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .expect("header 版本字段")
+        + marker.len();
+    let current = env!("CARGO_PKG_VERSION").as_bytes();
+    assert_eq!(&versioned[at..at + current.len()], current);
+    versioned[at..at + current.len()].copy_from_slice(b"9.9.9");
+    let versioned_path = output.path().join("version-mismatch.bflog.jsonl");
+    std::fs::write(&versioned_path, &versioned).unwrap();
+    let failed = std::process::Command::new(binary)
+        .args(["verify-log", versioned_path.to_str().unwrap()])
+        .output()
+        .expect("run verify-log");
+    assert!(!failed.status.success(), "版本不一致 + 篡改必须退出非 0");
+    let stdout = String::from_utf8_lossy(&failed.stdout);
+    assert!(
+        stdout.contains("版本警告") && stdout.contains("9.9.9"),
+        "失败时也必须打印版本警告：{stdout}"
+    );
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("正文哈希不符"),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+
     // 参数错误：非 0 退出 + 同一行用法提示。
     for args in [
         vec!["verify-log"],

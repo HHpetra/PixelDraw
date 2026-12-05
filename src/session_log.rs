@@ -47,10 +47,11 @@ pub(crate) struct HeaderLine {
     pub(crate) git_commit: String,
     pub(crate) palette_packs: Vec<PalettePackLine>,
     pub(crate) created_at_utc: String,
-    /// 可选的私有创作上下文（如 `model` / `prompt` / `note`）；不传时整行
-    /// 不多出任何字段。
+    /// 可选的私有创作上下文（如 `model` / `prompt` / `note`）：键是字符串、值
+    /// 可以是任意 JSON（字符串、数字、布尔、数组、对象）；不传时整行不多出任何
+    /// 字段。只写进 header，不参与绘制与重放。
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) context: Option<BTreeMap<String, String>>,
+    pub(crate) context: Option<BTreeMap<String, serde_json::Value>>,
 }
 
 /// `op` 行记录的工具（#80 (T3)）。
@@ -375,6 +376,84 @@ pub(crate) struct UndoArgs {
     pub(crate) steps: u64,
 }
 
+/// `finalize` / `manifest` 的豆子计数（跨仓契约）：一个**保序**的 JSON 对象
+/// `{"A1":4,"F2":1,...}`，键序就是冻结的色卡包顺序。
+///
+/// 不用 `BTreeMap`：它按字典序重排键，会丢掉色卡包顺序（`H2` 会跑到 `F2`
+/// 前面）。这里的 `Serialize` 按向量顺序 `serialize_map`，`Deserialize` 用
+/// `visit_map` 按文档顺序收集，于是「对象形态」与「冻结顺序」同时成立。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct BeadCounts(pub(crate) Vec<(String, u64)>);
+
+impl BeadCounts {
+    /// 按色卡包顺序的 `(code, count)` 对。
+    pub(crate) fn pairs(&self) -> &[(String, u64)] {
+        &self.0
+    }
+
+    /// `{code: count, ...}` 的单行渲染（错误信息用，保留顺序）。
+    pub(crate) fn render(&self) -> String {
+        self.0
+            .iter()
+            .map(|(code, count)| format!("{code}:{count}"))
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
+impl From<Vec<(String, u64)>> for BeadCounts {
+    fn from(pairs: Vec<(String, u64)>) -> Self {
+        Self(pairs)
+    }
+}
+
+impl Serialize for BeadCounts {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (code, count) in &self.0 {
+            map.serialize_entry(code, count)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for BeadCounts {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{MapAccess, Visitor};
+        use std::fmt;
+
+        struct CountsVisitor;
+
+        impl<'de> Visitor<'de> for CountsVisitor {
+            type Value = BeadCounts;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("豆子计数的 JSON 对象 {色号: 数量}")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<BeadCounts, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut pairs = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((code, count)) = map.next_entry::<String, u64>()? {
+                    pairs.push((code, count));
+                }
+                Ok(BeadCounts(pairs))
+            }
+        }
+
+        deserializer.deserialize_map(CountsVisitor)
+    }
+}
+
 /// `finalize` 行：只在导出快照里追加到输出副本（#80 (T3)），内存日志不动。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct FinalizeLine {
@@ -390,8 +469,8 @@ pub(crate) struct FinalizeLine {
     pub(crate) height: u32,
     pub(crate) used_colors: u64,
     pub(crate) total_beads: u64,
-    /// `[code, count]` 对，按色卡包顺序。
-    pub(crate) counts: Vec<(String, u64)>,
+    /// `{"code": count}` 对象，按色卡包顺序（保序，见 [`BeadCounts`]）。
+    pub(crate) counts: BeadCounts,
 }
 
 /// 构建期版本信息（#80 (T3)）：`header` 锁定它，数年后仍能定位完全一致的
@@ -425,7 +504,7 @@ pub(crate) struct StartSession {
     /// `palette_sha256` 口径）。
     pub(crate) pack: &'static PalettePack,
     /// `create_canvas` 传入的私有 `context`，只写入 `header`、不参与重放。
-    pub(crate) context: Option<BTreeMap<String, String>>,
+    pub(crate) context: Option<BTreeMap<String, serde_json::Value>>,
 }
 
 /// `finalize` 行的调用方输入（#80 (T3)）：`log_body_sha256` 与 `effective_ops`
@@ -440,18 +519,22 @@ pub(crate) struct FinalizeInput {
     pub(crate) height: u32,
     pub(crate) used_colors: u64,
     pub(crate) total_beads: u64,
-    /// `[code, count]` 对，按色卡包顺序。
+    /// `(code, count)` 对，按色卡包顺序；写进 `finalize` 时转成保序的
+    /// [`BeadCounts`] JSON 对象。
     pub(crate) counts: Vec<(String, u64)>,
 }
 
 /// 导出快照的产物（#80 (T3)）：完整 JSONL 字节（正文 + 新追加的 `finalize`
 /// 行）与正文哈希。压缩与落盘是 T4 的事。
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // T4 的 save_image 导出是第一个生产调用方（#80 (T3)）
 pub(crate) struct LogExport {
     /// UTF-8 + LF 的完整 JSONL，末行是 `finalize`。
     pub(crate) jsonl: Vec<u8>,
     /// `finalize` 之前所有行（含 `\n`）的 SHA-256，64 位小写十六进制。
+    ///
+    /// 生产侧（#81 (T4) 的三件套）只用 `jsonl`，正文哈希由 `finalize` 行自己
+    /// 携带；这个字段只被测试与诊断读取。
+    #[allow(dead_code)]
     pub(crate) log_body_sha256: String,
 }
 
@@ -518,7 +601,6 @@ impl SessionLog {
     ///
     /// 只读内存日志：`finalize` 仅进入输出副本，二次导出仍得到同一正文，
     /// 后续绘制的新快照继续带着全部历史。序列化在调用方的阻塞线程里执行。
-    #[allow(dead_code)] // T4 的 save_image 导出是第一个生产调用方（#80 (T3)）
     pub(crate) fn export_jsonl(&self, finalize: FinalizeInput) -> Result<LogExport, String> {
         let mut body: Vec<u8> = Vec::new();
         push_line(&mut body, &LogLine::Header(self.header.clone()))?;
@@ -536,7 +618,7 @@ impl SessionLog {
             height: finalize.height,
             used_colors: finalize.used_colors,
             total_beads: finalize.total_beads,
-            counts: finalize.counts,
+            counts: finalize.counts.into(),
         });
         push_line(&mut body, &line)?;
         Ok(LogExport {
@@ -683,8 +765,8 @@ mod tests {
         // 传入 context 时整行末尾多出 `context` 对象（键按字典序）；不传时
         // 一个字段都不多。
         let mut context = BTreeMap::new();
-        context.insert("model".to_string(), "m1".to_string());
-        context.insert("prompt".to_string(), "画一只猫".to_string());
+        context.insert("model".to_string(), json!("m1"));
+        context.insert("prompt".to_string(), json!("画一只猫"));
         let with_context = HeaderLine {
             context: Some(context),
             ..header
@@ -702,6 +784,40 @@ mod tests {
                 "\"context\":{\"model\":\"m1\",\"prompt\":\"画一只猫\"}}"
             )
         );
+    }
+
+    /// #80/#83：`context` 的值是任意 JSON —— 数字、布尔、数组都原样写进
+    /// header、原样读回；「键与值都是字符串」的旧假设不再成立。
+    #[test]
+    fn context_accepts_numbers_booleans_and_arrays() {
+        let header = HeaderLine {
+            schema_version: 1,
+            session_id: "1767000000123-7-1".into(),
+            pixeldraw_version: "0.3.0".into(),
+            git_commit: "unknown".into(),
+            palette_packs: vec![PalettePackLine {
+                pack_id: 1,
+                name: "mard-221".into(),
+                version: "1.0.0".into(),
+                sha256: "a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a".into(),
+            }],
+            created_at_utc: "2025-12-29T09:20:00Z".into(),
+            context: Some(BTreeMap::from([
+                ("seed".to_string(), json!(42)),
+                ("draft".to_string(), json!(true)),
+                ("tags".to_string(), json!(["猫", "像素"])),
+                ("model".to_string(), json!("m1")),
+            ])),
+        };
+        let text = serde_json::to_string(&LogLine::Header(header.clone())).unwrap();
+        assert!(
+            text.ends_with(
+                "\"context\":{\"draft\":true,\"model\":\"m1\",\"seed\":42,\"tags\":[\"猫\",\"像素\"]}}"
+            ),
+            "{text}"
+        );
+        let back: LogLine = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, LogLine::Header(header));
     }
 
     /// #80 (T3)：`op` 行同样是逐字节冻结的契约 —— `seq` / `ts_ms` / `tool` /
@@ -830,7 +946,7 @@ mod tests {
                 sha256: "a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a".into(),
             }],
             created_at_utc: "2025-12-29T09:20:00Z".into(),
-            context: Some(BTreeMap::from([("note".to_string(), "初稿".to_string())])),
+            context: Some(BTreeMap::from([("note".to_string(), json!("初稿"))])),
         });
         let create = LogLine::Op(OpLine {
             seq: 1,
@@ -930,6 +1046,28 @@ mod tests {
             let back: LogLine = serde_json::from_str(&text).unwrap();
             assert_eq!(back, line, "{text}");
         }
+    }
+
+    /// #81/#82：`counts` 是标准 JSON 对象（`{"A1":4,"F2":1}`），键序就是冻结
+    /// 的色卡包顺序 —— 不是字典序、也不是 `[code, count]` 对数组。序列化与
+    /// 读回都必须保序，否则跨仓契约的「lockstep pack order」会被悄悄重排。
+    #[test]
+    fn bead_counts_serialize_as_an_ordered_json_object() {
+        // H2（雪白）在色卡包里排在 F2（正红）之后：字典序会把 F2 放前面，
+        // 保序序列化必须原样按向量顺序写出。
+        let counts = BeadCounts(vec![("H2".to_string(), 3), ("F2".to_string(), 1)]);
+        assert_eq!(
+            serde_json::to_string(&counts).unwrap(),
+            "{\"H2\":3,\"F2\":1}"
+        );
+        // 读回按文档顺序收集，不按字典序重排。
+        let back: BeadCounts = serde_json::from_str("{\"H2\":3,\"F2\":1}").unwrap();
+        assert_eq!(back, counts);
+        assert_eq!(back.pairs()[0].0, "H2");
+        assert_eq!(back.pairs()[1].0, "F2");
+        assert_eq!(back.render(), "H2:3、F2:1");
+        // 对数组是旧契约，读回必须失败（对象是唯一合法形态）。
+        assert!(serde_json::from_str::<BeadCounts>(r#"[["H2",3]]"#).is_err());
     }
 
     /// 0.5 整数倍中轴在外部日志里可以写成整数字面量（如 `"center": 15`），
@@ -1047,7 +1185,7 @@ mod tests {
             "\"bfp_sha256\":\"0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0\",",
             "\"log_body_sha256\":\"72973f4c75f70552713715799e20ba56c7b7f4032c7363952aa202c21120a103\",",
             "\"effective_ops\":2,\"width\":2,\"height\":2,\"used_colors\":1,\"total_beads\":4,",
-            "\"counts\":[[\"H2\",4]]}\n",
+            "\"counts\":{\"H2\":4}}\n",
         );
         assert_eq!(String::from_utf8(export.jsonl.clone()).unwrap(), expected);
 

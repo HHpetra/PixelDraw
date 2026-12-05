@@ -6,12 +6,13 @@
 //! 交叉核对成品 `.bfp`。重放复用与 MCP 服务端完全相同的 `DrawOp` 执行入口。
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::Path;
 
 use crate::canvas::Canvas;
 use crate::palette::PalettePack;
 use crate::schema::Background;
-use crate::session_log::{FinalizeLine, HeaderLine, LogArgs, LogLine, OpLine};
+use crate::session_log::{BeadCounts, FinalizeLine, HeaderLine, LogArgs, LogLine, OpLine};
 use crate::shapes::SpriteDef;
 
 /// 一次校验通过后的报告（#82 (T5)）：版本警告（若有）、重放的 `op` 行数、
@@ -38,6 +39,8 @@ pub(crate) enum VerifyError {
     NotUtf8 { reason: String },
     /// zstd 解压失败（带 zstd 魔数但不是合法的压缩流）。
     Decompress { reason: String },
+    /// 日志（解压后）体积超过上限：拒绝解压炸弹。`limit` 是拒绝阈值。
+    TooLarge { limit: u64 },
     /// 结构错误：行类型 / 必需字段 / 行序 / `seq` 连续性 / `finalize` 形态。
     /// `line` 为 1 基行号；整份日志级的问题（如缺少 `finalize`）为 `None`。
     Structure { line: Option<usize>, reason: String },
@@ -55,6 +58,13 @@ pub(crate) enum VerifyError {
     },
     /// 最终画布哈希与 `finalize.canvas_sha256` 不符（成品不一致）。
     FinalHash { expected: String, actual: String },
+    /// `finalize` 的统计摘要与重放画面不一致 —— `finalize` 不在
+    /// `log_body_sha256` 的覆盖范围内，篡改它只能靠这一关拦住。
+    FinalizeSummary {
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
     /// `--bfp` 指定的 `.bfp` 文件缺失或不可读。
     BfpUnreadable { path: String, reason: String },
     /// `.bfp` 文件字节哈希与 `finalize.bfp_sha256` 不符。
@@ -74,6 +84,9 @@ impl VerifyError {
             }
             Self::NotUtf8 { reason } => format!("日志不是合法的 UTF-8 文本：{reason}"),
             Self::Decompress { reason } => format!("日志解压失败（zstd）：{reason}"),
+            Self::TooLarge { limit } => format!(
+                "日志体积超过上限：读取到超过 {limit} 字节（解压后同样按此上限计算），拒绝解压炸弹。"
+            ),
             Self::Structure {
                 line: Some(line),
                 reason,
@@ -96,6 +109,13 @@ impl VerifyError {
             Self::FinalHash { expected, actual } => format!(
                 "最终画布哈希不符（finalize.canvas_sha256）：期望 {expected}，实际 {actual}。"
             ),
+            Self::FinalizeSummary {
+                field,
+                expected,
+                actual,
+            } => format!(
+                "finalize 摘要与重放画面不一致（{field}）：期望 {expected}，实际 {actual}。"
+            ),
             Self::BfpUnreadable { path, reason } => {
                 format!("无法读取 .bfp 文件「{path}」：{reason}")
             }
@@ -107,6 +127,33 @@ impl VerifyError {
                 ".bfp 解码矩阵与最终画布不一致：canvas_sha256 期望 {expected}，实际 {actual}。"
             ),
         }
+    }
+}
+
+/// 一次校验失败：失败原因 + 失败前已经算出的版本警告。
+///
+/// 版本警告属于「日志事实」而不是「校验结论」：版本不一致的旧日志即使随后
+/// 因正文哈希 / 重放 / `.bfp` 核对失败，CLI 也仍要把它打印出来，所以失败必须
+/// 带着警告一起返回，不能随错误丢弃。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifyFailure {
+    pub(crate) error: VerifyError,
+    /// `pixeldraw_version` / `git_commit` 不一致的警告行（结构校验之后才有）。
+    pub(crate) warnings: Vec<String>,
+}
+
+impl VerifyFailure {
+    /// 结构校验之前的失败：此时还不知道 header，没有版本警告可言。
+    fn bare(error: VerifyError) -> Self {
+        Self {
+            error,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// 面向 CLI 的失败文本（不含版本警告，警告由调用方单独打印）。
+    pub(crate) fn message(&self) -> String {
+        self.error.message()
     }
 }
 
@@ -167,6 +214,16 @@ fn validate_shape(rows: &[Row]) -> Result<Shape, VerifyError> {
             reason: "第 1 行必须是 header。".into(),
         });
     };
+    // 目前只有格式版本 1；别的版本的行语义没有契约，重放不可信。
+    if header.schema_version != 1 {
+        return Err(VerifyError::Structure {
+            line: Some(1),
+            reason: format!(
+                "header.schema_version 必须是 1（唯一的日志格式版本），实际 {}。",
+                header.schema_version
+            ),
+        });
+    }
     let finalize_index = rows
         .iter()
         .position(|row| matches!(row.line, LogLine::Finalize(_)));
@@ -233,9 +290,9 @@ fn validate_shape(rows: &[Row]) -> Result<Shape, VerifyError> {
     })
 }
 
-/// 色卡包门禁（#82 (T5)）：`header.palette_packs` 的 `pack_id` / `version` /
-/// `sha256` 必须与当前唯一的 mard-221 色卡包一致，否则整次校验直接失败、不
-/// 进入重放 —— 色号语义变了的重放结果不可信。
+/// 色卡包门禁（#82 (T5)）：`header.palette_packs` 的 `pack_id` / `name` /
+/// `version` / `sha256` 必须与当前唯一的 mard-221 色卡包一致，否则整次校验
+/// 直接失败、不进入重放 —— 色号语义变了的重放结果不可信。
 fn check_palette_pack(header: &HeaderLine) -> Result<&'static PalettePack, VerifyError> {
     let pack = crate::palette::load_mard_221().map_err(|reason| VerifyError::PalettePack {
         reason: format!("内置色卡包加载失败：{reason}"),
@@ -243,6 +300,7 @@ fn check_palette_pack(header: &HeaderLine) -> Result<&'static PalettePack, Verif
     let entries = &header.palette_packs;
     let matched = entries.len() == 1
         && entries[0].pack_id == pack.pack_id
+        && entries[0].name == pack.name
         && entries[0].version == pack.version
         && entries[0].sha256 == pack.sha256();
     if !matched {
@@ -272,17 +330,48 @@ fn check_palette_pack(header: &HeaderLine) -> Result<&'static PalettePack, Verif
 /// zstd 帧魔数（RFC 8478：`0x28 B5 2F FD`）。
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
+/// 一份日志（解压后）允许的体积上限：256 MiB。
+///
+/// 校验只读本地文件，但一份几 KB 的 zstd 流可以解出任意大的数据（解压炸弹）。
+/// 解压走流式 [`zstd::stream::read::Decoder`] + [`std::io::Read::take`]，读到
+/// `MAX_LOG_BYTES + 1` 就停，超限直接报错，绝不把整个炸弹读进内存。
+const MAX_LOG_BYTES: u64 = 256 * 1024 * 1024;
+
 /// 输入形态识别（#82 (T5)）：按 zstd 魔数嗅探、与文件扩展名无关 —— 同一内容
 /// 的 `.bflog.jsonl` 与 `.bflog.jsonl.zst` 两种形态解出同一条正文；带魔数却
-/// 解不开的坏流单独报解压失败，不会被当成 JSONL 硬读。
+/// 解不开的坏流单独报解压失败，不会被当成 JSONL 硬读。两条路径共用同一个
+/// 体积上限（未压缩形态也照样封顶）。
 fn decode_log_bytes(raw: &[u8]) -> Result<Vec<u8>, VerifyError> {
+    decode_log_bytes_with_limit(raw, MAX_LOG_BYTES)
+}
+
+/// [`decode_log_bytes`] 的可测版本：上限由调用方给出，测试用一个很小的值就能
+/// 在毫秒级锁住解压炸弹防护。
+fn decode_log_bytes_with_limit(raw: &[u8], limit: u64) -> Result<Vec<u8>, VerifyError> {
     if raw.starts_with(&ZSTD_MAGIC) {
-        zstd::decode_all(raw).map_err(|err| VerifyError::Decompress {
-            reason: err.to_string(),
-        })
+        let decoder =
+            zstd::stream::read::Decoder::new(raw).map_err(|err| VerifyError::Decompress {
+                reason: err.to_string(),
+            })?;
+        read_capped(decoder, limit)
     } else {
-        Ok(raw.to_vec())
+        read_capped(raw, limit)
     }
+}
+
+/// 最多读 `limit` 字节；读满 `limit + 1` 字节即判超限。
+fn read_capped<R: std::io::Read>(reader: R, limit: u64) -> Result<Vec<u8>, VerifyError> {
+    let mut capped = reader.take(limit.saturating_add(1));
+    let mut out = Vec::new();
+    capped
+        .read_to_end(&mut out)
+        .map_err(|err| VerifyError::Decompress {
+            reason: err.to_string(),
+        })?;
+    if out.len() as u64 > limit {
+        return Err(VerifyError::TooLarge { limit });
+    }
+    Ok(out)
 }
 
 /// 版本核对（#82 (T5)）：`pixeldraw_version` / `git_commit` 与当前构建不一致只
@@ -339,17 +428,45 @@ fn check_bfp(
 }
 
 /// 离线校验一份会话日志（可选交叉核对成品 `.bfp`）（#82 (T5)）。
-pub(crate) fn verify_log(log_path: &Path, bfp: Option<&Path>) -> Result<VerifyReport, VerifyError> {
-    let raw = std::fs::read(log_path).map_err(|err| VerifyError::LogUnreadable {
-        path: log_path.display().to_string(),
-        reason: err.to_string(),
+///
+/// 失败时返回 [`VerifyFailure`]：除了失败原因，还带上结构校验之后立刻算出的
+/// 版本警告 —— 版本不一致的旧日志即使校验失败，CLI 也仍要提示版本。
+pub(crate) fn verify_log(
+    log_path: &Path,
+    bfp: Option<&Path>,
+) -> Result<VerifyReport, VerifyFailure> {
+    let raw = std::fs::read(log_path).map_err(|err| {
+        VerifyFailure::bare(VerifyError::LogUnreadable {
+            path: log_path.display().to_string(),
+            reason: err.to_string(),
+        })
     })?;
-    let raw = decode_log_bytes(&raw)?;
-    let text = std::str::from_utf8(&raw).map_err(|err| VerifyError::NotUtf8 {
-        reason: err.to_string(),
+    let raw = decode_log_bytes(&raw).map_err(VerifyFailure::bare)?;
+    let text = std::str::from_utf8(&raw).map_err(|err| {
+        VerifyFailure::bare(VerifyError::NotUtf8 {
+            reason: err.to_string(),
+        })
     })?;
-    let rows = parse_rows(text)?;
-    let shape = validate_shape(&rows)?;
+    let rows = parse_rows(text).map_err(VerifyFailure::bare)?;
+    let shape = validate_shape(&rows).map_err(VerifyFailure::bare)?;
+    // 版本警告在结构校验之后立刻算出：无论后面哪一步失败，它都随错误返回。
+    let warnings = version_warnings(&shape.header);
+    match verify_validated(&raw, &shape, bfp) {
+        Ok(mut report) => {
+            report.warnings = warnings;
+            Ok(report)
+        }
+        Err(error) => Err(VerifyFailure { error, warnings }),
+    }
+}
+
+/// 结构校验之后的全部检查：正文哈希 → 色卡包 → 逐行重放 → 最终画布哈希 →
+/// `finalize` 全量摘要 → 可选的 `.bfp` 交叉核对（#82 (T5)）。
+fn verify_validated(
+    raw: &[u8],
+    shape: &Shape,
+    bfp: Option<&Path>,
+) -> Result<VerifyReport, VerifyError> {
     // 正文 = `finalize` 之前的所有字节（每个 UTF-8 行都含自己的 `\n`）。
     // `text` 借自 `raw` 的同一段 UTF-8 字节，行偏移直接就是字节偏移。
     let actual = crate::session_log::hex_sha256(&raw[..shape.finalize.1]);
@@ -360,18 +477,18 @@ pub(crate) fn verify_log(log_path: &Path, bfp: Option<&Path>) -> Result<VerifyRe
         });
     }
     let pack = check_palette_pack(&shape.header)?;
-    let warnings = version_warnings(&shape.header);
-    let (op_count, canvas_sha256) = replay_rows(&shape.ops, pack)?;
-    if canvas_sha256 != shape.finalize.2.canvas_sha256 {
+    let summary = replay_rows(&shape.ops, pack)?;
+    if summary.canvas_sha256 != shape.finalize.2.canvas_sha256 {
         return Err(VerifyError::FinalHash {
             expected: shape.finalize.2.canvas_sha256.clone(),
-            actual: canvas_sha256,
+            actual: summary.canvas_sha256,
         });
     }
+    check_finalize_summary(&shape.finalize.2, &summary)?;
     let mut report = VerifyReport {
-        warnings,
-        op_count,
-        canvas_sha256,
+        warnings: Vec::new(),
+        op_count: summary.op_count,
+        canvas_sha256: summary.canvas_sha256,
         bfp_checked: false,
     };
     if let Some(bfp_path) = bfp {
@@ -381,6 +498,79 @@ pub(crate) fn verify_log(log_path: &Path, bfp: Option<&Path>) -> Result<VerifyRe
     Ok(report)
 }
 
+/// 重放终局的全量摘要：`finalize` 的每一个统计字段都要与它逐一对上。
+struct ReplaySummary {
+    op_count: u64,
+    canvas_sha256: String,
+    width: u32,
+    height: u32,
+    used_colors: u64,
+    total_beads: u64,
+    counts: Vec<(String, u64)>,
+}
+
+/// 核对 `finalize` 的全部统计摘要（#82 (T5)）：`effective_ops` / `width` /
+/// `height` / `used_colors` / `total_beads` / `counts`（键、值与顺序）。
+///
+/// `finalize` 是 `log_body_sha256` 之后追加的一行，不在正文哈希的覆盖范围内；
+/// 只对 `canvas_sha256` 的话，改这几项就能逃过校验。`counts` 的顺序即冻结的
+/// 色卡包顺序，必须与重放画布逐个位置一致（既不是字典序，也不是集合比较）。
+fn check_finalize_summary(
+    finalize: &FinalizeLine,
+    summary: &ReplaySummary,
+) -> Result<(), VerifyError> {
+    let mismatch =
+        |field: &'static str, expected: String, actual: String| VerifyError::FinalizeSummary {
+            field,
+            expected,
+            actual,
+        };
+    if finalize.effective_ops != summary.op_count {
+        return Err(mismatch(
+            "effective_ops",
+            summary.op_count.to_string(),
+            finalize.effective_ops.to_string(),
+        ));
+    }
+    if finalize.width != summary.width {
+        return Err(mismatch(
+            "width",
+            summary.width.to_string(),
+            finalize.width.to_string(),
+        ));
+    }
+    if finalize.height != summary.height {
+        return Err(mismatch(
+            "height",
+            summary.height.to_string(),
+            finalize.height.to_string(),
+        ));
+    }
+    if finalize.used_colors != summary.used_colors {
+        return Err(mismatch(
+            "used_colors",
+            summary.used_colors.to_string(),
+            finalize.used_colors.to_string(),
+        ));
+    }
+    if finalize.total_beads != summary.total_beads {
+        return Err(mismatch(
+            "total_beads",
+            summary.total_beads.to_string(),
+            finalize.total_beads.to_string(),
+        ));
+    }
+    let expected = BeadCounts::from(summary.counts.clone());
+    if finalize.counts.pairs() != expected.pairs() {
+        return Err(mismatch(
+            "counts",
+            expected.render(),
+            finalize.counts.render(),
+        ));
+    }
+    Ok(())
+}
+
 /// 从空画布逐行重放并逐步核对 `after_sha256`（#82 (T5)）。
 ///
 /// 撤销语义与服务端完全一致：`create_canvas` 行换新画布、重放初始 `ops`（初
@@ -388,16 +578,33 @@ pub(crate) fn verify_log(log_path: &Path, bfp: Option<&Path>) -> Result<VerifyRe
 /// 相同的 [`crate::server::apply_ops`]，恰好压 1 个撤回快照；`undo` 行按日志
 /// 记录的**实际生效步数**从栈尾回退。每步完成后的画布哈希与行内
 /// `after_sha256` 逐一对账，报告首个分叉的 `seq` 与期望 / 实际哈希。
+///
+/// 服务端不可能记录下来的调用（`create_canvas` 不在第 1 步、`background:
+/// empty` 与 `background_color` 同时出现、`undo` 的 `steps = 0`）在重放前就
+/// 单独拒绝：它们不是「重放不出来」，而是日志被伪造。
 fn replay_rows(
     ops: &[(usize, OpLine)],
     pack: &'static PalettePack,
-) -> Result<(u64, String), VerifyError> {
+) -> Result<ReplaySummary, VerifyError> {
     let mut canvas: Option<Canvas> = None;
     for (line_no, op) in ops {
         let seq = op.seq;
         let step = |reason: String| VerifyError::Replay { seq, reason };
         match &op.args {
             LogArgs::CreateCanvas(args) => {
+                // 服务端规则：`create_canvas` 是会话的第一步，之后的覆盖只能是
+                // 新调用（新日志从 seq=1 重开），旧日志里不会再出现第二条。
+                if seq != 1 {
+                    return Err(step(format!(
+                        "create_canvas 只能作为日志的第 1 步（seq=1），实际 seq={seq}（日志第 {line_no} 行）。"
+                    )));
+                }
+                if matches!(args.background, Background::Empty) && args.background_color.is_some() {
+                    return Err(step(
+                        "create_canvas 的 background=empty 与 background_color 互斥，服务端绝不会记录这种调用。"
+                            .into(),
+                    ));
+                }
                 let mut fresh = match (&args.background_color, &args.background) {
                     (Some(color), _) => {
                         Canvas::new_with_color(args.width, args.height, pack, color)
@@ -433,6 +640,11 @@ fn replay_rows(
                     .map_err(|reason| step(format!("批量执行失败：{reason}")))?;
             }
             LogArgs::Undo(args) => {
+                if args.steps == 0 {
+                    return Err(step(
+                        "undo 的 steps 必须 ≥ 1，服务端拒绝 0 步、也不会记录这种调用。".into(),
+                    ));
+                }
                 let canvas = canvas
                     .as_mut()
                     .ok_or_else(|| step("该步之前没有 create_canvas 行。".into()))?;
@@ -453,13 +665,32 @@ fn replay_rows(
         }
     }
     let canvas = canvas.as_ref().expect("至少一行 create_canvas 的 op 行");
+    let last_seq = ops.last().expect("至少一行 op").1.seq;
     let canvas_sha256 = crate::session_log::frame_sha256(&canvas.frame()).map_err(|reason| {
         VerifyError::Replay {
-            seq: ops.last().expect("至少一行 op").1.seq,
+            seq: last_seq,
             reason: format!("画布哈希计算失败：{reason}"),
         }
     })?;
-    Ok((ops.len() as u64, canvas_sha256))
+    let outcome = canvas
+        .inspect(None, None, None, None)
+        .map_err(|err| VerifyError::Replay {
+            seq: last_seq,
+            reason: format!("画布摘要计算失败：{err}"),
+        })?;
+    Ok(ReplaySummary {
+        op_count: ops.len() as u64,
+        canvas_sha256,
+        width: outcome.width,
+        height: outcome.height,
+        used_colors: outcome.used_colors as u64,
+        total_beads: outcome.total_beads as u64,
+        counts: outcome
+            .counts
+            .iter()
+            .map(|(code, count)| ((*code).to_string(), *count as u64))
+            .collect(),
+    })
 }
 
 #[cfg(test)]
@@ -473,7 +704,7 @@ mod tests {
              \"canvas_sha256\":\"{canvas_sha256}\",\"bfp_sha256\":\"{bfp_sha256}\",\
              \"log_body_sha256\":\"{log_body_sha256}\",\"effective_ops\":4,\
              \"width\":2,\"height\":2,\"used_colors\":2,\"total_beads\":4,\
-             \"counts\":[[\"F2\",1],[\"H2\",3]]}}"
+             \"counts\":{{\"F2\":1,\"H2\":3}}}}"
         )
     }
 
@@ -679,7 +910,7 @@ mod tests {
         let tampered_path = dir.path().join("tampered.bflog.jsonl");
         std::fs::write(&tampered_path, lines.join("\n").as_bytes()).unwrap();
 
-        let err = verify_log(&tampered_path, Some(&bfp)).unwrap_err();
+        let err = verify_log(&tampered_path, Some(&bfp)).unwrap_err().error;
         let VerifyError::StepHash {
             seq,
             expected,
@@ -744,8 +975,8 @@ mod tests {
                 sprites: None,
                 preview: Some(PreviewMode::None),
                 context: Some(BTreeMap::from([
-                    ("model".to_string(), "m1".to_string()),
-                    ("prompt".to_string(), "画一只猫".to_string()),
+                    ("model".to_string(), serde_json::json!("m1")),
+                    ("prompt".to_string(), serde_json::json!("画一只猫")),
                 ])),
             }))
             .await
@@ -984,7 +1215,7 @@ mod tests {
         let tampered = dir.path().join("tampered.bfp");
         std::fs::write(&tampered, TAMPERED_BFP).unwrap();
 
-        let err = verify_log(&log, Some(&tampered)).unwrap_err();
+        let err = verify_log(&log, Some(&tampered)).unwrap_err().error;
         assert!(
             matches!(
                 &err,
@@ -1008,7 +1239,7 @@ mod tests {
         std::fs::write(&log, fixture_a().as_bytes()).unwrap();
 
         let missing = dir.path().join("missing.bfp");
-        let err = verify_log(&log, Some(&missing)).unwrap_err();
+        let err = verify_log(&log, Some(&missing)).unwrap_err().error;
         assert!(
             matches!(&err, VerifyError::BfpUnreadable { .. }),
             ".bfp 缺失必须单独归类：{err:?}"
@@ -1017,7 +1248,7 @@ mod tests {
 
         let tampered = dir.path().join("tampered.bfp");
         std::fs::write(&tampered, TAMPERED_BFP).unwrap();
-        let err = verify_log(&log, Some(&tampered)).unwrap_err();
+        let err = verify_log(&log, Some(&tampered)).unwrap_err().error;
         assert!(
             matches!(
                 &err,
@@ -1037,14 +1268,6 @@ mod tests {
     /// 警告都没有。
     #[test]
     fn verify_log_warns_on_version_mismatches_and_still_replays() {
-        const HEADER_V9: &str = concat!(
-            "{\"type\":\"header\",\"schema_version\":1,",
-            "\"session_id\":\"1767000000123-7-1\",",
-            "\"pixeldraw_version\":\"9.9.9\",\"git_commit\":\"unknown\",",
-            "\"palette_packs\":[{\"pack_id\":1,\"name\":\"mard-221\",\"version\":\"1.0.0\",",
-            "\"sha256\":\"a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a\"}],",
-            "\"created_at_utc\":\"2025-12-29T09:20:00Z\"}"
-        );
         let foreign_version = format!(
             "{}{}",
             body_of(&[HEADER_V9, OP_CREATE, OP_DRAW_F2, OP_UNDO, OP_DRAW_F2_AGAIN]),
@@ -1109,7 +1332,7 @@ mod tests {
         // 带 zstd 魔数但内容坏掉的文件：清晰的解压失败，不装作 JSONL。
         let corrupt = dir.path().join("corrupt.bflog.jsonl.zst");
         std::fs::write(&corrupt, [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01]).unwrap();
-        let err = verify_log(&corrupt, None).unwrap_err();
+        let err = verify_log(&corrupt, None).unwrap_err().error;
         assert!(
             matches!(&err, VerifyError::Decompress { .. }),
             "坏 zstd 必须报解压失败：{err:?}"
@@ -1136,7 +1359,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lying-finalize.bflog.jsonl");
         std::fs::write(&path, lying.as_bytes()).unwrap();
-        let err = verify_log(&path, None).unwrap_err();
+        let err = verify_log(&path, None).unwrap_err().error;
         assert!(
             matches!(
                 &err,
@@ -1169,7 +1392,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("diverged.bflog.jsonl");
         std::fs::write(&path, tampered.as_bytes()).unwrap();
-        let err = verify_log(&path, None).unwrap_err();
+        let err = verify_log(&path, None).unwrap_err().error;
         assert!(
             matches!(
                 &err,
@@ -1212,7 +1435,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("foreign-pack.bflog.jsonl");
         std::fs::write(&path, foreign.as_bytes()).unwrap();
-        let err = verify_log(&path, None).unwrap_err();
+        let err = verify_log(&path, None).unwrap_err().error;
         assert!(
             matches!(&err, VerifyError::PalettePack { .. }),
             "色卡包不一致必须在重放之前失败（重放会先报 seq=2 分叉）：{err:?}"
@@ -1251,7 +1474,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tampered.bflog.jsonl");
         std::fs::write(&path, tampered.as_bytes()).unwrap();
-        let err = verify_log(&path, None).unwrap_err();
+        let err = verify_log(&path, None).unwrap_err().error;
         assert!(
             matches!(
                 &err,
@@ -1287,6 +1510,15 @@ mod tests {
         "{\"type\":\"header\",\"schema_version\":1,",
         "\"session_id\":\"1767000000123-7-1\",",
         "\"pixeldraw_version\":\"0.3.0\",\"git_commit\":\"unknown\",",
+        "\"palette_packs\":[{\"pack_id\":1,\"name\":\"mard-221\",\"version\":\"1.0.0\",",
+        "\"sha256\":\"a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a\"}],",
+        "\"created_at_utc\":\"2025-12-29T09:20:00Z\"}"
+    );
+    /// 同一个 header，只把 `pixeldraw_version` 换成 `9.9.9`：版本警告夹具。
+    const HEADER_V9: &str = concat!(
+        "{\"type\":\"header\",\"schema_version\":1,",
+        "\"session_id\":\"1767000000123-7-1\",",
+        "\"pixeldraw_version\":\"9.9.9\",\"git_commit\":\"unknown\",",
         "\"palette_packs\":[{\"pack_id\":1,\"name\":\"mard-221\",\"version\":\"1.0.0\",",
         "\"sha256\":\"a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a\"}],",
         "\"created_at_utc\":\"2025-12-29T09:20:00Z\"}"
@@ -1332,7 +1564,7 @@ mod tests {
         let finalize = "{\"type\":\"finalize\",\"exported_at_utc\":\"2025-12-29T09:20:01Z\",\
                         \"canvas_sha256\":\"aa\",\"bfp_sha256\":\"bb\",\"log_body_sha256\":\"cc\",\
                         \"effective_ops\":1,\"width\":2,\"height\":2,\"used_colors\":1,\
-                        \"total_beads\":4,\"counts\":[[\"H2\",4]]}";
+                        \"total_beads\":4,\"counts\":{\"H2\":4}}";
         let cases: Vec<(String, Option<usize>, &str)> = vec![
             (
                 format!("{HEADER_LINE}\nnot json\n"),
@@ -1384,7 +1616,7 @@ mod tests {
         for (index, (text, line, reason)) in cases.into_iter().enumerate() {
             let path = dir.path().join(format!("case-{index}.bflog.jsonl"));
             std::fs::write(&path, text.as_bytes()).unwrap();
-            let err = verify_log(&path, None).unwrap_err();
+            let err = verify_log(&path, None).unwrap_err().error;
             let VerifyError::Structure {
                 line: got_line,
                 reason: got_reason,
@@ -1402,7 +1634,7 @@ mod tests {
         // 非 UTF-8 字节流：不是合法的日志文本，同样清晰报错。
         let path = dir.path().join("bad-utf8.bflog.jsonl");
         std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
-        let err = verify_log(&path, None).unwrap_err();
+        let err = verify_log(&path, None).unwrap_err().error;
         assert!(
             err.message().contains("UTF-8"),
             "非 UTF-8 应点名编码问题：{}",
@@ -1416,7 +1648,7 @@ mod tests {
     fn verify_log_reports_a_missing_log_file_with_its_path_and_reason() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nope.bflog.jsonl");
-        let err = verify_log(&missing, None).unwrap_err();
+        let err = verify_log(&missing, None).unwrap_err().error;
         assert!(
             matches!(err, VerifyError::LogUnreadable { .. }),
             "缺失日志必须归到 LogUnreadable：{err:?}"
@@ -1424,5 +1656,285 @@ mod tests {
         let message = err.message();
         assert!(message.contains("无法读取日志文件"), "{message}");
         assert!(message.contains("nope.bflog.jsonl"), "{message}");
+    }
+
+    /// 把最后一个 `finalize` 行里的一处字面替换掉；正文与正文哈希原样保留
+    /// （`finalize` 不在 `log_body_sha256` 的覆盖范围内）。
+    fn tamper_finalize(text: &str, from: &str, to: &str) -> String {
+        let (body, finalize) = text.rsplit_once('\n').expect("正文 + finalize 行");
+        assert!(
+            finalize.contains(from),
+            "finalize 里没有「{from}」：{finalize}"
+        );
+        format!("{body}\n{}", finalize.replacen(from, to, 1))
+    }
+
+    /// 用给定 `header` + `op` 行拼一份日志，正文哈希按实际字节算好填进
+    /// `finalize`（只用于「结构之后、重放之前」的拒绝路径夹具）。
+    fn log_with_valid_body_hash(header: &str, ops: &[&str]) -> String {
+        let mut lines: Vec<String> = vec![header.to_string()];
+        lines.extend(ops.iter().map(|line| line.to_string()));
+        let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let body_sha = crate::session_log::hex_sha256(body.as_bytes());
+        format!(
+            "{body}{}",
+            finalize_line(&body_sha, F2_AT0_SHA, TRIO_BFP_SHA)
+        )
+    }
+
+    /// #82 (T5)：解压上限 —— 流式解码 + `take(limit + 1)` 让一份几 KB 的 zstd
+    /// 炸弹在超限处立刻失败；未压缩形态同样封顶。测试用很小的上限，毫秒级。
+    #[test]
+    fn decode_log_bytes_bounds_the_decompressed_size() {
+        let text = vec![b'a'; 64 * 1024];
+        let compressed = zstd::encode_all(text.as_slice(), 3).unwrap();
+        assert!(
+            compressed.len() < 1024,
+            "夹具本身要足够小：{} 字节",
+            compressed.len()
+        );
+
+        let err = decode_log_bytes_with_limit(&compressed, 1024).unwrap_err();
+        assert!(
+            matches!(err, VerifyError::TooLarge { limit } if limit == 1024),
+            "压缩炸弹必须在超限处失败：{err:?}"
+        );
+        assert!(err.message().contains("256") || err.message().contains("上限"));
+
+        // 上限足够：原样解出全部内容（恰好等于上限也合法）。
+        assert_eq!(
+            decode_log_bytes_with_limit(&compressed, 64 * 1024).unwrap(),
+            text
+        );
+        // 未压缩形态同样封顶。
+        let err = decode_log_bytes_with_limit(&text, 1024).unwrap_err();
+        assert!(
+            matches!(err, VerifyError::TooLarge { .. }),
+            "未压缩形态也要封顶：{err:?}"
+        );
+        assert_eq!(
+            decode_log_bytes_with_limit(&text, 64 * 1024).unwrap().len(),
+            64 * 1024
+        );
+        // 生产入口的上限常量是 256 MiB。
+        assert_eq!(MAX_LOG_BYTES, 256 * 1024 * 1024);
+    }
+
+    /// #82 (T5)：`header.schema_version` 只接受 1 —— 别的版本的行语义没有
+    /// 契约，在正文哈希与重放之前就按结构错误拒绝。
+    #[test]
+    fn verify_log_rejects_a_foreign_schema_version() {
+        let text = fixture_a().replacen("\"schema_version\":1,", "\"schema_version\":2,", 1);
+        assert!(text.contains("\"schema_version\":2"), "{text}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema-v2.bflog.jsonl");
+        std::fs::write(&path, text.as_bytes()).unwrap();
+        let err = verify_log(&path, None).unwrap_err().error;
+        let VerifyError::Structure {
+            line: Some(1),
+            reason,
+        } = &err
+        else {
+            panic!("schema_version 必须归到第 1 行的结构错误：{err:?}");
+        };
+        assert!(reason.contains("schema_version"), "{reason}");
+        assert!(reason.contains("实际 2"), "{reason}");
+    }
+
+    /// #82 (T5)：`palette_packs[0].name` 也是色卡包门禁的一部分 —— 四元组里
+    /// 的 `name` 被改成 `mard-220`（`pack_id` / `version` / `sha256` 全对）也
+    /// 必须在重放之前失败。
+    #[test]
+    fn verify_log_rejects_a_palette_pack_whose_name_disagrees() {
+        let header = HEADER_LINE.replace("\"name\":\"mard-221\"", "\"name\":\"mard-220\"");
+        assert!(header.contains("mard-220"), "{header}");
+        let text =
+            log_with_valid_body_hash(&header, &[OP_CREATE, OP_DRAW_F2, OP_UNDO, OP_DRAW_F2_AGAIN]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrong-name.bflog.jsonl");
+        std::fs::write(&path, text.as_bytes()).unwrap();
+        let err = verify_log(&path, None).unwrap_err().error;
+        assert!(
+            matches!(&err, VerifyError::PalettePack { .. }),
+            "色卡包 name 不一致必须单独归类：{err:?}"
+        );
+        let message = err.message();
+        assert!(message.contains("mard-220"), "{message}");
+        assert!(message.contains("mard-221"), "{message}");
+    }
+
+    /// #82 (T5)：`finalize` 的每一项统计摘要都对照重放画面 —— `effective_ops` /
+    /// `width` / `height` / `used_colors` / `total_beads` / `counts`（值 + 顺序）。
+    /// 正文与正文哈希原样保留，只有 `finalize` 被改，全部必须报期望 / 实际。
+    #[test]
+    fn verify_log_rejects_tampering_with_every_finalize_summary_field() {
+        // (篡改前, 篡改后, 字段名, 期望片段, 实际片段)
+        let cases: [(&str, &str, &str, &str, &str); 7] = [
+            (
+                "\"effective_ops\":4",
+                "\"effective_ops\":3",
+                "effective_ops",
+                "4",
+                "3",
+            ),
+            ("\"width\":2", "\"width\":3", "width", "2", "3"),
+            ("\"height\":2", "\"height\":1", "height", "2", "1"),
+            (
+                "\"used_colors\":2",
+                "\"used_colors\":3",
+                "used_colors",
+                "2",
+                "3",
+            ),
+            (
+                "\"total_beads\":4",
+                "\"total_beads\":5",
+                "total_beads",
+                "4",
+                "5",
+            ),
+            // 值被改：同一个键序、不同的数量。
+            (
+                "\"counts\":{\"F2\":1,\"H2\":3}",
+                "\"counts\":{\"F2\":2,\"H2\":2}",
+                "counts",
+                "F2:1、H2:3",
+                "F2:2、H2:2",
+            ),
+            // 只是顺序被改（键值全都一样）：冻结的色卡包顺序也必须逐位一致。
+            (
+                "\"counts\":{\"F2\":1,\"H2\":3}",
+                "\"counts\":{\"H2\":3,\"F2\":1}",
+                "counts",
+                "F2:1、H2:3",
+                "H2:3、F2:1",
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (index, (from, to, field, expected, actual)) in cases.into_iter().enumerate() {
+            let text = tamper_finalize(&fixture_a(), from, to);
+            let path = dir.path().join(format!("finalize-{index}.bflog.jsonl"));
+            std::fs::write(&path, text.as_bytes()).unwrap();
+            let err = verify_log(&path, None).unwrap_err().error;
+            let VerifyError::FinalizeSummary {
+                field: got_field,
+                expected: got_expected,
+                actual: got_actual,
+            } = &err
+            else {
+                panic!("{field} 篡改必须报 FinalizeSummary：{err:?}");
+            };
+            assert_eq!(*got_field, field);
+            assert_eq!(got_expected, expected, "{field}");
+            assert_eq!(got_actual, actual, "{field}");
+            let message = err.message();
+            assert!(message.contains(field), "{message}");
+            assert!(message.contains(expected), "{message}");
+            assert!(message.contains(actual), "{message}");
+        }
+
+        // 未篡改的夹具本身仍然通过（保证上面的失败都来自那一处改动）。
+        let clean = dir.path().join("clean.bflog.jsonl");
+        std::fs::write(&clean, fixture_a().as_bytes()).unwrap();
+        verify_log(&clean, None).expect("未篡改的夹具必须通过");
+    }
+
+    /// #82 (T5)：服务端不可能记录下来的调用在重放前单独拒绝 —— `create_canvas`
+    /// 不在第 1 步、`background: empty` 与 `background_color` 同时出现、
+    /// `undo` 的 `steps = 0`。
+    #[test]
+    fn verify_log_rejects_server_illegal_operations_before_replaying_them() {
+        let second_create = OP_CREATE.replacen("\"seq\":1", "\"seq\":2", 1);
+        let conflict = concat!(
+            "{\"type\":\"op\",\"seq\":1,\"ts_ms\":1767000000123,\"tool\":\"create_canvas\",",
+            "\"args\":{\"width\":2,\"height\":2,\"background\":\"empty\",",
+            "\"background_color\":\"F2\"},\"changed_cells\":0,\"after_sha256\":\"aa\"}"
+        );
+        let zero_undo = concat!(
+            "{\"type\":\"op\",\"seq\":2,\"ts_ms\":1767000000789,\"tool\":\"undo\",",
+            "\"args\":{\"steps\":0},\"changed_cells\":0,\"after_sha256\":\"aa\"}"
+        );
+
+        let cases: [(&str, &[&str], u64, &str); 3] = [
+            (
+                "create-not-first",
+                &[OP_CREATE, &second_create],
+                2,
+                "第 1 步",
+            ),
+            (
+                "empty-with-background-color",
+                &[conflict],
+                1,
+                "background_color",
+            ),
+            ("zero-step-undo", &[OP_CREATE, zero_undo], 2, "steps"),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (name, ops, expected_seq, expected_reason) in cases {
+            let text = log_with_valid_body_hash(HEADER_LINE, ops);
+            let path = dir.path().join(format!("{name}.bflog.jsonl"));
+            std::fs::write(&path, text.as_bytes()).unwrap();
+            let err = verify_log(&path, None).unwrap_err().error;
+            let VerifyError::Replay { seq, reason } = &err else {
+                panic!("{name} 必须在重放阶段被拒绝：{err:?}");
+            };
+            assert_eq!(*seq, expected_seq, "{name}");
+            assert!(
+                reason.contains(expected_reason),
+                "{name} 应点名「{expected_reason}」：{reason}"
+            );
+        }
+    }
+
+    /// #82 (T5)：版本警告与失败共存 —— 结构校验通过后就算出版本警告；后续
+    /// 正文哈希 / 重放失败时，失败对象仍带着警告，CLI 因此不会丢掉它。
+    #[test]
+    fn a_failed_verification_still_reports_the_version_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 正文哈希不符。
+        let stale = format!(
+            "{}{}",
+            body_of(&[HEADER_V9, OP_CREATE, OP_DRAW_F2, OP_UNDO, OP_DRAW_F2_AGAIN]),
+            finalize_line(BODY_A_SHA, F2_AT0_SHA, TRIO_BFP_SHA)
+        );
+        let path = dir.path().join("body-hash.bflog.jsonl");
+        std::fs::write(&path, stale.as_bytes()).unwrap();
+        let failure = verify_log(&path, None).unwrap_err();
+        assert!(
+            matches!(&failure.error, VerifyError::BodyHash { .. }),
+            "{failure:?}"
+        );
+        assert!(
+            failure
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("9.9.9")),
+            "失败也必须带出版本警告：{:?}",
+            failure.warnings
+        );
+
+        // 重放失败（篡改 args 并重算正文哈希，冲过正文关后死在 seq=2）。
+        let tampered = log_with_valid_body_hash(
+            HEADER_V9,
+            &[OP_CREATE, OP_DRAW_H7, OP_UNDO, OP_DRAW_F2_AGAIN],
+        );
+        let path = dir.path().join("replay.bflog.jsonl");
+        std::fs::write(&path, tampered.as_bytes()).unwrap();
+        let failure = verify_log(&path, None).unwrap_err();
+        assert!(
+            matches!(&failure.error, VerifyError::StepHash { seq: 2, .. }),
+            "{failure:?}"
+        );
+        assert!(
+            failure
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("9.9.9")),
+            "重放失败也必须带出版本警告：{:?}",
+            failure.warnings
+        );
+        assert!(failure.message().contains("seq=2"), "{}", failure.message());
     }
 }

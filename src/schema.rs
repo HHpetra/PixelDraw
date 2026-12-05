@@ -157,11 +157,12 @@ pub(crate) struct CreateCanvasRequest {
     #[schemars(with = "String", extend("enum" = ["pixel", "grid", "none"]))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) preview: Option<PreviewMode>,
-    /// 可选私有创作上下文（如 `model`、`prompt`、`note`）：键与值都是字符串，只写入作画日志的 header 行、不参与绘制与重放。不传时 header 与调用体验不多出任何字段。
+    /// 可选私有创作上下文（如 `model`、`prompt`、`note`）：一个 JSON 对象，键是字符串，
+    /// 值可以是字符串、数字、布尔、数组或对象，只写入作画日志的 header 行、不参与绘制与重放。不传时 header 与调用体验不多出任何字段。
     #[serde(default)]
-    #[schemars(extend("additionalProperties" = {"type": "string"}))]
+    #[schemars(extend("additionalProperties" = true))]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) context: Option<BTreeMap<String, String>>,
+    pub(crate) context: Option<BTreeMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -3718,6 +3719,39 @@ mod tests {
                 "{json}"
             );
         }
+    }
+
+    /// #83：`context` 的 schema 允许任意 JSON 值（字符串、数字、布尔、数组、
+    /// 对象），不再是 `additionalProperties: {"type": "string"}`；整个字段仍然
+    /// 必须是 JSON 对象、可省略。
+    #[test]
+    fn create_canvas_context_accepts_any_json_value() {
+        let create = serde_json::to_value(schemars::schema_for!(CreateCanvasRequest)).unwrap();
+        let context = &create["properties"]["context"];
+        assert_ne!(
+            context["additionalProperties"],
+            serde_json::json!({"type": "string"}),
+            "context 的值不能被限制成字符串：{context}"
+        );
+
+        let parsed: CreateCanvasRequest = serde_json::from_str(
+            r#"{"width":1,"height":1,"context":{"seed":42,"draft":true,"tags":["a",2],"nested":{"k":1}}}"#,
+        )
+        .unwrap();
+        let context = parsed.context.expect("context 解析成功");
+        assert_eq!(context["seed"], serde_json::json!(42));
+        assert_eq!(context["draft"], serde_json::json!(true));
+        assert_eq!(context["tags"], serde_json::json!(["a", 2]));
+        assert_eq!(context["nested"], serde_json::json!({"k": 1}));
+        // 省略时为空，非对象仍然被拒绝。
+        let plain: CreateCanvasRequest = serde_json::from_str(r#"{"width":1,"height":1}"#).unwrap();
+        assert!(plain.context.is_none());
+        assert!(
+            serde_json::from_str::<CreateCanvasRequest>(
+                r#"{"width":1,"height":1,"context":["a"]}"#
+            )
+            .is_err()
+        );
     }
 
     /// #58 (T3): `draw_batch` publishes the optional `preview` enum — `pixel`
