@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Cursor;
 use std::num::NonZeroU8;
 
@@ -348,6 +348,39 @@ struct Snapshot {
     cells: Vec<Cell>,
 }
 
+/// The mirror map of one open `symmetry` (对称绘制作用域) scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymmetryAxis {
+    /// `(gx, gy)` mirrors to `(cx2 - gx, gy)`.
+    X,
+    /// `(gx, gy)` mirrors to `(gx, cy2 - gy)`.
+    Y,
+    /// Both directions at once: the four quadrant positions.
+    Both,
+}
+
+/// One open `symmetry` scope: its mirror map plus the writes captured since
+/// the last [`Canvas::sync_symmetry`].
+///
+/// While the scope is open every cell write is recorded in every open frame —
+/// including a repaint of the bead already in the cell and a clear to 空格 —
+/// and the sync writes each recorded value to its symmetric position(s), so
+/// any child operation gets the symmetric semantics for free. Nested scopes
+/// stack: an inner scope's mirror writes are ordinary writes that the outer
+/// frame captures in turn.
+#[derive(Debug, Clone)]
+struct SymmetryFrame {
+    axis: SymmetryAxis,
+    /// The doubled axis position: `round(center_x * 2)`.
+    cx2: i32,
+    /// The doubled axis position: `round(center_y * 2)`.
+    cy2: i32,
+    /// Captured writes in write order: `(gx, gy, value)`.
+    writes: Vec<(i32, i32, Cell)>,
+    /// Every distinct cell this scope wrote, children and mirror syncs alike.
+    touched: BTreeSet<(i32, i32)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Canvas {
     width: u32,
@@ -368,6 +401,10 @@ pub struct Canvas {
     pending_batch: Option<Snapshot>,
     /// Whether this batch changed any cell.
     batch_wrote: bool,
+    /// The stack of open `symmetry` scopes, innermost last. Always empty
+    /// outside one `symmetry` op — the scope lives in the call, never in the
+    /// canvas state (ADR-0001).
+    symmetry: Vec<SymmetryFrame>,
 }
 
 /// Read-only snapshot of the current frame, without undo history or batch state.
@@ -469,6 +506,7 @@ impl Canvas {
             undo: VecDeque::new(),
             pending_batch: None,
             batch_wrote: false,
+            symmetry: Vec::new(),
         })
     }
 
@@ -505,6 +543,7 @@ impl Canvas {
             undo: VecDeque::new(),
             pending_batch: None,
             batch_wrote: false,
+            symmetry: Vec::new(),
         })
     }
 
@@ -776,6 +815,7 @@ impl Canvas {
             self.push_undo_step(snapshot);
         }
         self.batch_wrote = false;
+        self.symmetry.clear();
     }
 
     /// Abort an atomic multi-op drawing step started by [`Canvas::begin_batch`].
@@ -794,6 +834,7 @@ impl Canvas {
         };
         self.cells = snapshot.cells;
         self.batch_wrote = false;
+        self.symmetry.clear();
     }
 
     /// Restore the previous canvas state. Returns remaining undo steps.
@@ -862,10 +903,45 @@ impl Canvas {
     ///
     /// Every stamp and fill write funnels through here, so occupancy, the
     /// canonical bead code and the bead's RGB are written together and cannot
-    /// drift apart. `None` is an empty cell.
+    /// drift apart. `None` is an empty cell. The write is also recorded in
+    /// every open `symmetry` scope, whatever the old value was.
     fn write_cell(&mut self, index: usize, cell: Cell) {
         self.cells[index] = cell;
         self.batch_wrote = true;
+        self.capture_write(index, cell);
+    }
+
+    /// Record one write in every open `symmetry` frame.
+    ///
+    /// A write counts even when the cell already held the same bead and when
+    /// it clears the cell to 空格: the scope mirrors what its children wrote,
+    /// not what happened to change.
+    fn capture_write(&mut self, index: usize, cell: Cell) {
+        if self.symmetry.is_empty() {
+            return;
+        }
+        let width = self.width as usize;
+        let x = (index % width) as i32;
+        let y = (index / width) as i32;
+        for frame in &mut self.symmetry {
+            frame.writes.push((x, y, cell));
+            frame.touched.insert((x, y));
+        }
+    }
+
+    /// Record the cells a whole-grid swap rewrites in every open `symmetry`
+    /// frame. The transplant and mirror copies count a write only when the
+    /// bead actually changes — their zero-change contract — so the capture
+    /// follows the same rule.
+    fn capture_grid_diff(&mut self, next: &[Cell]) {
+        if self.symmetry.is_empty() {
+            return;
+        }
+        for index in 0..self.cells.len() {
+            if next[index] != self.cells[index] {
+                self.capture_write(index, next[index]);
+            }
+        }
     }
 
     /// Stamp a brush-sized square with top-left at `(x, y)`, clipping at the edges.
@@ -1874,6 +1950,7 @@ impl Canvas {
         let snapshot = self.undo_snapshot();
         // The whole grid changes at once: copy the planned cells over instead of
         // resolving bead codes back into colors cell by cell.
+        self.capture_grid_diff(&next);
         self.cells = next;
         self.commit_undo(snapshot);
         self.batch_wrote = true;
@@ -2026,6 +2103,7 @@ impl Canvas {
             return Ok(MirrorOutcome { written, ..outcome });
         }
         let snapshot = self.undo_snapshot();
+        self.capture_grid_diff(&next);
         self.cells = next;
         self.commit_undo(snapshot);
         self.batch_wrote = true;
@@ -2148,6 +2226,130 @@ impl Canvas {
         }
         self.commit_undo(snapshot);
         Ok(OutlineOutcome { written, ..outcome })
+    }
+
+    /// Open one `symmetry` (对称绘制作用域) scope on this canvas.
+    ///
+    /// GLOSSARY wording: every cell the scoped sub-operations write is also
+    /// written to its symmetric position(s) by [`Canvas::sync_symmetry`], so a
+    /// drawing only ever paints half (or one quadrant) of a symmetric picture.
+    /// `axis` takes `x` (mirror left-right along the vertical axis), `y`
+    /// (mirror top-bottom along the horizontal axis) or `both` (all four
+    /// quadrants), ignoring surrounding whitespace and case. `center_x` /
+    /// `center_y` are the axis positions, each a finite multiple of `0.5`
+    /// inside `0.0..=(width - 1)` / `0.0..=(height - 1)`; omitted they default
+    /// to the geometric center `(width - 1) / 2.0` / `(height - 1) / 2.0`,
+    /// which lines up for odd and even canvas sizes alike. With
+    /// `cx2 = round(center_x * 2)` a written cell `(gx, gy)` lands on
+    /// `(cx2 - gx, gy)` (`x`), `(gx, cy2 - gy)` (`y`) or both plus the far
+    /// corner (`both`); targets outside the canvas clip away, and a cell on
+    /// the axis line is written exactly once. An illegal axis or center
+    /// rejects the scope before a single write is captured.
+    ///
+    /// ADR-0001: the scope lives in the call — it carries every parameter and
+    /// sub-operation with it and stores no drawing state on the canvas.
+    pub fn begin_symmetry(
+        &mut self,
+        axis: &str,
+        center_x: Option<f64>,
+        center_y: Option<f64>,
+    ) -> Result<(), CanvasError> {
+        let axis = match axis.trim().to_ascii_lowercase().as_str() {
+            "x" => SymmetryAxis::X,
+            "y" => SymmetryAxis::Y,
+            "both" => SymmetryAxis::Both,
+            _ => {
+                return Err(CanvasError::InvalidOp {
+                    message: format!(
+                        "axis 只能是 x、y 或 both（x 沿垂直中轴左右对称、y 沿水平中轴上下对称、both 同时两个方向四向对称，忽略首尾空白、大小写不敏感），当前为「{axis}」。"
+                    ),
+                });
+            }
+        };
+        let cx2 = Self::symmetry_center2(center_x, self.width - 1, "center_x")?;
+        let cy2 = Self::symmetry_center2(center_y, self.height - 1, "center_y")?;
+        self.symmetry.push(SymmetryFrame {
+            axis,
+            cx2,
+            cy2,
+            writes: Vec::new(),
+            touched: BTreeSet::new(),
+        });
+        Ok(())
+    }
+
+    /// One doubled axis position of a `symmetry` scope: a finite multiple of
+    /// `0.5` (`15.0`, `15.5`) inside `0.0..=extent`, defaulting to the
+    /// geometric center — the same rule the `mirror` op publishes.
+    fn symmetry_center2(center: Option<f64>, extent: u32, name: &str) -> Result<i32, CanvasError> {
+        let center = center.unwrap_or(f64::from(extent) / 2.0);
+        let doubled = center * 2.0;
+        if !center.is_finite() || doubled != doubled.round() {
+            return Err(CanvasError::InvalidOp {
+                message: format!(
+                    "{name} 必须是有限数值且为 0.5 的整数倍（如 15.0 或 15.5），当前为 {center}。"
+                ),
+            });
+        }
+        if !(0.0..=f64::from(extent)).contains(&center) {
+            return Err(CanvasError::InvalidOp {
+                message: format!(
+                    "{name} 超出画布范围：必须在 0.0..={extent} 之间，当前为 {center}。"
+                ),
+            });
+        }
+        Ok(doubled.round() as i32)
+    }
+
+    /// Mirror every write captured since the last sync of the innermost
+    /// `symmetry` scope onto its symmetric position(s).
+    ///
+    /// The captured writes replay in write order, so a later write wins at
+    /// overlapping targets exactly like the children's own writes; a target
+    /// equal to its source (the axis line cell) is skipped — that cell was
+    /// written exactly once already — and targets outside the canvas clip
+    /// away. The mirror writes are ordinary writes: a nested outer scope
+    /// captures them in turn.
+    pub fn sync_symmetry(&mut self) {
+        let Some(mut frame) = self.symmetry.pop() else {
+            return;
+        };
+        let writes = std::mem::take(&mut frame.writes);
+        for (x, y, cell) in writes {
+            let mut candidates: Vec<(i32, i32)> = match frame.axis {
+                SymmetryAxis::X => vec![(frame.cx2 - x, y)],
+                SymmetryAxis::Y => vec![(x, frame.cy2 - y)],
+                SymmetryAxis::Both => vec![
+                    (frame.cx2 - x, y),
+                    (x, frame.cy2 - y),
+                    (frame.cx2 - x, frame.cy2 - y),
+                ],
+            };
+            candidates.retain(|target| {
+                let (tx, ty) = *target;
+                // The axis line cell maps to itself: it is written once, by the
+                // child, and never mirrored onto itself again.
+                (tx, ty) != (x, y)
+                    && tx >= 0
+                    && ty >= 0
+                    && tx < self.width as i32
+                    && ty < self.height as i32
+            });
+            candidates.sort_unstable();
+            candidates.dedup();
+            for (tx, ty) in candidates {
+                frame.touched.insert((tx, ty));
+                let index = (ty as u32 * self.width + tx as u32) as usize;
+                self.write_cell(index, cell);
+            }
+        }
+        self.symmetry.push(frame);
+    }
+
+    /// Close the innermost `symmetry` scope and return the number of distinct
+    /// cells it wrote — the children's writes and the mirrored ones together.
+    pub fn end_symmetry(&mut self) -> usize {
+        self.symmetry.pop().map_or(0, |frame| frame.touched.len())
     }
 
     fn require_point(&self, x: u32, y: u32) -> Result<(), CanvasError> {
@@ -7502,5 +7704,549 @@ mod tests {
 
         assert_eq!(canvas.codes(), before);
         assert_eq!(canvas.undo_len(), undo);
+    }
+
+    /// #70 (T7): one `symmetry` scope mirrors every cell its children write —
+    /// including a clear to 空格 and a repaint of the bead already there — onto
+    /// the axis partner(s): `x` maps `(gx, gy)` to `(cx2 - gx, gy)`, `y` to
+    /// `(gx, cy2 - gy)` and `both` to all four quadrant positions. Hand-derived
+    /// rows on odd and even canvases, with the default centers and explicit
+    /// half-integer ones alike.
+    #[test]
+    fn symmetry_mirrors_every_written_cell_on_each_axis() {
+        // Odd 5×3: the default centers are (width-1)/2 = 2.0 (cx2 = 4) and
+        // (height-1)/2 = 1.0 (cy2 = 2).
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑"), stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 4);
+        // Hand-derived rows: `H7 · · · H7` / `· F2 · F2 ·` / `· · · · ·`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                Some("F2"),
+                None,
+                Some("F2"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry(" Y ", None, None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑"), stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 3);
+        // Hand-derived rows: `H7 · · · ·` / `· F2 · · ·` / `H7 · · · ·` — the
+        // bead on the horizontal axis line (1,1) is written once.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("F2"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("both", None, None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑"), stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 6);
+        // Hand-derived rows: `H7 · · · H7` / `· F2 · F2 ·` / `H7 · · · H7`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                Some("F2"),
+                None,
+                Some("F2"),
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+            ]
+        );
+
+        // Even 4×2: the default centers are 1.5 (cx2 = 3) and 0.5 (cy2 = 1).
+        let mut canvas = Canvas::new_empty(4, 2, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("BOTH", None, None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 4);
+        // Hand-derived rows: `H7 · · H7` / `H7 · · H7`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                Some("H7"),
+                Some("H7"),
+                None,
+                None,
+                Some("H7"),
+            ]
+        );
+
+        // Explicit 1.5 center on the odd width: cx2 = 3, so (0, 0) lands on
+        // (3, 0) instead of the default (4, 0).
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", Some(1.5), None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 2);
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+
+        // A clear to 空格 mirrors like any other write.
+        let mut canvas = Canvas::new(4, 1, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas.paint(&[stamp(0, 0, "-")], BrushSize::One).unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        // Hand-derived row: `· H2 H2 ·`.
+        assert_eq!(canvas.codes(), [None, Some("H2"), Some("H2"), None]);
+    }
+
+    /// #70 (T7): the capture records every write, not only the ones that change
+    /// a bead — repainting the bead already sitting in a cell still mirrors it —
+    /// and a cell on the axis of symmetry is written exactly once.
+    #[test]
+    fn symmetry_records_same_value_writes_and_writes_the_axis_cell_once() {
+        let mut canvas = Canvas::new_empty(4, 1, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        // The same bead again: no cell changes, yet the write still mirrors.
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 2);
+        // Hand-derived row: `H7 · · H7`.
+        assert_eq!(canvas.codes(), [Some("H7"), None, None, Some("H7")]);
+
+        // On a 3×3 canvas both default axes run through (1, 1): one write, one
+        // cell, no duplicates and no conflicting rewrites.
+        let mut canvas = Canvas::new_empty(3, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("both", None, None).unwrap();
+        canvas
+            .paint(&[stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 1);
+        assert_eq!(
+            canvas.codes(),
+            [None, None, None, None, Some("F2"), None, None, None, None]
+        );
+    }
+
+    /// #70 (T7): `grid` and `sprite` inherit the symmetric semantics without
+    /// any per-primitive work: every mark the child matrix writes (and its
+    /// mirror) lands, `.` skips never write and therefore never mirror.
+    #[test]
+    fn symmetry_mirrors_grid_and_sprite_writes() {
+        let sprites = BTreeMap::from([("点".to_string(), sprite_def(&[("a", "纯黑")], &["a"]))]);
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint_grid(
+                0,
+                0,
+                &BTreeMap::from([("a".to_string(), "正红".to_string())]),
+                &[String::from("a.")],
+                1,
+                false,
+                false,
+            )
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas
+            .paint_sprite(&sprites, "点", 0, 1, 1, 0, false, false, &BTreeMap::new())
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 4);
+        // Hand-derived rows: `F2 · · · F2` / `H7 · · · H7` / `· · · · ·`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                None,
+                None,
+                None,
+                Some("F2"),
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+    }
+
+    /// #70 (T7): `polygon`, `rounded_rect` and `curve` closed fill inherit the
+    /// symmetric semantics too. The polygon and the radius-0 rounded rect carry
+    /// hand-derived footprints; the curve fill is checked against the spec rule
+    /// "the scope writes the child's footprint plus its mirror" using a second
+    /// run of the same child outside the scope as the reference footprint and
+    /// the hand-computed `cx2 - gx` mapping for the mirror half.
+    #[test]
+    fn symmetry_mirrors_polygon_rounded_rect_and_curve_fill_writes() {
+        // polygon: even-odd cell-center fill of the square (0,0)-(2,2) covers
+        // exactly the 2×2 cells (0..1, 0..1); the mirror lands at x 3..4.
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint_polygon(
+                &[(0, 0), (2, 0), (2, 2), (0, 2)],
+                "正红",
+                true,
+                BrushSize::One,
+            )
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 8);
+        // Hand-derived rows: `F2 F2 · F2 F2` / `F2 F2 · F2 F2` / `· · · · ·`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("F2"),
+                None,
+                Some("F2"),
+                Some("F2"),
+                Some("F2"),
+                Some("F2"),
+                None,
+                Some("F2"),
+                Some("F2"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+
+        // rounded_rect with radius 0 paints the plain filled rect cell for cell.
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint_rounded_rect(0, 0, 1, 1, 0, "纯黑", true, BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 8);
+        // Hand-derived rows: `H7 H7 · H7 H7` / `H7 H7 · H7 H7` / `· · · · ·`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                Some("H7"),
+                None,
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                None,
+                Some("H7"),
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+
+        // curve closed fill: the scope's result must be exactly the child's own
+        // footprint plus its hand-computed x-mirror at cx2 = 4.
+        let points = [(0, 0), (3, 1), (0, 2)];
+        let mut reference = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        reference
+            .paint_curve_fill(&points, "明黄", BrushSize::One)
+            .unwrap();
+        let footprint: Vec<(i32, i32)> = reference
+            .codes()
+            .iter()
+            .enumerate()
+            .filter(|(_, code)| code.is_some())
+            .map(|(index, _)| ((index % 5) as i32, (index / 5) as i32))
+            .collect();
+        assert!(!footprint.is_empty(), "the reference fill must cover cells");
+
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint_curve_fill(&points, "明黄", BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas.end_symmetry();
+        let codes = canvas.codes();
+        for y in 0..3 {
+            for x in 0..5 {
+                let mirrored = footprint
+                    .iter()
+                    .any(|&(fx, fy)| (fx, fy) == (x, y) || (4 - fx, fy) == (x, y));
+                assert_eq!(
+                    codes[(y * 5 + x) as usize],
+                    if mirrored { Some("A4") } else { None },
+                    "cell ({x}, {y}) of the symmetric curve fill"
+                );
+            }
+        }
+    }
+
+    /// #70 (T7): `mirror` and `outline` compose with the scope like every other
+    /// child — the outline even sees the synced symmetric subject of the
+    /// earlier children, because the scope syncs after each child.
+    #[test]
+    fn symmetry_mirrors_mirror_and_outline_writes() {
+        // `mirror` copies (0, 0) to (3, 0) at center 1.5; the scope mirrors
+        // that write back to (1, 0).
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas
+            .mirror_region(
+                "horizontal",
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(1.5),
+                true,
+            )
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 4);
+        // Hand-derived rows: `F2 F2 · F2 F2` / `· · · · ·` / `· · · · ·`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("F2"),
+                Some("F2"),
+                None,
+                Some("F2"),
+                Some("F2"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+
+        // The outline runs after the grid child synced, so it rings the whole
+        // symmetric subject and its own ring cells mirror onto themselves.
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas
+            .paint_grid(
+                0,
+                1,
+                &BTreeMap::from([("a".to_string(), "正红".to_string())]),
+                &[String::from("a")],
+                1,
+                false,
+                false,
+            )
+            .unwrap();
+        canvas.sync_symmetry();
+        canvas
+            .outline_region("纯黑", None, None, None, None, None, None)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 8);
+        // Hand-derived rows: `H7 · · · H7` / `F2 H7 · H7 F2` / `H7 · · · H7` —
+        // the two beads stay red and each ring cell sits on a bead's outer
+        // neighbour.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                Some("H7"),
+                Some("F2"),
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+            ]
+        );
+    }
+
+    /// #70 (T7): nested scopes compose their mirror maps — an inner `y` scope's
+    /// mirror writes are themselves mirrored by the outer `x` scope, so one
+    /// bead lands in all four quadrants.
+    #[test]
+    fn symmetry_scopes_nest_and_compose_their_mirror_maps() {
+        let mut canvas = Canvas::new_empty(5, 3, PaletteMode::Colors221).unwrap();
+        canvas.begin_symmetry("x", None, None).unwrap();
+        canvas.begin_symmetry("y", None, None).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 2);
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 4);
+        // Hand-derived rows: `H7 · · · H7` / `· · · · ·` / `H7 · · · H7`.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                None,
+                Some("H7"),
+            ]
+        );
+    }
+
+    /// #70 (T7): an illegal axis or center rejects the scope before a single
+    /// write can be captured — the canvas stays untouched and later writes are
+    /// not mirrored by a half-open scope.
+    #[test]
+    fn symmetry_rejects_illegal_axes_and_centers() {
+        let mut canvas = Canvas::new_empty(4, 3, PaletteMode::Colors221).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes();
+
+        for axis in ["z", "", "horizontal", "xx"] {
+            let err = canvas
+                .begin_symmetry(axis, None, None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("axis 只能是 x、y 或 both"), "{axis}: {err}");
+        }
+        let err = canvas
+            .begin_symmetry("x", Some(0.25), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("center_x 必须是有限数值且为 0.5 的整数倍"),
+            "{err}"
+        );
+        let err = canvas
+            .begin_symmetry("y", None, Some(f64::NAN))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("center_y 必须是有限数值且为 0.5 的整数倍"),
+            "{err}"
+        );
+        let err = canvas
+            .begin_symmetry("x", Some(3.5), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("center_x 超出画布范围"), "{err}");
+        assert!(err.contains("0.0..=3"), "{err}");
+        let err = canvas
+            .begin_symmetry("x", None, Some(-0.5))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("center_y 超出画布范围"), "{err}");
+
+        // A rejected scope leaves nothing open: the next write is not mirrored.
+        canvas
+            .paint(&[stamp(1, 1, "正红")], BrushSize::One)
+            .unwrap();
+        canvas.sync_symmetry();
+        assert_eq!(canvas.end_symmetry(), 0);
+        let mut expected = before.to_vec();
+        expected[5] = Some("F2");
+        assert_eq!(canvas.codes(), expected);
     }
 }
