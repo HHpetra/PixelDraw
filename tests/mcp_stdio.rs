@@ -941,6 +941,10 @@ fn stdio_tool_descriptions_and_instructions_document_ops_and_preview() {
     assert!(create.contains("pixel"), "{create}");
     assert!(create.contains("grid"), "{create}");
     assert!(create.contains("none"), "{create}");
+    // #70 (T7): the closing pass keeps the count honest and names the
+    // symmetric drawing scope.
+    assert!(create.contains("18 种操作"), "{create}");
+    assert!(create.contains("symmetry"), "{create}");
     assert!(
         !create.contains("返回放大 8 倍后的 PNG"),
         "a text-only answer is the default without ops now: {create}"
@@ -953,6 +957,8 @@ fn stdio_tool_descriptions_and_instructions_document_ops_and_preview() {
     assert!(batch.contains("pixel"), "{batch}");
     assert!(batch.contains("grid"), "{batch}");
     assert!(batch.contains("none"), "{batch}");
+    assert!(batch.contains("18 种操作"), "{batch}");
+    assert!(batch.contains("symmetry"), "{batch}");
 
     let output_dir = tempfile::tempdir().expect("second output directory");
     let mut fresh = Process::spawn(
@@ -974,6 +980,9 @@ fn stdio_tool_descriptions_and_instructions_document_ops_and_preview() {
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
     assert!(instructions.contains("ops"), "{instructions}");
     assert!(instructions.contains("preview"), "{instructions}");
+    // #70 (T7): the instructions name the symmetric scope too.
+    assert!(instructions.contains("18 种操作"), "{instructions}");
+    assert!(instructions.contains("symmetry"), "{instructions}");
 }
 
 /// #57: `background: empty` and `background_color` describe two different
@@ -2630,13 +2639,13 @@ fn failure_kind(response: &Value) -> String {
     panic!("the call unexpectedly succeeded: {response}");
 }
 
-/// #56 (T1) / #66 (T3) / #68 (T5) / #69 (T6) / #65 (T2): `draw_batch` runs
-/// exactly the seventeen kept op types — and a removed op type (`motif` /
-/// `fill_background` / `move_region` / `flip_region`) is rejected as an unknown
-/// operation, so a batch holding one executes nothing at all and records no
-/// undo step.
+/// #56 (T1) / #66 (T3) / #68 (T5) / #69 (T6) / #65 (T2) / #70 (T7):
+/// `draw_batch` runs exactly the eighteen kept op types — and a removed op
+/// type (`motif` / `fill_background` / `move_region` / `flip_region`) is
+/// rejected as an unknown operation, so a batch holding one executes nothing
+/// at all and records no undo step.
 #[test]
-fn stdio_draw_batch_accepts_seventeen_ops_and_rejects_removed_op_types() {
+fn stdio_draw_batch_accepts_eighteen_ops_and_rejects_removed_op_types() {
     let output = tempfile::tempdir().expect("output directory");
     let mut process = handshake(output.path());
     let created = process.request(
@@ -2646,7 +2655,7 @@ fn stdio_draw_batch_accepts_seventeen_ops_and_rejects_removed_op_types() {
     );
     let blank = response_png(&created);
 
-    // All seventeen kept op types execute in one ordered batch: one undo step.
+    // All eighteen kept op types execute in one ordered batch: one undo step.
     let all = process.request(
         3,
         "tools/call",
@@ -2667,12 +2676,13 @@ fn stdio_draw_batch_accepts_seventeen_ops_and_rejects_removed_op_types() {
             {"type":"copy_region","x0":0,"y0":0,"x1":0,"y1":0,"dx":0,"dy":0},
             {"type":"mirror","axis":"horizontal"},
             {"type":"outline","color":"纯黑"},
-            {"type":"sprite","name":"方块","x":7,"y":6}
+            {"type":"sprite","name":"方块","x":7,"y":6},
+            {"type":"symmetry","axis":"x","center_x":3.5,"ops":[{"type":"pixels","pixels":"0 7 正红"}]}
         ]}}),
     );
     assert_ne!(all["isError"], true, "{all}");
     let text = all["content"][0]["text"].as_str().unwrap().to_string();
-    assert!(text.contains("批量已执行 17 步"), "{text}");
+    assert!(text.contains("批量已执行 19 步"), "{text}");
     assert_ne!(response_png(&all), blank);
     let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
     assert_eq!(response_png(&undone), blank);
@@ -2832,7 +2842,7 @@ fn stdio_mirror_and_outline_ops_run_end_to_end() {
             .as_str()
             .unwrap_or_default();
         for phrase in [
-            "17 种操作",
+            "18 种操作",
             "mirror",
             "镜像复制",
             "轴线另一侧",
@@ -2843,6 +2853,7 @@ fn stdio_mirror_and_outline_ops_run_end_to_end() {
             "connectivity",
             "background",
             "1 格宽",
+            "symmetry",
         ] {
             assert!(
                 description.contains(phrase),
@@ -2873,7 +2884,7 @@ fn stdio_mirror_and_outline_ops_run_end_to_end() {
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
     for phrase in [
-        "17 种操作",
+        "18 种操作",
         "mirror",
         "镜像复制",
         "轴线另一侧",
@@ -2882,6 +2893,7 @@ fn stdio_mirror_and_outline_ops_run_end_to_end() {
         "connectivity",
         "background",
         "1 格宽",
+        "symmetry",
     ] {
         assert!(
             instructions.contains(phrase),
@@ -3006,7 +3018,7 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
         .as_str()
         .unwrap_or_default();
     for phrase in [
-        "17 种操作",
+        "18 种操作",
         "legend",
         "- 清为空格",
         "不是 H2 白豆",
@@ -3023,7 +3035,7 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
         .unwrap_or_default();
     assert!(create.contains("grid"), "{create}");
 
-    // The server instructions carry the same seventeen-op list with `grid`.
+    // The server instructions carry the same eighteen-op list with `grid`.
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
         docs.path(),
@@ -3042,7 +3054,14 @@ fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["17 种操作", "字符点阵", "legend", "16384", "互不相干"] {
+    for phrase in [
+        "18 种操作",
+        "字符点阵",
+        "legend",
+        "16384",
+        "互不相干",
+        "symmetry",
+    ] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3263,7 +3282,7 @@ fn stdio_sprite_templates_validate_at_request_level_and_never_cross_calls() {
             .as_str()
             .unwrap_or_default();
         for phrase in [
-            "17 种操作",
+            "18 种操作",
             "sprite",
             "sprites",
             "模板",
@@ -3303,7 +3322,7 @@ fn stdio_sprite_templates_validate_at_request_level_and_never_cross_calls() {
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
     for phrase in [
-        "17 种操作",
+        "18 种操作",
         "sprite",
         "sprites",
         "rotate",
@@ -3473,13 +3492,13 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
     assert!(text.contains("第 1 步（polygon）"), "{text}");
     assert!(!text.contains("第 2 步"), "{text}");
 
-    // The docs list the seventeen ops with `polygon` and its vertex rules.
+    // The docs list the eighteen ops with `polygon` and its vertex rules.
     let listed = process.request(8, "tools/list", json!({}));
     let batch = tool(&listed, "draw_batch")["description"]
         .as_str()
         .unwrap_or_default();
     for phrase in [
-        "17 种操作",
+        "18 种操作",
         "polygon",
         "3 到 1024",
         "奇偶",
@@ -3492,7 +3511,7 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
         .as_str()
         .unwrap_or_default();
     assert!(create.contains("polygon"), "{create}");
-    assert!(create.contains("17 种操作"), "{create}");
+    assert!(create.contains("18 种操作"), "{create}");
 
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
@@ -3512,7 +3531,14 @@ fn stdio_polygon_op_fills_strokes_and_hollows_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["17 种操作", "polygon", "3 到 1024", "奇偶", "闭合"] {
+    for phrase in [
+        "18 种操作",
+        "polygon",
+        "3 到 1024",
+        "奇偶",
+        "闭合",
+        "symmetry",
+    ] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3647,13 +3673,13 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
     assert!(text.contains("第 1 步（rounded_rect）"), "{text}");
     assert!(!text.contains("第 2 步"), "{text}");
 
-    // The docs list the seventeen ops with `rounded_rect` and its radius rules.
+    // The docs list the eighteen ops with `rounded_rect` and its radius rules.
     let listed = process.request(8, "tools/list", json!({}));
     let batch = tool(&listed, "draw_batch")["description"]
         .as_str()
         .unwrap_or_default();
     for phrase in [
-        "17 种操作",
+        "18 种操作",
         "rounded_rect",
         "反序自动归一化",
         "钳位",
@@ -3667,7 +3693,7 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
         .as_str()
         .unwrap_or_default();
     assert!(create.contains("rounded_rect"), "{create}");
-    assert!(create.contains("17 种操作"), "{create}");
+    assert!(create.contains("18 种操作"), "{create}");
 
     let docs = tempfile::tempdir().expect("instructions output directory");
     let mut fresh = Process::spawn(
@@ -3687,7 +3713,13 @@ fn stdio_rounded_rect_op_rounds_corners_and_undoes_end_to_end() {
         }),
     );
     let instructions = initialized["instructions"].as_str().unwrap_or_default();
-    for phrase in ["17 种操作", "rounded_rect", "钳位", "radius 为 0"] {
+    for phrase in [
+        "18 种操作",
+        "rounded_rect",
+        "钳位",
+        "radius 为 0",
+        "symmetry",
+    ] {
         assert!(
             instructions.contains(phrase),
             "{phrase} missing from: {instructions}"
@@ -3768,6 +3800,19 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
     ];
     for name in retired {
         assert!(!copy.contains(name), "{name} still mentioned in: {copy}");
+    }
+
+    // #70 (T7): the kept surface stays documented — the symmetric scope and
+    // its sub-operation rules are named, and no out-of-scope drawing ability
+    // (gradient / dither / pixel text) is ever promised.
+    for phrase in ["symmetry", "axis", "center_x", "嵌套不超过 2 层"] {
+        assert!(copy.contains(phrase), "{phrase} missing from: {copy}");
+    }
+    for out_of_scope in ["gradient", "dither", "渐变", "抖动", "像素文字"] {
+        assert!(
+            !copy.contains(out_of_scope),
+            "{out_of_scope} promised in: {copy}"
+        );
     }
 
     // The batch description still steers one call per multiple strokes.
@@ -6089,4 +6134,304 @@ fn explicit_output_dir_lands_exports_without_touching_the_working_directory() {
         0,
         "the working directory stays untouched"
     );
+}
+
+/// #70 (T7): the end-to-end closing composition over the protocol layer — one
+/// `create_canvas` (with `sprites` and initial ops) and one `draw_batch`
+/// together use all eight new primitives and the request-scoped templates
+/// (`grid`, `sprite`, `symmetry`, `polygon`, `rounded_rect`, `mirror`,
+/// `outline`, `curve` closed fill + `sprites`), and the hand-derived grid lands
+/// cell for cell — including the mirrored curve fill overwriting the earlier
+/// ring cells. Unknown fields are rejected at the op and the nested sub-op
+/// layer, twelve bad steps still report only the first ten numbered lines, a
+/// fully clipped `symmetry` child warns in the nested wording, and the whole
+/// batch is exactly one undo step that restores the `create_canvas` picture.
+#[test]
+fn stdio_symmetry_and_every_new_primitive_compose_end_to_end() {
+    fn assert_grid(image: &image::RgbaImage, rows: &[&str; 8]) {
+        for (y, row) in rows.iter().enumerate() {
+            for (x, mark) in row.chars().enumerate() {
+                let expected = match mark {
+                    'K' => [0u8, 0, 0, 255],
+                    'R' => [0xFCu8, 0x3D, 0x46, 255],
+                    '.' => [0u8, 0, 0, 0],
+                    other => panic!("unexpected grid mark {other}"),
+                };
+                assert_eq!(
+                    rgba_at(image, x as u32, y as u32),
+                    expected,
+                    "cell ({x}, {y}) of row {y}: {row}"
+                );
+            }
+        }
+    }
+
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+
+    // One-call build: a character matrix, a placed template and a symmetric
+    // bead — on an empty canvas, so 空格 stays transparent.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{
+            "width":8,"height":8,"palette":"24","background":"empty","preview":"pixel",
+            "sprites":{"点":{"legend":{"b":"正红"},"rows":["b"]}},
+            "ops":[
+                {"type":"grid","x":0,"y":0,"legend":{"a":"纯黑"},"rows":["a.",".a"]},
+                {"type":"sprite","name":"点","x":2,"y":0},
+                {"type":"symmetry","axis":"x","ops":[{"type":"pixels","pixels":"0 2 正红"}]}
+            ]
+        }}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = tool_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgba8();
+    // Hand-derived rows: `K . R . . . . .` / `. K . . . . . .` /
+    // `R . . . . . . R` / five empty rows — (0,2)'s mirror at cx2 = 7 is (7,2).
+    assert_grid(
+        &initial,
+        &[
+            "K.R.....", ".K......", "R......R", "........", "........", "........", "........",
+            "........",
+        ],
+    );
+
+    // The batch composes the remaining primitives over that picture: a filled
+    // square polygon, a radius-0 rounded rect (= rect), a mirror copy of it,
+    // a one-cell ring around the two blocks and — inside a `symmetry` scope —
+    // a closed curve fill whose writes land on both sides.
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"polygon","points":[[4,4],[6,4],[6,6],[4,6]],"color":"纯黑","fill":true},
+            {"type":"rounded_rect","x0":0,"y0":4,"x1":1,"y1":5,"radius":0,"color":"正红","fill":true},
+            {"type":"mirror","axis":"horizontal","center":3.5,"x0":0,"y0":4,"x1":1,"y1":5},
+            {"type":"outline","color":"纯黑","connectivity":4,"x0":3,"y0":3,"x1":7,"y1":6},
+            {"type":"symmetry","axis":"x","ops":[
+                {"type":"curve","points":[[0,7],[1,5],[3,7]],"fill":true,"color":"正红"}
+            ]}
+        ]}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    // 5 top-level steps plus the `symmetry` child: 6 executed steps, one undo.
+    assert!(text.contains("批量已执行 6 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    assert!(!text.contains("非阻塞警告"), "{text}");
+    let final_grid = image::load_from_memory(&response_png(&drawn))
+        .unwrap()
+        .to_rgba8();
+    // Hand-derived rows over the initial picture:
+    // `....KKKK` — the ring row above the blocks;
+    // `RR.KKKRR` — rounded rect + ring column + polygon + mirrored rect;
+    // `RRR.KRRR` — the curve fill (cols 0-2) plus its mirror (cols 5-7) over
+    //              the earlier ring row, with the ring at (4,6) surviving;
+    // `RRRRRRRR` — the closing edge plus its mirror.
+    assert_grid(
+        &final_grid,
+        &[
+            "K.R.....", ".K......", "R......R", "....KKKK", "RR.KKKRR", "RR.KKKRR", "RRR.KRRR",
+            "RRRRRRRR",
+        ],
+    );
+
+    // One undo step restores the whole `create_canvas` picture.
+    let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), initial_png);
+    let kept = process.request(
+        5,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-compose","output":"pixel"}}),
+    );
+    let kept_png = tool_png(&kept);
+
+    // Unknown fields are rejected at both layers — in a sub-operation and in
+    // the `symmetry` payload itself — and neither touches the picture.
+    let mut id = 6u64;
+    for payload in [
+        json!({"type":"symmetry","axis":"x","ops":[
+            {"type":"pixels","pixels":"0 0 纯黑","colour":"红"}
+        ]}),
+        json!({"type":"symmetry","axis":"x","ops":[
+            {"type":"pixels","pixels":"0 0 纯黑"}
+        ],"flip":true}),
+    ] {
+        let response = process.exchange(
+            id,
+            "tools/call",
+            json!({"name":"draw_batch","arguments":{"ops":[payload]}}),
+        );
+        id += 1;
+        assert!(tool_failed(&response), "{response}");
+        assert!(
+            failure_text(&response).contains("unknown field"),
+            "{}",
+            failure_text(&response)
+        );
+    }
+
+    // Twelve bad steps aggregate to the first ten numbered lines and name the
+    // total; the picture stays as it was.
+    let bad_rect = || json!({"type":"rect","x0":0,"y0":0,"x1":0,"y1":0,"color":"彩虹","fill":true});
+    let flooded = process.exchange(
+        id,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":vec![bad_rect(); 12]}}),
+    );
+    id += 1;
+    assert!(tool_failed(&flooded), "{flooded}");
+    let text = failure_text(&flooded);
+    assert!(text.contains("- 第 10 步（rect）："), "{text}");
+    assert!(!text.contains("- 第 11 步"), "{text}");
+    assert!(
+        text.contains("（共 12 条错误，仅显示前 10 条。）"),
+        "{text}"
+    );
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-compose-2","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(tool_png(&still), kept_png);
+
+    // A fully clipped `symmetry` child warns in the nested wording and the
+    // scope itself stays the stamped family.
+    let warned = process.request(
+        id,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"symmetry","axis":"x","ops":[
+                {"type":"grid","x":200,"y":200,"legend":{"a":"纯黑"},"rows":["a"]}
+            ]}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(
+        text.contains(
+            "- 第 1 步（symmetry）：子操作第 1 步（grid）参数合法，但裁剪后没有格子落入画布，该子操作未写入任何格子。"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "- 第 1 步（symmetry）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。"
+        ),
+        "{text}"
+    );
+}
+
+/// #70 (T7): the documentation closing pass — the `create_canvas` /
+/// `draw_batch` descriptions and the server instructions all document the
+/// complete kept op surface: the eight new primitives and the request-scoped
+/// `sprites` templates, with the `symmetry` scope's axis, half-integer
+/// centers, nesting cap and expanded step counting spelled out next to the
+/// honest 18-op count, and no out-of-scope drawing ability ever promised.
+#[test]
+fn stdio_tool_descriptions_document_the_symmetry_scope_and_every_new_primitive() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    let initialized = process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "closing-doc-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let listed = process.request(2, "tools/list", json!({}));
+
+    for name in ["create_canvas", "draw_batch"] {
+        let description = tool(&listed, name)["description"]
+            .as_str()
+            .unwrap_or_default();
+        // The eight new primitives and the request-scoped templates.
+        for phrase in [
+            "grid",
+            "sprite",
+            "sprites",
+            "polygon",
+            "rounded_rect",
+            "curve",
+            "mirror",
+            "outline",
+            "symmetry",
+        ] {
+            assert!(
+                description.contains(phrase),
+                "{phrase} missing from {name}: {description}"
+            );
+        }
+        // The `symmetry` scope contract: axis, half-integer centers, nesting
+        // cap and expanded step counting.
+        for phrase in [
+            "18 种操作",
+            "axis",
+            "center_x",
+            "center_y",
+            "0.5",
+            "嵌套不超过 2 层",
+            "1024 步",
+            "- 清为空格（不是 H2 白豆）",
+        ] {
+            assert!(
+                description.contains(phrase),
+                "{phrase} missing from {name}: {description}"
+            );
+        }
+    }
+
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in [
+        "grid",
+        "sprite",
+        "sprites",
+        "polygon",
+        "rounded_rect",
+        "curve",
+        "mirror",
+        "outline",
+        "symmetry",
+        "18 种操作",
+        "axis",
+        "center_x",
+        "四向对称",
+        "嵌套不超过 2 层",
+    ] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
+
+    // The spec's out-of-scope abilities are never promised anywhere.
+    let mut copy = instructions.to_string();
+    for name in ["create_canvas", "draw_batch"] {
+        copy.push('\n');
+        copy.push_str(
+            tool(&listed, name)["description"]
+                .as_str()
+                .unwrap_or_default(),
+        );
+    }
+    for out_of_scope in ["gradient", "dither", "渐变", "抖动", "像素文字"] {
+        assert!(
+            !copy.contains(out_of_scope),
+            "{out_of_scope} promised in: {copy}"
+        );
+    }
 }

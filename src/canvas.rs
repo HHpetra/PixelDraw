@@ -937,10 +937,17 @@ impl Canvas {
         if self.symmetry.is_empty() {
             return;
         }
-        for index in 0..self.cells.len() {
-            if next[index] != self.cells[index] {
-                self.capture_write(index, next[index]);
-            }
+        let writes: Vec<(usize, Cell)> = self
+            .cells
+            .iter()
+            .zip(next)
+            .enumerate()
+            .filter_map(|(index, (&current, &updated))| {
+                (updated != current).then_some((index, updated))
+            })
+            .collect();
+        for (index, cell) in writes {
+            self.capture_write(index, cell);
         }
     }
 
