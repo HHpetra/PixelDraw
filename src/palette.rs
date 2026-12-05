@@ -47,8 +47,15 @@ impl PaletteMode {
         }
     }
 
+    /// Display color of the white bead (`H2`).
+    ///
+    /// Kept for tests that compare rendered pixels; the canvas itself reads RGB
+    /// back from the cell's stored palette entry.
+    #[cfg(test)]
     pub fn white_rgb(self) -> [u8; 3] {
-        resolve(self, "H2").expect("H2 exists in all palettes")
+        resolve_color(self, "H2")
+            .map(|color| color.rgb)
+            .expect("H2 exists in all palettes")
     }
 }
 
@@ -246,17 +253,35 @@ pub const COLORS_144: &[Color] = colors![
     "灰红", "M14", 0xC7, 0x73, 0x62;
 ];
 
-/// Resolve a Chinese name or MARD code against the locked palette only.
+/// Resolve a Chinese name or MARD code to its RGB against the locked palette.
+///
+/// Kept for tests: production reads RGB from the stored palette entry of a cell
+/// instead of converting a bead code back to a color.
+#[cfg(test)]
 pub fn resolve(mode: PaletteMode, input: &str) -> Option<[u8; 3]> {
     resolve_color(mode, input).map(|color| color.rgb)
 }
 
 /// Resolve identity as well as RGB; different bead codes may share an RGB value.
+///
+/// Kept for tests: the canvas resolves a color once into a stored cell and reads
+/// its entry back, so production never converts a bead code to a color.
+#[cfg(test)]
 pub fn resolve_color(mode: PaletteMode, input: &str) -> Option<&'static Color> {
+    resolve_index(mode, input).map(|(_, color)| color)
+}
+
+/// Resolve a Chinese name or MARD code to its 0-based palette index and entry.
+///
+/// The index is stable for the palette locked at canvas creation time, so the
+/// canvas can store one compact cell value per grid cell and read the canonical
+/// code and RGB back in O(1).
+pub fn resolve_index(mode: PaletteMode, input: &str) -> Option<(usize, &'static Color)> {
     let input = input.trim();
     mode.colors()
         .iter()
-        .find(|color| color.name == input || color.code.eq_ignore_ascii_case(input))
+        .enumerate()
+        .find(|(_, color)| color.name == input || color.code.eq_ignore_ascii_case(input))
 }
 
 pub fn format_list(mode: PaletteMode) -> String {

@@ -117,21 +117,317 @@ fn column_span(width: i64, max_dx2: i64) -> Option<(i64, i64)> {
     (col_min <= col_max).then_some((col_min, col_max))
 }
 
+/// Inclusive cell rectangle that keeps a rasterizer inside the drawable area.
+///
+/// Bounds are inclusive on both ends; a rectangle with `x0 > x1` or
+/// `y0 > y1` contains no cells. Shapes test rows and column spans against it
+/// before emitting points, so clipped-away cells are never allocated. The
+/// clipped result is exactly the unclipped cells that fall inside the
+/// rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clip {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl Clip {
+    pub const fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+
+    /// True when `(x, y)` lies inside the inclusive rectangle.
+    ///
+    /// The rasterizers clip per row and column span, so this cell-level check
+    /// stays for tests.
+    #[cfg(test)]
+    pub const fn contains(self, x: i32, y: i32) -> bool {
+        self.x0 <= x && x <= self.x1 && self.y0 <= y && y <= self.y1
+    }
+
+    /// Inclusive rows shared with `top..=bottom`.
+    fn rows(self, top: i64, bottom: i64) -> Option<(i64, i64)> {
+        let top = top.max(i64::from(self.y0));
+        let bottom = bottom.min(i64::from(self.y1));
+        (top <= bottom).then_some((top, bottom))
+    }
+
+    /// Inclusive columns shared with `left..=right`.
+    fn cols(self, left: i64, right: i64) -> Option<(i64, i64)> {
+        let left = left.max(i64::from(self.x0));
+        let right = right.min(i64::from(self.x1));
+        (left <= right).then_some((left, right))
+    }
+}
+
+/// Per-row spans of a top-left anchored ellipse, in absolute coordinates.
+struct EllipseRaster {
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    w2: i64,
+    h2: i64,
+}
+
+impl EllipseRaster {
+    fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
+        let width = i64::from(width);
+        let height = i64::from(height);
+        Self {
+            x: i64::from(x),
+            y: i64::from(y),
+            width,
+            height,
+            w2: width * width,
+            h2: height * height,
+        }
+    }
+
+    /// Inclusive absolute rows the ellipse occupies.
+    fn rows(&self) -> (i64, i64) {
+        (self.y, self.y + self.height - 1)
+    }
+
+    /// Inclusive absolute column span of the fill on row `py`.
+    fn span(&self, py: i64) -> Option<(i64, i64)> {
+        let row = py - self.y;
+        if row < 0 || row >= self.height {
+            return None;
+        }
+        let dy = 2 * row + 1 - self.height;
+        let dy2 = dy * dy;
+        debug_assert!(dy2 < self.h2, "row outside the ellipse");
+        let max_dx2 = self.w2 * (self.h2 - dy2) / self.h2;
+        let (col_min, col_max) = column_span(self.width, max_dx2)?;
+        Some((self.x + col_min, self.x + col_max))
+    }
+}
+
+/// Per-row spans of a cell-anchored diamond, in absolute coordinates.
+struct DiamondRaster {
+    cx: i64,
+    cy: i64,
+    rx: i64,
+    ry: i64,
+}
+
+impl DiamondRaster {
+    fn new(cx: i32, cy: i32, rx: i32, ry: i32) -> Self {
+        Self {
+            cx: i64::from(cx),
+            cy: i64::from(cy),
+            rx: i64::from(rx),
+            ry: i64::from(ry),
+        }
+    }
+
+    /// Inclusive absolute rows the diamond occupies.
+    fn rows(&self) -> (i64, i64) {
+        (self.cy - self.ry, self.cy + self.ry)
+    }
+
+    /// Inclusive absolute column span of the fill on row `py`.
+    ///
+    /// `|di|*ry + |dj|*rx <= rx*ry` solved for `di`, so the half-width on a
+    /// row is `rx * (ry - |dj|) / ry` floored. `ry = 0` is the axis row and
+    /// keeps the full width; `rx = 0` collapses every row to column 0.
+    fn span(&self, py: i64) -> Option<(i64, i64)> {
+        let dj = py - self.cy;
+        if dj.abs() > self.ry {
+            return None;
+        }
+        let half_width = if self.ry == 0 {
+            self.rx
+        } else {
+            self.rx * (self.ry - dj.abs()) / self.ry
+        };
+        let (lo, hi) = (self.cx - half_width, self.cx + half_width);
+        (lo <= hi).then_some((lo, hi))
+    }
+}
+
+/// Filled cells of a row-convex shape, row by row.
+///
+/// Only rows and column spans that `clip` keeps are emitted, so a clipped
+/// rasterization allocates cells on the visible rows alone.
+fn fill_spans(
+    fill_rows: (i64, i64),
+    clip: Option<Clip>,
+    span: impl Fn(i64) -> Option<(i64, i64)>,
+) -> Vec<(i32, i32)> {
+    let (first, last) = match clip {
+        Some(clip) => match clip.rows(fill_rows.0, fill_rows.1) {
+            Some(rows) => rows,
+            None => return Vec::new(),
+        },
+        None => fill_rows,
+    };
+    let mut points = Vec::new();
+    for py in first..=last {
+        let Some((lo, hi)) = span(py) else { continue };
+        let (left, right) = match clip {
+            Some(clip) => match clip.cols(lo, hi) {
+                Some(cols) => cols,
+                None => continue,
+            },
+            None => (lo, hi),
+        };
+        let py = i32::try_from(py).expect("row fits i32");
+        for x in left..=right {
+            points.push((i32::try_from(x).expect("column fits i32"), py));
+        }
+    }
+    points
+}
+
+/// 1-cell outline of a row-convex fill, in `O(rows)`.
+///
+/// `span(py)` is the inclusive column span of the mathematical fill on
+/// absolute row `py`, or `None` when that row is empty. A filled cell is on
+/// the outline when it is the row's left or right end, or when its upper or
+/// lower neighbor is missing from the adjacent row's span. Because each row
+/// is one contiguous span, the misses are at most a prefix and a suffix per
+/// neighbor, so a row emits at most six segments — the whole outline costs
+/// `O(rows)` with no materialized fill and no hash set.
+///
+/// Neighbor spans always come from the mathematical fill, never from the
+/// clipped one: a cell at the edge of the clip is still interior when its
+/// neighbor is inside the shape but outside the clip. Only emitted points are
+/// clipped, and each point is emitted once.
+fn outline_spans(
+    fill_rows: (i64, i64),
+    clip: Option<Clip>,
+    span: impl Fn(i64) -> Option<(i64, i64)>,
+) -> Vec<(i32, i32)> {
+    let (first, last) = match clip {
+        Some(clip) => match clip.rows(fill_rows.0, fill_rows.1) {
+            Some(rows) => rows,
+            None => return Vec::new(),
+        },
+        None => fill_rows,
+    };
+    let mut points = Vec::new();
+    let mut segments: Vec<(i64, i64)> = Vec::with_capacity(6);
+    for py in first..=last {
+        let Some(row_span) = span(py) else { continue };
+        let (lo, hi) = row_span;
+        segments.clear();
+        segments.push((lo, lo));
+        segments.push((hi, hi));
+        push_missing_span(&mut segments, row_span, span(py - 1));
+        push_missing_span(&mut segments, row_span, span(py + 1));
+        segments.sort_unstable();
+        // Overlapping and adjacent segments merge, so no cell repeats.
+        let mut merged = 0;
+        for read in 0..segments.len() {
+            if merged > 0 && segments[read].0 <= segments[merged - 1].1.saturating_add(1) {
+                let end = segments[merged - 1].1.max(segments[read].1);
+                segments[merged - 1].1 = end;
+            } else {
+                segments[merged] = segments[read];
+                merged += 1;
+            }
+        }
+        segments.truncate(merged);
+        let (left, right) = match clip {
+            Some(clip) => match clip.cols(lo, hi) {
+                Some(cols) => cols,
+                None => continue,
+            },
+            None => (lo, hi),
+        };
+        let py = i32::try_from(py).expect("row fits i32");
+        for &(start, end) in &segments {
+            for x in start.max(left)..=end.min(right) {
+                points.push((i32::try_from(x).expect("column fits i32"), py));
+            }
+        }
+    }
+    points
+}
+
+/// Add the parts of `span` that `neighbor` does not cover.
+fn push_missing_span(
+    segments: &mut Vec<(i64, i64)>,
+    span: (i64, i64),
+    neighbor: Option<(i64, i64)>,
+) {
+    let (lo, hi) = span;
+    match neighbor {
+        None => segments.push(span),
+        Some((nlo, nhi)) => {
+            let before = nlo.saturating_sub(1);
+            if lo <= before {
+                segments.push((lo, hi.min(before)));
+            }
+            let after = nhi.saturating_add(1);
+            if after <= hi {
+                segments.push((lo.max(after), hi));
+            }
+        }
+    }
+}
+
 /// Filled pixel circle anchored at the top-left `(x, y)` of its bounding box.
 /// `diameter` is the side length in cells and must be >= 1.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
 pub fn circle_fill_points(x: i32, y: i32, diameter: i32) -> Vec<(i32, i32)> {
     ellipse_fill_points(x, y, diameter, diameter)
 }
 
-/// 1-cell outline of [`circle_fill_points`]. Same predicate, so the stroke
-/// stays inside the fill.
+/// `circle_fill_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn circle_fill_points_clipped(x: i32, y: i32, diameter: i32, clip: Clip) -> Vec<(i32, i32)> {
+    ellipse_fill_points_clipped(x, y, diameter, diameter, clip)
+}
+
+/// 1-cell outline of `circle_fill_points`. Same predicate, so the stroke
+/// stays inside the fill. The canvas always clips, so this unclipped form
+/// stays for tests.
+#[cfg(test)]
 pub fn circle_stroke_points(x: i32, y: i32, diameter: i32) -> Vec<(i32, i32)> {
     ellipse_stroke_points(x, y, diameter, diameter)
 }
 
-/// 1-cell outline of [`ellipse_fill_points`].
+/// `circle_stroke_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn circle_stroke_points_clipped(x: i32, y: i32, diameter: i32, clip: Clip) -> Vec<(i32, i32)> {
+    ellipse_stroke_points_clipped(x, y, diameter, diameter, clip)
+}
+
+/// 1-cell outline of `ellipse_fill_points`.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
 pub fn ellipse_stroke_points(x: i32, y: i32, width: i32, height: i32) -> Vec<(i32, i32)> {
-    outline_cells(&ellipse_fill_points(x, y, width, height))
+    ellipse_stroke_points_inner(x, y, width, height, None)
+}
+
+/// `ellipse_stroke_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn ellipse_stroke_points_clipped(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    clip: Clip,
+) -> Vec<(i32, i32)> {
+    ellipse_stroke_points_inner(x, y, width, height, Some(clip))
+}
+
+fn ellipse_stroke_points_inner(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    clip: Option<Clip>,
+) -> Vec<(i32, i32)> {
+    if width < 1 || height < 1 {
+        return Vec::new();
+    }
+    let raster = EllipseRaster::new(x, y, width, height);
+    outline_spans(raster.rows(), clip, |py| raster.span(py))
 }
 
 fn edge(ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32) -> i64 {
@@ -243,29 +539,36 @@ pub fn triangle_fill_points(
 /// `width` with `height` swaps the cells.
 ///
 /// `width` and `height` must be >= 1. Callers clamp values above 512.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
 pub fn ellipse_fill_points(x: i32, y: i32, width: i32, height: i32) -> Vec<(i32, i32)> {
+    ellipse_fill_points_inner(x, y, width, height, None)
+}
+
+/// `ellipse_fill_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn ellipse_fill_points_clipped(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    clip: Clip,
+) -> Vec<(i32, i32)> {
+    ellipse_fill_points_inner(x, y, width, height, Some(clip))
+}
+
+fn ellipse_fill_points_inner(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    clip: Option<Clip>,
+) -> Vec<(i32, i32)> {
     if width < 1 || height < 1 {
         return Vec::new();
     }
-    let width64 = i64::from(width);
-    let height64 = i64::from(height);
-    let w2 = width64 * width64;
-    let h2 = height64 * height64;
-    let mut points = Vec::new();
-    for row in 0..height {
-        let dy = 2 * i64::from(row) + 1 - height64;
-        let dy2 = dy * dy;
-        debug_assert!(dy2 < h2);
-        let max_dx2 = w2 * (h2 - dy2) / h2;
-        let Some((col_min, col_max)) = column_span(width64, max_dx2) else {
-            continue;
-        };
-        let py = y + row;
-        for col in col_min..=col_max {
-            points.push((x + i32::try_from(col).expect("column fits i32"), py));
-        }
-    }
-    points
+    let raster = EllipseRaster::new(x, y, width, height);
+    fill_spans(raster.rows(), clip, |py| raster.span(py))
 }
 
 /// Filled pixel diamond centered on cell `(cx, cy)`.
@@ -277,46 +580,136 @@ pub fn ellipse_fill_points(x: i32, y: i32, width: i32, height: i32) -> Vec<(i32,
 /// rule. `rx = 0` is a vertical bar, `ry = 0` is a horizontal bar, and both
 /// 0 is the center cell — the same inequality, with no special case.
 /// Callers clamp half-axes above 255.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
 pub fn diamond_fill_points(cx: i32, cy: i32, rx: i32, ry: i32) -> Vec<(i32, i32)> {
-    let rx64 = i64::from(rx);
-    let ry64 = i64::from(ry);
-    let limit = rx64 * ry64;
-    let mut points = Vec::new();
-    for dj in -ry..=ry {
-        let abs_dj = i64::from(dj.abs());
-        let py = cy + dj;
-        for di in -rx..=rx {
-            let abs_di = i64::from(di.abs());
-            if abs_di * ry64 + abs_dj * rx64 <= limit {
-                points.push((cx + di, py));
-            }
-        }
-    }
-    points
+    diamond_fill_points_inner(cx, cy, rx, ry, None)
 }
 
-/// 1-cell outline of [`diamond_fill_points`]. Same predicate as circle and
+/// `diamond_fill_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn diamond_fill_points_clipped(
+    cx: i32,
+    cy: i32,
+    rx: i32,
+    ry: i32,
+    clip: Clip,
+) -> Vec<(i32, i32)> {
+    diamond_fill_points_inner(cx, cy, rx, ry, Some(clip))
+}
+
+fn diamond_fill_points_inner(
+    cx: i32,
+    cy: i32,
+    rx: i32,
+    ry: i32,
+    clip: Option<Clip>,
+) -> Vec<(i32, i32)> {
+    let raster = DiamondRaster::new(cx, cy, rx, ry);
+    fill_spans(raster.rows(), clip, |py| raster.span(py))
+}
+
+/// 1-cell outline of `diamond_fill_points`. Same predicate as circle and
 /// ellipse strokes: a filled cell with a 4-neighbor outside the fill.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
 pub fn diamond_stroke_points(cx: i32, cy: i32, rx: i32, ry: i32) -> Vec<(i32, i32)> {
-    outline_cells(&diamond_fill_points(cx, cy, rx, ry))
+    diamond_stroke_points_inner(cx, cy, rx, ry, None)
+}
+
+/// `diamond_stroke_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn diamond_stroke_points_clipped(
+    cx: i32,
+    cy: i32,
+    rx: i32,
+    ry: i32,
+    clip: Clip,
+) -> Vec<(i32, i32)> {
+    diamond_stroke_points_inner(cx, cy, rx, ry, Some(clip))
+}
+
+fn diamond_stroke_points_inner(
+    cx: i32,
+    cy: i32,
+    rx: i32,
+    ry: i32,
+    clip: Option<Clip>,
+) -> Vec<(i32, i32)> {
+    let raster = DiamondRaster::new(cx, cy, rx, ry);
+    outline_spans(raster.rows(), clip, |py| raster.span(py))
+}
+
+/// Manhattan distance between two integer points, in a width that cannot
+/// overflow when the endpoints sit at opposite `i32` extremes.
+fn manhattan(a: (i32, i32), b: (i32, i32)) -> i64 {
+    (i64::from(b.0) - i64::from(a.0)).abs() + (i64::from(b.1) - i64::from(a.1)).abs()
 }
 
 /// Connect sampled curve positions with Bresenham lines so short segments stay gap-free.
+///
+/// Consecutive samples that round to the same cell collapse, and each
+/// connection skips its first point because the previous connection (or the
+/// very first sample) already emitted it. The result therefore has no
+/// consecutive duplicate coordinates while keeping the first and last samples
+/// (the curve endpoints) and an 8-connected, gap-free path.
 fn chain_samples(samples: &[(f64, f64)]) -> Vec<(i32, i32)> {
     let mut points = Vec::new();
-    if samples.is_empty() {
+    let Some(&(fx, fy)) = samples.first() else {
         return points;
-    }
-    let mut prev = (samples[0].0.round() as i32, samples[0].1.round() as i32);
+    };
+    let mut prev = (fx.round() as i32, fy.round() as i32);
     points.push(prev);
     for &(fx, fy) in &samples[1..] {
         let next = (fx.round() as i32, fy.round() as i32);
         if next != prev {
-            points.extend(line_points(prev.0, prev.1, next.0, next.1));
+            points.extend(
+                line_points(prev.0, prev.1, next.0, next.1)
+                    .into_iter()
+                    .skip(1),
+            );
             prev = next;
         }
     }
     points
+}
+
+/// Sampling steps for a quadratic Bezier over the symmetric control polygon.
+///
+/// The span is `|c - p0| + |p1 - c|` (Manhattan), so reversing the path swaps
+/// the two legs and yields exactly the same count and cell trajectory.
+fn quadratic_bezier_steps(p0: (i32, i32), c: (i32, i32), p1: (i32, i32)) -> usize {
+    let span = manhattan(p0, c) + manhattan(c, p1);
+    (span * 4).clamp(8, 4096) as usize
+}
+
+/// Sampling steps for a cubic Bezier over the control polygon
+/// `p0 -> c1 -> c2 -> p1`.
+///
+/// The span is `|c1 - p0| + |c2 - c1| + |p1 - c2|` (Manhattan); reversing the
+/// path (`p1, c2, c1, p0`) walks the same three legs in the opposite order, so
+/// the count is direction independent.
+fn cubic_bezier_steps(p0: (i32, i32), c1: (i32, i32), c2: (i32, i32), p1: (i32, i32)) -> usize {
+    let span = manhattan(p0, c1) + manhattan(c1, c2) + manhattan(c2, p1);
+    (span * 4).clamp(8, 4096) as usize
+}
+
+/// Sampling steps for one uniform Catmull-Rom segment `p1 -> p2`.
+///
+/// The chord `p1..p2` alone is blind to the tangents, so two coincident
+/// waypoints with distant neighbors used to collapse to the floor. Uniform
+/// Catmull-Rom has half-tangents `(p2 - p0) / 2` at `p1` and `(p3 - p1) / 2` at
+/// `p2`; adding their two Manhattan lengths keeps the segment smooth, while the
+/// 512 cap bounds what one segment may allocate.
+fn catmull_rom_segment_steps(
+    p0: (i32, i32),
+    p1: (i32, i32),
+    p2: (i32, i32),
+    p3: (i32, i32),
+) -> usize {
+    let chord = manhattan(p1, p2);
+    let tangents = (manhattan(p0, p2) + manhattan(p1, p3)) / 2;
+    ((chord + tangents) * 4).clamp(4, 512) as usize
 }
 
 /// Quadratic Bezier (P0, control, P1). Always includes both endpoints.
@@ -328,11 +721,10 @@ pub fn quadratic_bezier_points(
     x1: i32,
     y1: i32,
 ) -> Vec<(i32, i32)> {
+    let steps = quadratic_bezier_steps((x0, y0), (cx, cy), (x1, y1));
     let (x0, y0, cx, cy, x1, y1) = (
         x0 as f64, y0 as f64, cx as f64, cy as f64, x1 as f64, y1 as f64,
     );
-    let span = ((x1 - x0).abs() + (y1 - y0).abs() + (cx - x0).abs() + (cy - y0).abs()) as i32;
-    let steps = (span * 4).clamp(8, 4096) as usize;
     let mut samples = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         let t = i as f64 / steps as f64;
@@ -351,6 +743,7 @@ pub fn cubic_bezier_points(
     c2: (i32, i32),
     p1: (i32, i32),
 ) -> Vec<(i32, i32)> {
+    let steps = cubic_bezier_steps(p0, c1, c2, p1);
     let (x0, y0, cx1, cy1, cx2, cy2, x1, y1) = (
         p0.0 as f64,
         p0.1 as f64,
@@ -361,13 +754,6 @@ pub fn cubic_bezier_points(
         p1.0 as f64,
         p1.1 as f64,
     );
-    let span = (x1 - x0).abs()
-        + (y1 - y0).abs()
-        + (cx1 - x0).abs()
-        + (cy1 - y0).abs()
-        + (cx2 - x0).abs()
-        + (cy2 - y0).abs();
-    let steps = (span as i32 * 4).clamp(8, 4096) as usize;
     let mut samples = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         let t = i as f64 / steps as f64;
@@ -399,8 +785,7 @@ pub fn catmull_rom_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
                 let (x1, y1) = (p1.0 as f64, p1.1 as f64);
                 let (x2, y2) = (p2.0 as f64, p2.1 as f64);
                 let (x3, y3) = (p3.0 as f64, p3.1 as f64);
-                let span = ((x2 - x1).abs() + (y2 - y1).abs()) as i32;
-                let steps = (span * 4).clamp(4, 512) as usize;
+                let steps = catmull_rom_segment_steps(p0, p1, p2, p3);
                 for step in 0..steps {
                     let t = step as f64 / steps as f64;
                     let t2 = t * t;
@@ -439,6 +824,18 @@ mod tests {
 
     fn unique(points: &[(i32, i32)]) -> HashSet<(i32, i32)> {
         points.iter().copied().collect()
+    }
+
+    /// Cells covered by exactly one of the two trajectories.
+    ///
+    /// Reversing a Bezier is the same curve walked backward, but the
+    /// floating-point terms are summed in the opposite order, so a sample
+    /// sitting exactly on a half-cell can round differently. The two rasters
+    /// may therefore differ by a cell or two even when sampling is symmetric.
+    fn cell_difference(a: &[(i32, i32)], b: &[(i32, i32)]) -> usize {
+        let a = unique(a);
+        let b = unique(b);
+        a.symmetric_difference(&b).count()
     }
 
     /// Cells whose centers lie inside the top-left-anchored ellipse.
@@ -1287,6 +1684,301 @@ mod tests {
         }
     }
 
+    // --- Row-convex outlines and canvas clipping ---
+
+    /// Every cell with at least one 4-neighbor outside the fill.
+    ///
+    /// Independent of the row-span outline: it only looks at the filled cell
+    /// set, which the cell-center oracles above already validate.
+    fn outline_oracle(fill: &HashSet<(i32, i32)>) -> HashSet<(i32, i32)> {
+        fill.iter()
+            .copied()
+            .filter(|&(x, y)| {
+                !fill.contains(&(x + 1, y))
+                    || !fill.contains(&(x - 1, y))
+                    || !fill.contains(&(x, y + 1))
+                    || !fill.contains(&(x, y - 1))
+            })
+            .collect()
+    }
+
+    fn inside_clip(cells: &HashSet<(i32, i32)>, clip: Clip) -> HashSet<(i32, i32)> {
+        cells
+            .iter()
+            .copied()
+            .filter(|&(x, y)| clip.contains(x, y))
+            .collect()
+    }
+
+    #[test]
+    fn row_convex_circle_strokes_match_the_four_neighbor_oracle() {
+        for diameter in 1..=64 {
+            let fill = unique(&circle_fill_points(1, 2, diameter));
+            let stroke = unique(&circle_stroke_points(1, 2, diameter));
+            assert_eq!(
+                stroke,
+                outline_oracle(&fill),
+                "circle d={diameter} drifted from the 4-neighbor outline"
+            );
+        }
+        // Large outlines must stay exact too, not just small ones.
+        for diameter in [65, 127, 128, 255, 256, 511, 512] {
+            let fill = unique(&circle_fill_points(0, 0, diameter));
+            let stroke = unique(&circle_stroke_points(0, 0, diameter));
+            assert_eq!(
+                stroke,
+                outline_oracle(&fill),
+                "circle d={diameter} drifted from the 4-neighbor outline"
+            );
+            assert!(
+                stroke.len() * 8 < fill.len(),
+                "d={diameter} stroke looks filled"
+            );
+        }
+        // Chain the cell-center oracle straight into the outline definition.
+        for diameter in [1, 2, 3, 8, 9, 16, 17, 31, 32, 33, 64, 127, 128] {
+            let oracle = oracle_ellipse(0, 0, diameter, diameter);
+            assert_eq!(
+                unique(&circle_stroke_points(0, 0, diameter)),
+                outline_oracle(&oracle),
+                "oracle circle d={diameter}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_convex_ellipse_strokes_match_the_four_neighbor_oracle() {
+        for width in 1..=24 {
+            for height in 1..=24 {
+                let fill = unique(&ellipse_fill_points(-2, 3, width, height));
+                let stroke = unique(&ellipse_stroke_points(-2, 3, width, height));
+                assert_eq!(
+                    stroke,
+                    outline_oracle(&fill),
+                    "{width}x{height} drifted from the 4-neighbor outline"
+                );
+            }
+        }
+        for &(x, y, width, height) in &[
+            (0, 0, 512, 512),
+            (0, 0, 512, 3),
+            (0, 0, 3, 512),
+            (4, 6, 255, 257),
+            (0, 0, 256, 255),
+            (-5, -3, 31, 32),
+            (1, 2, 2, 2),
+            (0, 0, 1, 512),
+            (0, 0, 512, 1),
+        ] {
+            let fill = unique(&ellipse_fill_points(x, y, width, height));
+            let stroke = unique(&ellipse_stroke_points(x, y, width, height));
+            assert_eq!(
+                stroke,
+                outline_oracle(&fill),
+                "ellipse {width}x{height} at ({x},{y})"
+            );
+            // Swapping width and height transposes the outline as well.
+            let turned_fill = unique(&ellipse_fill_points(x, y, height, width));
+            let turned_stroke = unique(&ellipse_stroke_points(x, y, height, width));
+            assert_eq!(
+                turned_stroke,
+                outline_oracle(&turned_fill),
+                "turned ellipse {width}x{height} at ({x},{y})"
+            );
+        }
+        // Chain the cell-center oracle straight into the outline definition.
+        for &(width, height) in &[
+            (1, 8),
+            (8, 1),
+            (2, 2),
+            (3, 12),
+            (12, 3),
+            (9, 16),
+            (16, 9),
+            (7, 4),
+            (4, 12),
+            (31, 2),
+            (2, 31),
+        ] {
+            let oracle = oracle_ellipse(0, 0, width, height);
+            assert_eq!(
+                unique(&ellipse_stroke_points(0, 0, width, height)),
+                outline_oracle(&oracle),
+                "oracle ellipse {width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_convex_diamond_strokes_match_the_four_neighbor_oracle() {
+        for rx in 0..=20 {
+            for ry in 0..=20 {
+                let fill = unique(&diamond_fill_points(2, 3, rx, ry));
+                let stroke = unique(&diamond_stroke_points(2, 3, rx, ry));
+                assert_eq!(
+                    stroke,
+                    outline_oracle(&fill),
+                    "rx={rx} ry={ry} drifted from the 4-neighbor outline"
+                );
+            }
+        }
+        for &(cx, cy, rx, ry) in &[
+            (0, 0, 255, 255),
+            (0, 0, 255, 0),
+            (0, 0, 0, 255),
+            (1, 2, 255, 1),
+            (3, 3, 128, 64),
+            (0, 0, 64, 128),
+            (5, 7, 0, 0),
+            (-3, 2, 31, 17),
+        ] {
+            let fill = unique(&diamond_fill_points(cx, cy, rx, ry));
+            let stroke = unique(&diamond_stroke_points(cx, cy, rx, ry));
+            assert_eq!(
+                stroke,
+                outline_oracle(&fill),
+                "diamond ({cx},{cy}) rx={rx} ry={ry}"
+            );
+        }
+        // Chain the cell-center oracle straight into the outline definition.
+        for &(rx, ry) in &[
+            (0, 0),
+            (0, 255),
+            (255, 0),
+            (1, 1),
+            (2, 7),
+            (17, 11),
+            (255, 1),
+            (64, 128),
+        ] {
+            let oracle = oracle_diamond(0, 0, rx, ry);
+            assert_eq!(
+                unique(&diamond_stroke_points(0, 0, rx, ry)),
+                outline_oracle(&oracle),
+                "oracle diamond rx={rx} ry={ry}"
+            );
+        }
+    }
+
+    #[test]
+    fn clipped_generators_equal_the_unclipped_cells_inside_the_clip() {
+        let clips = [
+            Clip::new(0, 0, 7, 7),
+            Clip::new(2, 3, 9, 11),
+            Clip::new(-4, -5, 3, 2),
+            Clip::new(-100, -100, 100, 100),
+            // Reversed and disjoint rectangles contain no cells.
+            Clip::new(6, 6, 5, 5),
+            Clip::new(1000, 1000, 1007, 1007),
+        ];
+        let ellipses = [
+            (0, 0, 9, 9),
+            (0, 0, 16, 10),
+            (3, 4, 7, 4),
+            (-2, -3, 31, 32),
+            (0, 0, 512, 512),
+            (0, 0, 512, 3),
+            (0, 0, 3, 512),
+            (5, 1, 1, 1),
+        ];
+        for &(x, y, width, height) in &ellipses {
+            let fill = unique(&ellipse_fill_points(x, y, width, height));
+            let stroke = unique(&ellipse_stroke_points(x, y, width, height));
+            let circle_fill = unique(&circle_fill_points(x, y, width));
+            let circle_stroke = unique(&circle_stroke_points(x, y, width));
+            for clip in clips {
+                assert_eq!(
+                    unique(&ellipse_fill_points_clipped(x, y, width, height, clip)),
+                    inside_clip(&fill, clip),
+                    "fill {width}x{height} at ({x},{y}) clip {clip:?}"
+                );
+                assert_eq!(
+                    unique(&ellipse_stroke_points_clipped(x, y, width, height, clip)),
+                    inside_clip(&stroke, clip),
+                    "stroke {width}x{height} at ({x},{y}) clip {clip:?}"
+                );
+                // The circle helpers are the square special case.
+                assert_eq!(
+                    unique(&circle_fill_points_clipped(x, y, width, clip)),
+                    inside_clip(&circle_fill, clip),
+                    "circle fill d={width} at ({x},{y}) clip {clip:?}"
+                );
+                assert_eq!(
+                    unique(&circle_stroke_points_clipped(x, y, width, clip)),
+                    inside_clip(&circle_stroke, clip),
+                    "circle stroke d={width} at ({x},{y}) clip {clip:?}"
+                );
+            }
+        }
+        for &(cx, cy, rx, ry) in &[
+            (2, 3, 0, 0),
+            (2, 3, 0, 9),
+            (2, 3, 9, 0),
+            (2, 3, 17, 11),
+            (0, 0, 255, 255),
+            (-6, 4, 31, 17),
+        ] {
+            let fill = unique(&diamond_fill_points(cx, cy, rx, ry));
+            let stroke = unique(&diamond_stroke_points(cx, cy, rx, ry));
+            for clip in clips {
+                assert_eq!(
+                    unique(&diamond_fill_points_clipped(cx, cy, rx, ry, clip)),
+                    inside_clip(&fill, clip),
+                    "diamond fill ({cx},{cy}) {rx},{ry} clip {clip:?}"
+                );
+                assert_eq!(
+                    unique(&diamond_stroke_points_clipped(cx, cy, rx, ry, clip)),
+                    inside_clip(&stroke, clip),
+                    "diamond stroke ({cx},{cy}) {rx},{ry} clip {clip:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_large_shapes_allocate_only_visible_cells() {
+        // The unclipped outline is O(perimeter), never O(area).
+        assert!(circle_stroke_points(0, 0, 512).len() < 8 * 512);
+        assert!(circle_fill_points(0, 0, 512).len() > 8 * 512);
+
+        let visible = Clip::new(0, 0, 7, 7);
+        // A 512 disk whose left rim crosses the visible rows: only the clipped
+        // pieces of 8 rows are generated, at most six segments per row.
+        let rim = ellipse_stroke_points_clipped(0, -252, 512, 512, visible);
+        assert!(!rim.is_empty(), "fixture should show part of the rim");
+        assert!(
+            rim.len() <= 6 * 8,
+            "clipped stroke kept {} points",
+            rim.len()
+        );
+
+        // A disk covering the clip yields exactly the visible cells.
+        assert_eq!(
+            ellipse_fill_points_clipped(-256, -256, 512, 512, visible).len(),
+            8 * 8
+        );
+        // A disk entirely outside the clip allocates nothing.
+        assert!(ellipse_fill_points_clipped(0, 0, 512, 512, visible).is_empty());
+        assert!(ellipse_stroke_points_clipped(0, 0, 512, 512, visible).is_empty());
+
+        // Same bounds for a maximal diamond.
+        assert_eq!(
+            diamond_fill_points_clipped(0, 0, 255, 255, visible).len(),
+            8 * 8
+        );
+        let tip = Clip::new(248, 0, 255, 7);
+        let edge = diamond_stroke_points_clipped(0, 0, 255, 255, tip);
+        assert!(
+            !edge.is_empty(),
+            "fixture should show part of the diamond edge"
+        );
+        assert!(
+            edge.len() <= 6 * 8,
+            "clipped diamond stroke kept {} points",
+            edge.len()
+        );
+    }
+
     #[test]
     fn curves_stay_gap_free_from_start_to_end() {
         let quad = quadratic_bezier_points(0, 12, 8, 0, 16, 12);
@@ -1307,5 +1999,121 @@ mod tests {
         assert!(unique(&quad).len() * 2 < area);
         assert!(unique(&cubic).len() * 2 < area);
         assert!(unique(&spline).len() * 2 < area);
+    }
+
+    // --- Curve sampling: symmetric step counts and tangent-aware splines ---
+
+    #[test]
+    fn bezier_step_estimates_do_not_depend_on_path_direction() {
+        let quadratics = [
+            (0, 0, 8, 0, 8, 8),
+            (0, 12, 8, 0, 16, 12),
+            (2, 9, 14, 3, 5, 17),
+            (-3, 4, 7, -2, 11, 6),
+        ];
+        for &(x0, y0, cx, cy, x1, y1) in &quadratics {
+            let forward = quadratic_bezier_steps((x0, y0), (cx, cy), (x1, y1));
+            let reversed = quadratic_bezier_steps((x1, y1), (cx, cy), (x0, y0));
+            assert_eq!(
+                forward, reversed,
+                "quadratic steps differ for ({x0},{y0}) ({cx},{cy}) ({x1},{y1})"
+            );
+            let a = quadratic_bezier_points(x0, y0, cx, cy, x1, y1);
+            let b = quadratic_bezier_points(x1, y1, cx, cy, x0, y0);
+            assert!(
+                a.len().abs_diff(b.len()) <= 2,
+                "quadratic sample count {} vs {} for ({x0},{y0}) ({cx},{cy}) ({x1},{y1})",
+                a.len(),
+                b.len()
+            );
+            let diff = cell_difference(&a, &b);
+            assert!(
+                diff <= 2,
+                "quadratic trajectories differ by {diff} cells for \
+                 ({x0},{y0}) ({cx},{cy}) ({x1},{y1})"
+            );
+        }
+
+        let cubics = [
+            ((0, 8), (0, 0), (8, 0), (8, 8)),
+            ((1, 14), (3, 2), (13, 2), (15, 14)),
+            ((-2, 5), (4, -3), (10, 13), (16, 4)),
+        ];
+        for &(p0, c1, c2, p1) in &cubics {
+            let forward = cubic_bezier_steps(p0, c1, c2, p1);
+            let reversed = cubic_bezier_steps(p1, c2, c1, p0);
+            assert_eq!(
+                forward, reversed,
+                "cubic steps differ for {p0:?} {c1:?} {c2:?} {p1:?}"
+            );
+            let a = cubic_bezier_points(p0, c1, c2, p1);
+            let b = cubic_bezier_points(p1, c2, c1, p0);
+            assert!(
+                a.len().abs_diff(b.len()) <= 2,
+                "cubic sample count {} vs {} for {p0:?} {p1:?}",
+                a.len(),
+                b.len()
+            );
+            let diff = cell_difference(&a, &b);
+            assert!(
+                diff <= 2,
+                "cubic trajectories differ by {diff} cells for {p0:?} {c1:?} {c2:?} {p1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn catmull_rom_keeps_sampling_when_adjacent_waypoints_coincide() {
+        // p1 == p2, while both neighbors are far away: the old chord-only
+        // span collapsed this segment to the 4-step floor.
+        let waypoints = [(0, 16), (16, 0), (16, 0), (32, 16)];
+        let steps =
+            catmull_rom_segment_steps(waypoints[0], waypoints[1], waypoints[2], waypoints[3]);
+        assert!(steps >= 16, "coincident segment collapsed to {steps} steps");
+        let path = catmull_rom_points(&waypoints);
+        assert!(path.len() >= 16, "collapsed to {} samples", path.len());
+        assert!(is_8_connected_path(&path), "coincident segment has gaps");
+        for waypoint in waypoints {
+            assert!(path.contains(&waypoint), "missing waypoint {waypoint:?}");
+        }
+        // The segment must bow off its (degenerate) chord instead of
+        // collapsing onto the coincident endpoint.
+        assert!(
+            path.iter().any(|&(x, y)| (x - 16).abs() <= 2 && y < -1),
+            "coincident segment stayed on the chord: {path:?}"
+        );
+
+        // Nearly coincident waypoints: still far more than the 4-step floor.
+        let nearly = [(0, 16), (16, 0), (17, 0), (32, 16)];
+        let steps = catmull_rom_segment_steps(nearly[0], nearly[1], nearly[2], nearly[3]);
+        assert!(steps >= 16, "nearly coincident segment has {steps} steps");
+        let path = catmull_rom_points(&nearly);
+        assert!(path.len() >= 16);
+        assert!(is_8_connected_path(&path));
+        for waypoint in nearly {
+            assert!(path.contains(&waypoint), "missing waypoint {waypoint:?}");
+        }
+
+        // The per-segment cap still bounds the allocation.
+        assert!(catmull_rom_segment_steps((0, 100_000), (0, 0), (1, 0), (100_000, 100_000)) <= 512);
+    }
+
+    #[test]
+    fn curve_samples_never_repeat_a_consecutive_cell() {
+        let curves = [
+            quadratic_bezier_points(0, 12, 8, 0, 16, 12),
+            cubic_bezier_points((0, 16), (0, 0), (16, 0), (16, 16)),
+            catmull_rom_points(&[(0, 16), (4, 0), (12, 16), (16, 4)]),
+            catmull_rom_points(&[(2, 2), (2, 2), (10, 10), (10, 10), (18, 2)]),
+            catmull_rom_points(&[(0, 0), (0, 0), (8, 8)]),
+        ];
+        for curve in curves {
+            assert!(!curve.is_empty());
+            assert!(is_8_connected_path(&curve), "gap in {curve:?}");
+            assert!(
+                curve.windows(2).all(|w| w[0] != w[1]),
+                "consecutive duplicate cell in {curve:?}"
+            );
+        }
     }
 }
