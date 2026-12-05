@@ -1252,4 +1252,48 @@ mod tests {
         let err = encode_bfp(9, 1, &nine_packs, None).unwrap_err();
         assert!(err.contains("8 个色卡包"), "{err}");
     }
+
+    /// #79 (T2)：验收矩阵里的画布形状逐格往返一致——全空格、单色铺满、
+    /// `128×128` 满画布（含棋盘格抖动与连续色块）。
+    #[test]
+    fn round_trips_cover_empty_single_color_and_full_128_canvases() {
+        let single = BeadId {
+            pack_id: 1,
+            color_idx: 185,
+        };
+        let other = BeadId {
+            pack_id: 1,
+            color_idx: 7,
+        };
+
+        let empty: Vec<BeadId> = vec![BeadId::EMPTY; 128 * 128];
+        let filled: Vec<BeadId> = vec![single; 128 * 128];
+        // 128×128 满画布：连续色块（上半同一色 → RLE）+ 棋盘格（下半抖动）。
+        let mut mixed: Vec<BeadId> = vec![single; 128 * 128];
+        for y in 64..128 {
+            for x in 0..128 {
+                mixed[y * 128 + x] = if (x + y) % 2 == 0 { single } else { other };
+            }
+        }
+        let checker: Vec<BeadId> = (0..128 * 128)
+            .map(|index| {
+                let (x, y) = (index % 128, index / 128);
+                if (x + y) % 2 == 0 { single } else { other }
+            })
+            .collect();
+
+        for (name, cells) in [
+            ("全空格 128×128", empty),
+            ("单色铺满 128×128", filled),
+            ("连续色块 + 棋盘格 128×128", mixed),
+            ("棋盘格 128×128", checker),
+        ] {
+            let bytes = encode_bfp(128, 128, &cells, None).unwrap();
+            let decoded = decode_bfp(&bytes).unwrap();
+            assert_eq!(
+                decoded.cells, cells,
+                "{name}：解码矩阵必须与编码前逐格一致"
+            );
+        }
+    }
 }
