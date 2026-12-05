@@ -2900,6 +2900,24 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     let steps = &tool(&listed, "undo")["inputSchema"]["properties"]["steps"];
     assert_eq!(steps["minimum"], 1, "{steps}");
 
+    // #62 (T7): `save_image` publishes `return_preview` as the machine-readable
+    // enum `pixel` / `all` / `none` with the machine-readable `pixel` default
+    // and a Chinese field description, and the strict field set survives.
+    let save = &tool(&listed, "save_image")["inputSchema"];
+    let return_preview = &save["properties"]["return_preview"];
+    assert_eq!(return_preview["type"], "string", "{return_preview}");
+    assert_eq!(
+        return_preview["enum"],
+        json!(["pixel", "all", "none"]),
+        "{return_preview}"
+    );
+    assert_eq!(return_preview["default"], "pixel", "{return_preview}");
+    assert!(
+        has_chinese(return_preview["description"].as_str().unwrap_or_default()),
+        "{return_preview}"
+    );
+    assert_eq!(save["additionalProperties"], false, "{save}");
+
     // #48 / #60 (T5): `replace_color` publishes the two mutually exclusive
     // forms as optional fields — `from` / `to` (nullable color strings) and a
     // non-empty `map` — plus the four optional region coordinates, and strict

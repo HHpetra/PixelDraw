@@ -570,7 +570,10 @@ pub(crate) struct SaveImageRequest {
     pub(crate) output: ExportOutput,
     /// 回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG；all 附带本次 output 导出的全部 PNG；none 只返回保存路径与统计文本，不附带任何 PNG。output 为 pattern 或 both 时，pixel 也不回传拼豆图纸。
     #[serde(default)]
-    #[schemars(with = "String")]
+    #[schemars(
+        with = "String",
+        extend("enum" = ["pixel", "all", "none"], "default" = "pixel")
+    )]
     pub(crate) return_preview: Option<ReturnPreview>,
 }
 
@@ -1900,6 +1903,46 @@ mod tests {
                 serde_json::from_str::<DrawBatchRequest>(json).is_err(),
                 "{json}"
             );
+        }
+    }
+
+    /// #62 (T7): `save_image` publishes the optional `return_preview` — `pixel`
+    /// (the default), `all` and `none` — as a machine-readable enum with a
+    /// machine-readable `pixel` default and a Chinese field description, and
+    /// the request body stays strict: an unknown value or an unknown field
+    /// rejects the whole request.
+    #[test]
+    fn save_image_declares_the_return_preview_enum_and_pixel_default() {
+        let save = serde_json::to_value(schemars::schema_for!(SaveImageRequest)).unwrap();
+        let return_preview = &save["properties"]["return_preview"];
+        assert_eq!(return_preview["type"], "string", "{return_preview}");
+        assert_eq!(
+            return_preview["enum"],
+            serde_json::json!(["pixel", "all", "none"]),
+            "{return_preview}"
+        );
+        assert_eq!(return_preview["default"], "pixel", "{return_preview}");
+        let description = return_preview["description"].as_str().unwrap_or_default();
+        for phrase in ["默认", "8 倍像素画", "不附带任何 PNG"] {
+            assert!(description.contains(phrase), "{phrase}: {description}");
+        }
+        assert_eq!(save["additionalProperties"], false, "{save}");
+
+        let plain: SaveImageRequest = serde_json::from_str("{}").unwrap();
+        assert!(plain.return_preview.is_none());
+        let pixel: SaveImageRequest =
+            serde_json::from_str(r#"{"return_preview":"pixel"}"#).unwrap();
+        assert!(matches!(pixel.return_preview, Some(ReturnPreview::Pixel)));
+        let all: SaveImageRequest = serde_json::from_str(r#"{"return_preview":"all"}"#).unwrap();
+        assert!(matches!(all.return_preview, Some(ReturnPreview::All)));
+        let none: SaveImageRequest = serde_json::from_str(r#"{"return_preview":"none"}"#).unwrap();
+        assert!(matches!(none.return_preview, Some(ReturnPreview::None)));
+        for json in [
+            r#"{"return_preview":"png"}"#,
+            r#"{"return_preview":"all","returnpreview":"all"}"#,
+            r#"{"return_preview":"all","preview":"pixel"}"#,
+        ] {
+            assert!(serde_json::from_str::<SaveImageRequest>(json).is_err(), "{json}");
         }
     }
 }
