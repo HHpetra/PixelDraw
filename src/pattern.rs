@@ -63,7 +63,7 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
     let grid_w = frame.width();
     let grid_h = frame.height();
     let used: Vec<_> = frame
-        .mode()
+        .pack()
         .colors()
         .iter()
         .filter(|color| counts.contains_key(color.code))
@@ -350,7 +350,7 @@ impl HeaderSpec {
             "尺寸 {}\u{00D7}{} / 色板 MARD {}",
             frame.width(),
             frame.height(),
-            frame.mode().as_str()
+            frame.pack().name.trim_start_matches("mard-")
         );
         let part_b = format!(
             "总颜色数 {} / 总拼豆数 {}",
@@ -582,7 +582,7 @@ struct SheetPlan {
 
 fn plan_sheet(frame: &CanvasFrame, counts: &BTreeMap<&'static str, usize>) -> SheetPlan {
     let used_count = frame
-        .mode()
+        .pack()
         .colors()
         .iter()
         .filter(|color| counts.contains_key(color.code))
@@ -1119,7 +1119,7 @@ mod tests {
     use super::*;
     use crate::{
         canvas::{BrushSize, Canvas, PixelUpdate},
-        palette::PaletteMode,
+        palette::{self},
         pixel_font,
     };
 
@@ -1144,14 +1144,14 @@ mod tests {
 
     #[test]
     fn shape_codes_drive_chart_counts_not_just_rgb() {
-        let mut white = Canvas::new(8, 8, PaletteMode::Colors221).unwrap();
+        let mut white = Canvas::new(8, 8, palette::mard_221()).unwrap();
         white.paint_line(0, 0, 7, 0, "F5", BrushSize::One).unwrap();
         assert_eq!(
             counts(&white.frame()),
             BTreeMap::from([("F5", 8), ("H2", 56)])
         );
 
-        let mut empty = Canvas::new_empty(8, 8, PaletteMode::Colors221).unwrap();
+        let mut empty = Canvas::new_empty(8, 8, palette::mard_221()).unwrap();
         empty.paint_line(0, 0, 7, 0, "F5", BrushSize::One).unwrap();
         assert_eq!(counts(&empty.frame()), BTreeMap::from([("F5", 8)]));
 
@@ -1164,7 +1164,7 @@ mod tests {
 
     #[test]
     fn chart_counts_final_beads_and_leaves_empty_cells_unlabelled() {
-        let mut c = Canvas::new_empty(3, 1, PaletteMode::Colors221).unwrap();
+        let mut c = Canvas::new_empty(3, 1, palette::mard_221()).unwrap();
         c.paint(
             &[
                 PixelUpdate {
@@ -1209,7 +1209,7 @@ mod tests {
 
     #[test]
     fn index_legend_and_counting_lines_follow_the_sheet_layout() {
-        let mut c = Canvas::new_empty(3, 1, PaletteMode::Colors221).unwrap();
+        let mut c = Canvas::new_empty(3, 1, palette::mard_221()).unwrap();
         c.paint(
             &[
                 PixelUpdate {
@@ -1240,9 +1240,7 @@ mod tests {
         let legend_top = origin_y + (1 + 2) * cell + pad;
         assert_eq!(
             im.get_pixel(pad + 4, legend_top + 4).0,
-            crate::palette::resolve_color(PaletteMode::Colors221, "H2")
-                .unwrap()
-                .rgb
+            palette::mard_221().resolve_color("H2").unwrap().rgb
         );
         assert_eq!(
             im.get_pixel(pad + swatch + gap + 4, legend_top + 4).0,
@@ -1267,9 +1265,9 @@ mod tests {
                 assert!(face.glyph(ch).is_some(), "{face:?} missing {ch}");
             }
             for mode in [
-                PaletteMode::Colors24,
-                PaletteMode::Colors144,
-                PaletteMode::Colors221,
+                palette::mard_221(),
+                palette::mard_221(),
+                palette::mard_221(),
             ] {
                 for color in mode.colors() {
                     for ch in color.code.chars() {
@@ -1289,7 +1287,7 @@ mod tests {
         assert_eq!(contrast_text_rgb([0; 3]), [255; 3]);
         assert_eq!(contrast_text_rgb([255; 3]), [0; 3]);
 
-        let c = Canvas::new_empty(1, 1, PaletteMode::Colors24).unwrap();
+        let c = Canvas::new_empty(1, 1, palette::mard_221()).unwrap();
         let plan = sheet_plan(&c);
         let im = decode(&c);
         let (cell, pad, _) = origins(&c);
@@ -1320,7 +1318,7 @@ mod tests {
             (104, 104),
             (128, 128),
         ] {
-            let mut c = Canvas::new(w, h, PaletteMode::Colors221).unwrap();
+            let mut c = Canvas::new(w, h, palette::mard_221()).unwrap();
             c.paint_line(0, 0, w as i32 - 1, 0, "F5", BrushSize::One)
                 .unwrap();
             let plan = sheet_plan(&c);
@@ -1422,7 +1420,7 @@ mod tests {
             Some(CodeLayout::Single { .. })
         ));
         // On a 128×128 sheet with `M15`, both top (`M`) and bottom (`15`) halves carry solid ink.
-        let mut c = Canvas::new_empty(128, 128, PaletteMode::Colors221).unwrap();
+        let mut c = Canvas::new_empty(128, 128, palette::mard_221()).unwrap();
         c.paint(
             &[PixelUpdate {
                 x: 6,
@@ -1434,9 +1432,7 @@ mod tests {
         .unwrap();
         let (cell, pad, origin_y) = origins(&c);
         let im = decode(&c);
-        let fill = crate::palette::resolve_color(PaletteMode::Colors221, "M15")
-            .unwrap()
-            .rgb;
+        let fill = palette::mard_221().resolve_color("M15").unwrap().rgb;
         let expected_ink = contrast_text_rgb(fill);
         let x0 = pad + 7 * cell;
         let y0 = origin_y + 7 * cell;
@@ -1470,7 +1466,7 @@ mod tests {
         assert_eq!(fit_code_layout("A12", 2), None);
 
         // Typical XHS grid: 104×104 with a legend.
-        let mut c = Canvas::new(104, 104, PaletteMode::Colors221).unwrap();
+        let mut c = Canvas::new(104, 104, palette::mard_221()).unwrap();
         c.paint_line(0, 0, 103, 0, "F5", BrushSize::One).unwrap();
         let im = decode(&c);
         assert!(im.width() <= MAX_SHEET_SIDE);
@@ -1521,7 +1517,7 @@ mod tests {
 
     #[test]
     fn narrow_grid_with_many_codes_keeps_cells_readable() {
-        let mode = PaletteMode::Colors221;
+        let mode = palette::mard_221();
         let mut c = Canvas::new_empty(12, 16, mode).unwrap();
         let updates: Vec<PixelUpdate> = mode
             .colors()
@@ -1556,7 +1552,7 @@ mod tests {
 
     #[test]
     fn legend_bottom_margin_matches_page_padding() {
-        let mut c = Canvas::new_empty(8, 8, PaletteMode::Colors221).unwrap();
+        let mut c = Canvas::new_empty(8, 8, palette::mard_221()).unwrap();
         c.paint(
             &[
                 PixelUpdate {
@@ -1588,7 +1584,7 @@ mod tests {
 
     #[test]
     fn empty_canvas_reserves_no_legend_height() {
-        let c = Canvas::new_empty(16, 16, PaletteMode::Colors221).unwrap();
+        let c = Canvas::new_empty(16, 16, palette::mard_221()).unwrap();
         let im = decode(&c);
         let (min_x, min_y, max_x, max_y) = index_band_bounds(&im);
         let pad = min_x;
@@ -1623,7 +1619,7 @@ mod tests {
         assert!(fitted.width() <= MAX_SHEET_SIDE);
         assert!(fitted.height() <= MAX_SHEET_SIDE);
 
-        let mut c = Canvas::new(128, 128, PaletteMode::Colors221).unwrap();
+        let mut c = Canvas::new(128, 128, palette::mard_221()).unwrap();
         c.paint_line(0, 0, 127, 0, "F5", BrushSize::One).unwrap();
         let im = decode(&c);
         assert!(im.width() <= MAX_SHEET_SIDE);
@@ -1631,7 +1627,7 @@ mod tests {
     }
 
     fn canvas_cycling(width: u32, height: u32, used: usize) -> Canvas {
-        let mode = PaletteMode::Colors221;
+        let mode = palette::mard_221();
         let mut c = Canvas::new(width, height, mode).unwrap();
         let colors = mode.colors();
         let updates: Vec<PixelUpdate> = (0..(width * height))
@@ -1647,7 +1643,7 @@ mod tests {
 
     #[test]
     fn legend_count_stays_inside_the_swatch() {
-        let c = Canvas::new(128, 128, PaletteMode::Colors221).unwrap();
+        let c = Canvas::new(128, 128, palette::mard_221()).unwrap();
         let plan = sheet_plan(&c);
         let im = decode(&c);
         let layout = plan.layout;
@@ -1686,7 +1682,7 @@ mod tests {
 
     #[test]
     fn full_color_grid_keeps_codes_and_three_digit_index_inside_cells() {
-        let mode = PaletteMode::Colors221;
+        let mode = palette::mard_221();
         let colors = mode.colors();
         let c = canvas_cycling(128, 128, colors.len());
         assert_eq!(counts(&c.frame()).len(), colors.len());
@@ -1789,7 +1785,7 @@ mod tests {
 
     #[test]
     fn narrow_tall_full_color_sheet_widens_legend_and_keeps_index_in_bounds() {
-        let mode = PaletteMode::Colors221;
+        let mode = palette::mard_221();
         let c = canvas_cycling(2, 127, mode.colors().len());
         assert_eq!(counts(&c.frame()).len(), mode.colors().len());
         let plan = sheet_plan(&c);
@@ -1840,11 +1836,11 @@ mod tests {
 
     #[test]
     fn adjacent_h2_cells_render_identical_ink() {
-        let mode = PaletteMode::Colors221;
+        let mode = palette::mard_221();
         let c = Canvas::new(12, 12, mode).unwrap();
         let plan = sheet_plan(&c);
         let im = decode(&c);
-        let fill = crate::palette::resolve_color(mode, "H2").unwrap().rgb;
+        let fill = mode.resolve_color("H2").unwrap().rgb;
         let cell = plan.cell;
         let origin_y = plan.layout.pad + plan.layout.header.height + plan.layout.header_gap;
         let ink = |gx: u32, gy: u32| -> Vec<Vec<bool>> {
@@ -1866,7 +1862,7 @@ mod tests {
 
     #[test]
     fn bead_code_stays_strictly_inside_cell_with_border_clearance() {
-        let mode = PaletteMode::Colors221;
+        let mode = palette::mard_221();
         let mut c = Canvas::new_empty(128, 128, mode).unwrap();
         let (gx, gy) = (6u32, 6u32);
         c.paint(
@@ -1885,7 +1881,7 @@ mod tests {
         let x0 = plan.layout.pad + (gx + 1) * cell;
         let y0 =
             plan.layout.pad + plan.layout.header.height + plan.layout.header_gap + (gy + 1) * cell;
-        let fill = crate::palette::resolve_color(mode, "A12").unwrap().rgb;
+        let fill = mode.resolve_color("A12").unwrap().rgb;
         for y in y0..y0 + cell {
             for x in x0..x0 + cell {
                 if x == x0 || x + 1 == x0 + cell || y == y0 || y + 1 == y0 + cell {
@@ -1909,7 +1905,7 @@ mod tests {
 
     #[test]
     fn bead_cells_are_filled_from_their_canonical_code() {
-        let mode = PaletteMode::Colors221;
+        let mode = palette::mard_221();
         let mut c = Canvas::new_empty(4, 4, mode).unwrap();
         c.paint(
             &[
@@ -1937,10 +1933,7 @@ mod tests {
         let inset = |gx: u32| (pad + (gx + 1) * cell + 2, origin_y + cell + 2);
         for (gx, code) in [(0u32, "F5"), (1, "A12"), (2, "H2")] {
             let (x, y) = inset(gx);
-            assert_eq!(
-                im.get_pixel(x, y).0,
-                crate::palette::resolve_color(mode, code).unwrap().rgb
-            );
+            assert_eq!(im.get_pixel(x, y).0, mode.resolve_color(code).unwrap().rgb);
         }
         let (h2_x, h2_y) = inset(2);
         assert_ne!(im.get_pixel(h2_x, h2_y).0, PAGE_RGB);
@@ -1963,7 +1956,7 @@ mod tests {
 
     #[test]
     fn outer_ring_indices_share_uniform_glyph_height_across_digit_lengths() {
-        let c = Canvas::new_empty(128, 128, PaletteMode::Colors221).unwrap();
+        let c = Canvas::new_empty(128, 128, palette::mard_221()).unwrap();
         let (cell, pad, origin_y) = origins(&c);
         let im = decode(&c);
         let ink_span_y = |gx: u32| -> (u32, u32) {

@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 
 use crate::canvas::{COORD_MAX, COORD_MIN, CanvasError, MAX_POLYGON_POINTS, MAX_SIZE, PixelUpdate};
-use crate::palette::{self, PaletteMode};
+use crate::palette::PalettePack;
 use crate::shapes::{self, SpriteDef, grid_columns};
 
 pub(crate) const MAX_PIXEL_BYTES: usize = 1024 * 1024;
@@ -113,9 +113,9 @@ pub(crate) struct CreateCanvasRequest {
     /// 图纸高度（像素），范围 1..=128
     #[schemars(range(min = 1, max = MAX_SIZE))]
     pub(crate) height: u32,
-    /// 色表模式：`24`、`144` 或 `221`。省略则默认 `221`。创建后锁定，绘制中途不可更改。
+    /// 色卡包：只接受 `"221"`（唯一支持的 mard-221 色卡包，pack_id=1）。省略即 mard-221。创建时锁定、绘制中途不可更改。
     #[serde(default)]
-    #[schemars(with = "String", extend("enum" = ["24", "144", "221"]))]
+    #[schemars(with = "String", extend("enum" = ["221"]))]
     pub(crate) palette: Option<String>,
     /// 背景：white（默认，H2 白豆）或 empty（空格，不放豆）。
     #[serde(default)]
@@ -148,9 +148,9 @@ pub(crate) struct CreateCanvasRequest {
 #[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListColorsRequest {
-    /// 未创建图纸时指定要列出的色表：`24`、`144` 或 `221`，默认 `221`。已有图纸时忽略此参数，列出当前锁定色表。
+    /// 未创建图纸时指定要列出的色卡包：只接受 `"221"`（mard-221），省略即 mard-221。已有图纸时忽略此参数，列出当前锁定色卡包。
     #[serde(default)]
-    #[schemars(with = "String", extend("enum" = ["24", "144", "221"]))]
+    #[schemars(with = "String", extend("enum" = ["221"]))]
     pub(crate) palette: Option<String>,
     /// 可选 MARD 色系过滤：`A`、`B`、`C`、`D`、`E`、`F`、`G`、`H`、`M` 之一，忽略首尾空白、大小写不敏感，只列出该色系的颜色（每行为「中文名 色号 #RRGGBB」）；省略则列出全部。非法值（如 `Z`、空串）返回工具错误并列出合法色系。
     #[serde(default)]
@@ -169,9 +169,9 @@ pub(crate) struct MatchColorsRequest {
     // from the runtime check in `server.rs` (locked in `mod tests`).
     #[schemars(extend("minItems" = 1, "maxItems" = MAX_MATCH_COLORS))]
     pub(crate) colors: Vec<String>,
-    /// 匹配色表：`24`、`144` 或 `221`，默认 `221`。未创建图纸时生效；已有图纸时忽略此参数，按画布锁定的色表匹配并在首行注明。
+    /// 匹配色卡包：只接受 `"221"`（mard-221），省略即 mard-221。未创建图纸时生效；已有图纸时忽略此参数，按画布锁定的色卡包匹配并在首行注明。
     #[serde(default)]
-    #[schemars(with = "String", extend("enum" = ["24", "144", "221"]))]
+    #[schemars(with = "String", extend("enum" = ["221"]))]
     pub(crate) palette: Option<String>,
     /// 每个输入色返回的候选数：1 到 10，默认 3；大于色表长度时截断为色表长度。
     #[serde(default)]
@@ -1116,18 +1116,18 @@ fn accumulate_grid_units(
 /// so no malformed template survives as a silent error, and its answers are
 /// single request-level rejections like the budget ones (no step numbers).
 ///
-/// `mode` is the locked palette the legend values must resolve against;
-/// both entry points hand it over whenever `sprites` is set, and an empty
-/// dictionary needs no palette at all.
+/// `pack` is the locked color-card pack the legend values must resolve
+/// against; both entry points hand it over whenever `sprites` is set, and an
+/// empty dictionary needs no pack at all.
 pub(crate) fn check_sprites(
     sprites: &BTreeMap<String, SpriteDef>,
-    mode: Option<PaletteMode>,
+    pack: Option<&'static PalettePack>,
 ) -> Result<(), String> {
     if sprites.is_empty() {
         return Ok(());
     }
-    let mode = mode.ok_or_else(|| {
-        "sprites 模板需要当前锁定色表才能校验，但调用方没有提供色表模式。".to_string()
+    let pack = pack.ok_or_else(|| {
+        "sprites 模板需要当前锁定色卡包才能校验，但调用方没有提供色卡包。".to_string()
     })?;
     if sprites.len() > MAX_SPRITES {
         return Err(format!(
@@ -1156,10 +1156,10 @@ pub(crate) fn check_sprites(
             if value.trim() == "-" {
                 continue;
             }
-            if palette::resolve_index(mode, value).is_none() {
+            if pack.resolve(value).is_none() {
                 let unknown = CanvasError::UnknownColor {
                     color: value.clone(),
-                    mode,
+                    pack,
                 };
                 return Err(format!(
                     "sprites 模板「{name}」的 legend 颜色非法：{unknown}执行前整批拒绝，画布与 undo 历史不变。"
@@ -1287,7 +1287,7 @@ mod tests {
     use super::*;
 
     use crate::canvas::{BrushSize, Canvas};
-    use crate::palette::PaletteMode;
+    use crate::palette;
 
     #[test]
     fn defaults_and_invalid_output_are_typed() {
@@ -1804,7 +1804,7 @@ mod tests {
         fn named(name: &str, def: SpriteDef) -> BTreeMap<String, SpriteDef> {
             BTreeMap::from([(name.to_string(), def)])
         }
-        let mode = Some(PaletteMode::Colors24);
+        let mode = Some(palette::mard_221());
 
         // A legal template passes (including a `-` legend value), and an empty
         // dictionary needs no palette at all.
@@ -1990,18 +1990,18 @@ mod tests {
 
         assert_strict::<CreateCanvasRequest>(
             "create_canvas",
-            r#"{"width":1,"height":1,"palette":"24","background":"white","background_color":"正红"}"#,
+            r#"{"width":1,"height":1,"palette":"221","background":"white","background_color":"正红"}"#,
             &[
                 r#"{"width":1,"height":1,"bg_color":"正红"}"#,
                 r#"{"width":1,"height":1,"format":"png"}"#,
-                r#"{"width":1,"height":1,"pallete":"24"}"#,
+                r#"{"width":1,"height":1,"pallete":"221"}"#,
             ],
         );
         assert_strict::<ListColorsRequest>(
             "list_colors",
-            r#"{"palette":"144","series":"A"}"#,
+            r#"{"palette":"221","series":"A"}"#,
             &[
-                r#"{"mode":"24"}"#,
+                r#"{"mode":"221"}"#,
                 r#"{"format":"hex"}"#,
                 r#"{"series":"A","serie":"A"}"#,
             ],
@@ -2117,14 +2117,17 @@ mod tests {
         );
     }
 
-    /// #46: `ListColorsRequest` declares the optional `series` filter with a
-    /// Chinese field description and the nine legal MARD series letters, keeps
-    /// `deny_unknown_fields`, and still rejects a typo such as `serie`.
+    /// #46 / #78 (T1): `ListColorsRequest` declares the optional `series`
+    /// filter with a Chinese field description and the nine legal MARD series
+    /// letters, keeps `deny_unknown_fields`, and still rejects a typo such as
+    /// `serie`. The `palette` value stays a free string at the serde layer on
+    /// purpose: a deprecated `"24"` reaches the tool layer and answers with
+    /// the clear 色卡包 error instead of a generic deserialization failure.
     #[test]
     fn list_colors_declares_the_series_filter() {
         let request: ListColorsRequest =
-            serde_json::from_str(r#"{"palette":"144","series":"A"}"#).unwrap();
-        assert_eq!(request.palette.as_deref(), Some("144"));
+            serde_json::from_str(r#"{"palette":"24","series":"A"}"#).unwrap();
+        assert_eq!(request.palette.as_deref(), Some("24"));
         assert_eq!(request.series.as_deref(), Some("A"));
         let request: ListColorsRequest = serde_json::from_str(r#"{}"#).unwrap();
         assert!(request.palette.is_none());
@@ -3326,9 +3329,14 @@ mod tests {
         assert_eq!(palette["type"], "string", "{owner}: {palette}");
         assert_eq!(
             palette["enum"],
-            serde_json::json!(["24", "144", "221"]),
+            serde_json::json!(["221"]),
             "{owner}: {palette}"
         );
+        // #78 (T1): the description is single-pack wording — the removed
+        // 24 / 144 tables never show up in the published schema text.
+        let description = palette["description"].as_str().unwrap_or_default();
+        assert!(!description.contains("24"), "{owner}: {description}");
+        assert!(!description.contains("144"), "{owner}: {description}");
     }
 
     fn assert_brush_enum(schema: &serde_json::Value, owner: &str) {
@@ -3443,7 +3451,7 @@ mod tests {
 
         // `points`' `minItems` mirrors the runtime boundary of
         // `Canvas::paint_curve`: one path point is rejected, two draw.
-        let mut canvas = Canvas::new(2, 2, PaletteMode::Colors221).unwrap();
+        let mut canvas = Canvas::new(2, 2, palette::mard_221()).unwrap();
         assert!(
             canvas
                 .paint_curve(&[(0, 0)], "纯黑", BrushSize::One)
