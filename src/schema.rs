@@ -61,6 +61,22 @@ pub(crate) enum PreviewMode {
     None,
 }
 
+/// The PNGs a `save_image` answer attaches, independent of what the `output`
+/// exports to disk.
+///
+/// `Pixel` (the default) always attaches exactly one light 8x pixel-art PNG —
+/// the pattern sheet never rides back into the model's context, whatever the
+/// `output` exported — `All` attaches every PNG this `output` exported and
+/// `None` answers with the saved paths and statistics only.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReturnPreview {
+    #[default]
+    Pixel,
+    All,
+    None,
+}
+
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateCanvasRequest {
@@ -552,6 +568,10 @@ pub(crate) struct SaveImageRequest {
     /// pixel（默认）：8 倍像素画；pattern：四边序号、逐格色号、计数线与色号数量图例的 PNG；both：两者。
     #[serde(default)]
     pub(crate) output: ExportOutput,
+    /// 回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG；all 附带本次 output 导出的全部 PNG；none 只返回保存路径与统计文本，不附带任何 PNG。output 为 pattern 或 both 时，pixel 也不回传拼豆图纸。
+    #[serde(default)]
+    #[schemars(with = "String")]
+    pub(crate) return_preview: Option<ReturnPreview>,
 }
 
 /// Parse `x y color` triplets separated by any whitespace, including newlines.

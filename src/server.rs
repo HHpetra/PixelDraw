@@ -20,7 +20,7 @@ use crate::schema::{
     DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawOp, DrawPixelsRequest,
     DrawRectRequest, DrawTriangleRequest, ExportOutput, FloodFillRequest, ListColorsRequest,
     MAX_BATCH_OPS, MAX_CURVE_POINTS, ParsedPixels, PreviewMode, RegionRequest, ReplaceColorRequest,
-    SaveImageRequest, UndoRequest, parse_batch_pixels,
+    ReturnPreview, SaveImageRequest, UndoRequest, parse_batch_pixels,
 };
 
 #[derive(Clone)]
@@ -346,7 +346,11 @@ impl PixelDraw {
     )]
     async fn save_image(
         &self,
-        Parameters(SaveImageRequest { filename, output }): Parameters<SaveImageRequest>,
+        Parameters(SaveImageRequest {
+            filename,
+            output,
+            return_preview,
+        }): Parameters<SaveImageRequest>,
     ) -> Result<CallToolResult, McpError> {
         let frame = {
             let guard = self.lock_canvas();
@@ -389,7 +393,21 @@ impl PixelDraw {
             };
             exports.push(png);
         }
-        let images: Vec<String> = exports.iter().map(|png| STANDARD.encode(png)).collect();
+        let images: Vec<String> = match return_preview.unwrap_or(ReturnPreview::Pixel) {
+            // Text only: the saved paths and statistics, no PNG at all.
+            ReturnPreview::None => Vec::new(),
+            // Every PNG this `output` exported, in export order.
+            ReturnPreview::All => exports.iter().map(|png| STANDARD.encode(png)).collect(),
+            // Exactly the light 8x pixel-art preview: the pattern sheet never
+            // rides back into the model's context, whatever `output` exported.
+            ReturnPreview::Pixel => {
+                let png = match output {
+                    ExportOutput::Pattern => encode_preview(frame.clone()).await?,
+                    ExportOutput::Pixel | ExportOutput::Both => exports[0].clone(),
+                };
+                vec![STANDARD.encode(png)]
+            }
+        };
         // The write phase (directory creation, temp file, atomic no-clobber
         // persist) is heavy blocking I/O and runs on a blocking thread too.
         let paths = match persist_exports_on_disk(self.output_dir.clone(), plan, exports).await {
@@ -932,6 +950,7 @@ mod tests {
                 .save_image(Parameters(SaveImageRequest {
                     filename: Some(name.into()),
                     output,
+                    return_preview: Some(ReturnPreview::All),
                 }))
                 .await
                 .unwrap();
@@ -952,6 +971,7 @@ mod tests {
             .save_image(Parameters(SaveImageRequest {
                 filename: Some("blocked".into()),
                 output: ExportOutput::Both,
+                return_preview: None,
             }))
             .await
             .unwrap();
@@ -966,6 +986,7 @@ mod tests {
             .save_image(Parameters(SaveImageRequest {
                 filename: Some("a".repeat(196)),
                 output: ExportOutput::Both,
+                return_preview: None,
             }))
             .await
             .unwrap();
@@ -1047,6 +1068,7 @@ mod tests {
             .save_image(Parameters(SaveImageRequest {
                 output: ExportOutput::Pixel,
                 filename: Some("demo".into()),
+                return_preview: None,
             }))
             .await
             .unwrap();
@@ -1057,6 +1079,7 @@ mod tests {
             .save_image(Parameters(SaveImageRequest {
                 output: ExportOutput::Pixel,
                 filename: Some("demo".into()),
+                return_preview: None,
             }))
             .await
             .unwrap();
@@ -1067,6 +1090,7 @@ mod tests {
             .save_image(Parameters(SaveImageRequest {
                 output: ExportOutput::Pixel,
                 filename: None,
+                return_preview: None,
             }))
             .await
             .unwrap();
@@ -1077,6 +1101,7 @@ mod tests {
                 .save_image(Parameters(SaveImageRequest {
                     output: ExportOutput::Pixel,
                     filename: Some(filename.into()),
+                    return_preview: None,
                 }))
                 .await
                 .unwrap();
@@ -1095,6 +1120,7 @@ mod tests {
             .save_image(Parameters(SaveImageRequest {
                 output: ExportOutput::Pixel,
                 filename: None,
+                return_preview: None,
             }))
             .await
             .unwrap();
@@ -2137,6 +2163,7 @@ mod tests {
             .save_image(Parameters(SaveImageRequest {
                 output: ExportOutput::Pixel,
                 filename: None,
+                return_preview: None,
             }))
             .await
             .unwrap();
@@ -2846,6 +2873,7 @@ mod tests {
             .save_image(Parameters(SaveImageRequest {
                 filename: Some("frame".into()),
                 output: ExportOutput::Both,
+                return_preview: None,
             }))
             .await
             .unwrap();
@@ -2957,6 +2985,7 @@ mod tests {
                     .save_image(Parameters(SaveImageRequest {
                         filename: Some("after-line".into()),
                         output: ExportOutput::Pixel,
+                        return_preview: None,
                     }))
                     .await
             }
@@ -3086,6 +3115,7 @@ mod tests {
             .save_image(Parameters(SaveImageRequest {
                 filename: Some("grid-free".into()),
                 output: ExportOutput::Both,
+                return_preview: None,
             }))
             .await
             .unwrap();
@@ -3128,6 +3158,7 @@ mod tests {
             server.save_image(Parameters(SaveImageRequest {
                 filename: Some("pair".into()),
                 output: ExportOutput::Both,
+                return_preview: None,
             })),
             async {
                 assert!(

@@ -297,7 +297,7 @@ fn stdio_exports_both_with_empty_background_and_clear() {
     let saved = process.request(
         5,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"test","output":"both"}}),
+        json!({"name":"save_image","arguments":{"filename":"test","output":"both","return_preview":"all"}}),
     );
     assert_ne!(saved["isError"], true);
     let images: Vec<_> = saved["content"]
@@ -1967,7 +1967,7 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
     let blank_chart = process.request(
         id,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"blank-chart","output":"pattern"}}),
+        json!({"name":"save_image","arguments":{"filename":"blank-chart","output":"pattern","return_preview":"all"}}),
     );
     let blank_chart = image::load_from_memory(&tool_png(&blank_chart)).unwrap();
 
@@ -1983,7 +1983,7 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
     let pixel = process.request(
         id,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"frame-pixel","output":"pixel"}}),
+        json!({"name":"save_image","arguments":{"filename":"frame-pixel","output":"pixel","return_preview":"all"}}),
     );
     assert_eq!(tool_png(&pixel), preview);
     assert_eq!(
@@ -1995,7 +1995,7 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
     let chart = process.request(
         id,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"frame-pattern","output":"pattern"}}),
+        json!({"name":"save_image","arguments":{"filename":"frame-pattern","output":"pattern","return_preview":"all"}}),
     );
     let chart_bytes = tool_png(&chart);
     assert_eq!(
@@ -2007,7 +2007,7 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
     let both = process.request(
         id,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"frame-both","output":"both"}}),
+        json!({"name":"save_image","arguments":{"filename":"frame-both","output":"both","return_preview":"all"}}),
     );
     let both_images: Vec<_> = both["content"]
         .as_array()
@@ -2047,6 +2047,116 @@ fn stdio_save_image_exports_a_light_frame_with_empty_and_h2_cells() {
         chart_bytes,
         std::fs::read(output.path().join("blank-chart.png")).unwrap()
     );
+}
+
+/// #62 (T7): `save_image`'s `return_preview` × `output` matrix decides exactly
+/// which PNGs ride back into the model's context. `pixel` — also the default
+/// when the parameter is omitted — always attaches exactly one light 8x
+/// pixel-art PNG and never the pattern sheet, even when `output` exports one;
+/// `none` answers with the saved paths and statistics as text only; `all`
+/// attaches every PNG this `output` exported, byte-for-byte the saved files.
+#[test]
+fn stdio_save_image_return_preview_matrix_decides_the_attached_pngs() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = handshake(output.path());
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel"}}),
+    );
+    let drawn = process.request(
+        3,
+        "tools/call",
+        one_op("pixels", json!({"pixels":"0 0 纯黑 7 7 正红"})),
+    );
+    // The 8x pixel-art preview of the unchanged canvas is the light preview
+    // every `pixel` answer must carry.
+    let preview = response_png(&drawn);
+
+    let mut id = 10u64;
+    for output_mode in ["pixel", "pattern", "both"] {
+        for (label, return_preview) in [
+            ("default", None),
+            ("pixel", Some("pixel")),
+            ("all", Some("all")),
+            ("none", Some("none")),
+        ] {
+            id += 1;
+            let name = format!("{output_mode}-{label}");
+            let mut arguments = json!({"filename": name, "output": output_mode});
+            if let Some(mode) = return_preview {
+                arguments
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("return_preview".into(), json!(mode));
+            }
+            let saved = process.request(
+                id,
+                "tools/call",
+                json!({"name":"save_image","arguments":arguments}),
+            );
+            assert_ne!(saved["isError"], true, "{name}: {saved}");
+            let images: Vec<Vec<u8>> = saved["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|block| block["type"] == "image")
+                .map(|block| {
+                    assert_eq!(block["mimeType"], "image/png", "{name}: {saved}");
+                    let png = STANDARD.decode(block["data"].as_str().unwrap()).unwrap();
+                    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "{name}");
+                    png
+                })
+                .collect();
+            let text: String = saved["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect();
+            match return_preview {
+                // No PNG at all — only the saved paths and the statistics text.
+                Some("none") => {
+                    assert!(images.is_empty(), "{name} must not attach a PNG: {saved}");
+                    assert!(text.contains(&format!("{name}.png")), "{text}");
+                    if output_mode == "both" {
+                        assert!(text.contains(&format!("{name}-pattern.png")), "{text}");
+                    }
+                }
+                // Every PNG this `output` exported, in export order.
+                Some("all") => {
+                    let expected: Vec<Vec<u8>> = match output_mode {
+                        "pixel" | "pattern" => {
+                            vec![std::fs::read(output.path().join(format!("{name}.png"))).unwrap()]
+                        }
+                        _ => vec![
+                            std::fs::read(output.path().join(format!("{name}.png"))).unwrap(),
+                            std::fs::read(output.path().join(format!("{name}-pattern.png")))
+                                .unwrap(),
+                        ],
+                    };
+                    assert_eq!(images, expected, "{name}");
+                }
+                // `pixel` and the omitted default: exactly the light 8x
+                // pixel-art preview — never the 2048px pattern sheet.
+                _ => {
+                    assert_eq!(images, vec![preview.clone()], "{name}: {saved}");
+                    let sheet = if output_mode == "pattern" {
+                        format!("{name}.png")
+                    } else {
+                        format!("{name}-pattern.png")
+                    };
+                    if output_mode != "pixel" {
+                        assert_ne!(
+                            images[0],
+                            std::fs::read(output.path().join(sheet)).unwrap(),
+                            "{name} returned the pattern sheet"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// #60 (T5): a thick `pixels` brush needs no grid alignment and clips its
@@ -2166,7 +2276,7 @@ fn stdio_large_multi_code_pattern_exports_stay_within_the_cap() {
     let only = process.request(
         4,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"big-pattern","output":"pattern"}}),
+        json!({"name":"save_image","arguments":{"filename":"big-pattern","output":"pattern","return_preview":"all"}}),
     );
     let only_png = tool_png(&only);
     assert_eq!(
@@ -2191,7 +2301,7 @@ fn stdio_large_multi_code_pattern_exports_stay_within_the_cap() {
     let both = process.request(
         5,
         "tools/call",
-        json!({"name":"save_image","arguments":{"filename":"big-both","output":"both"}}),
+        json!({"name":"save_image","arguments":{"filename":"big-both","output":"both","return_preview":"all"}}),
     );
     let images: Vec<_> = both["content"]
         .as_array()
@@ -2359,7 +2469,7 @@ fn stdio_tool_surface_is_exactly_the_five_foundation_tools() {
         ("list_colors", &["palette", "series"]),
         ("draw_batch", &["ops", "preview"]),
         ("undo", &["steps"]),
-        ("save_image", &["filename", "output"]),
+        ("save_image", &["filename", "output", "return_preview"]),
     ];
     for (name, fields) in expected_fields {
         let input = &tool(&listed, name)["inputSchema"];
