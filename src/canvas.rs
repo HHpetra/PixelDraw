@@ -13,6 +13,11 @@ pub const SCALE: u32 = 8;
 /// Same order of magnitude as the old radius cap of 256 (`diameter = 2×radius + 1`).
 /// The pixel diamond's bounding-box sides clamp to the same scale.
 pub const MAX_AXIS: u32 = 512;
+/// Maximum vertices of one polygon. The `polygon` op's `points` publishes the
+/// same bound as its schema `maxItems` (with `minItems` 3 mirrored by
+/// [`Canvas::paint_polygon`]'s rejection), so the runtime contract and the
+/// wire schema cannot drift apart.
+pub const MAX_POLYGON_POINTS: usize = 1024;
 /// Smallest geometry coordinate the drawing contract accepts: the bounded
 /// signed cell range is `-MAX_SIZE..=2 * MAX_SIZE`, so a coordinate may sit a
 /// whole canvas to the left of or above the origin.
@@ -1016,6 +1021,55 @@ impl Canvas {
         };
         let brush = if fill { BrushSize::One } else { brush };
         Ok(self.stamp_points(&points, cell, brush.size()))
+    }
+
+    /// Arbitrary polygon over `points`, closed from the last vertex back to the
+    /// first. `fill: true` stamps the even-odd cell-center fill, `fill: false`
+    /// the closed vertex-to-vertex Bresenham stroke (see
+    /// [`shapes::polygon_fill_points_clipped`] /
+    /// [`shapes::polygon_stroke_points_clipped`]).
+    ///
+    /// The polygon takes 3..=[`MAX_POLYGON_POINTS`] vertices, each inside
+    /// `COORD_MIN..=COORD_MAX`; anything else rejects the whole call before a
+    /// single bead moves. `-` clears the covered cells to 空格 (not an H2
+    /// bead), like every shape color. The fill ignores `brush` like every
+    /// filled shape; the stroke stamps the same down-right `N×N` footprint as
+    /// the other strokes.
+    ///
+    /// Stamp semantics like [`Self::paint`]: one call that stamps at least one
+    /// cell records one undo step even when the picture does not change, and a
+    /// footprint that clips down to zero cells records no step.
+    pub fn paint_polygon(
+        &mut self,
+        points: &[(i32, i32)],
+        color: &str,
+        fill: bool,
+        brush: BrushSize,
+    ) -> Result<usize, CanvasError> {
+        if points.len() < 3 {
+            return Err(CanvasError::InvalidOp {
+                message: "多边形至少需要 3 个顶点。".into(),
+            });
+        }
+        if points.len() > MAX_POLYGON_POINTS {
+            return Err(CanvasError::InvalidOp {
+                message: format!(
+                    "多边形最多允许 {MAX_POLYGON_POINTS} 个顶点，当前 {} 个。",
+                    points.len()
+                ),
+            });
+        }
+        for &(x, y) in points {
+            require_geometry_coord(x, y)?;
+        }
+        let cell = self.resolve_optional_cell(color)?;
+        let raster = if fill {
+            shapes::polygon_fill_points_clipped(points, self.fill_clip())
+        } else {
+            shapes::polygon_stroke_points_clipped(points, self.stroke_clip(brush))
+        };
+        let brush = if fill { BrushSize::One } else { brush };
+        Ok(self.stamp_points(&raster, cell, brush.size()))
     }
 
     /// Pixel circle anchored at the top-left `(x, y)` of a `diameter`×`diameter` box.
@@ -3460,6 +3514,222 @@ mod tests {
             .paint_circle(0, 0, MAX_AXIS, "纯黑", true, BrushSize::One)
             .unwrap();
         assert_eq!(filled, 0);
+        assert_eq!(canvas.undo_len(), before);
+    }
+
+    /// #66 (T3): `paint_polygon` stamps the even-odd cell-center fill and the
+    /// closed vertex stroke of `shapes::polygon_*` onto the canvas, one call is
+    /// one undo step, and the cells read back as the same literal art the
+    /// rasterizer tests lock.
+    #[test]
+    fn paint_polygon_fills_and_strokes_the_locked_shapes() {
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        let written = canvas
+            .paint_polygon(&[(0, 0), (4, 0), (0, 4)], "纯黑", true, BrushSize::Two)
+            .unwrap();
+        assert_eq!(written, 10);
+        assert_eq!(canvas.undo_len(), 1);
+        // The fill ignores `brush`: exactly the ten triangle cells, everything
+        // else keeps its H2 background bead.
+        assert_eq!(
+            canvas.codes(),
+            [
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H2"),
+                Some("H7"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+            ]
+        );
+
+        let mut ring = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        let stroked = ring
+            .paint_polygon(
+                &[(0, 0), (2, 0), (2, 2), (0, 2)],
+                "纯黑",
+                false,
+                BrushSize::One,
+            )
+            .unwrap();
+        assert_eq!(stroked, 8);
+        assert_eq!(
+            ring.codes(),
+            [
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+                Some("H2"),
+            ]
+        );
+    }
+
+    /// #66 (T3): `color: "-"` clears the covered cells to 空格 in both modes
+    /// (never an H2 bead), and a thick stroke brush stamps the same down-right
+    /// `N×N` footprint every other stroke uses.
+    #[test]
+    fn paint_polygon_dash_clears_to_empty_and_brush_strokes_down_right() {
+        let mut cleared = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        cleared
+            .paint_rect(0, 0, 3, 3, "纯黑", true, BrushSize::One)
+            .unwrap();
+        let written = cleared
+            .paint_polygon(&[(0, 0), (4, 0), (0, 4)], "-", true, BrushSize::One)
+            .unwrap();
+        assert_eq!(written, 10);
+        assert_eq!(
+            cleared.codes(),
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("H7"),
+                None,
+                None,
+                Some("H7"),
+                Some("H7"),
+                None,
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+            ]
+        );
+
+        let mut thick = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        thick
+            .paint_polygon(&[(0, 0), (1, 1), (0, 2)], "纯黑", false, BrushSize::Two)
+            .unwrap();
+        // Stroke cells (0,0), (0,1), (1,1), (0,2) each stamp 2×2 down-right.
+        assert_eq!(
+            thick.codes(),
+            [
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H7"),
+                Some("H7"),
+                Some("H2"),
+                Some("H2"),
+            ]
+        );
+    }
+
+    /// #66 (T3): the vertex contract is enforced at the canvas seam — 3 and
+    /// 1024 vertices draw, 2 and 1025 are rejected by name, a coordinate
+    /// outside `-128..=256` and an unknown color reject the whole call before
+    /// anything is written, and the duplicate-vertex spelling of the same
+    /// square is accepted.
+    #[test]
+    fn paint_polygon_rejects_short_and_oversized_vertex_lists_and_bad_inputs() {
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        let err = canvas
+            .paint_polygon(&[(0, 0), (2, 0)], "纯黑", true, BrushSize::One)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("至少需要 3 个顶点"), "{err}");
+
+        let mut oversized = vec![(0, 0), (2, 0), (2, 2)];
+        oversized.extend(std::iter::repeat_n((0, 2), 1022));
+        assert_eq!(oversized.len(), 1025);
+        let err = canvas
+            .paint_polygon(&oversized, "纯黑", true, BrushSize::One)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("最多允许"), "{err}");
+        assert!(err.contains("1024"), "{err}");
+
+        let mut maximal = vec![(0, 0), (2, 0), (2, 2)];
+        maximal.extend(std::iter::repeat_n((0, 2), 1021));
+        assert_eq!(maximal.len(), MAX_POLYGON_POINTS);
+        assert_eq!(
+            canvas
+                .paint_polygon(&maximal, "纯黑", true, BrushSize::One)
+                .unwrap(),
+            4
+        );
+        assert!(
+            canvas
+                .paint_polygon(&[(0, 0), (2, 0)], "纯黑", true, BrushSize::One)
+                .is_err()
+        );
+
+        for bad in [[(300, 0), (310, 0), (300, 10)], [(-129, 0), (0, 0), (0, 1)]] {
+            let err = canvas
+                .paint_polygon(&bad, "纯黑", true, BrushSize::One)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("坐标超出允许范围"), "{err}");
+        }
+        let err = canvas
+            .paint_polygon(&[(0, 0), (2, 0), (0, 2)], "彩虹", true, BrushSize::One)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("未知颜色"), "{err}");
+        // Every rejection happened before a single bead moved: the canvas is
+        // still the maximal square and history is untouched.
+        assert_eq!(
+            canvas
+                .codes()
+                .iter()
+                .filter(|cell| **cell == Some("H7"))
+                .count(),
+            4
+        );
+        assert_eq!(canvas.undo_len(), 1);
+    }
+
+    /// #66 (T3): a polygon whose footprint clips down to zero canvas cells
+    /// records no undo step — legal coordinates, nothing to stamp.
+    #[test]
+    fn fully_clipped_polygon_records_no_undo() {
+        let mut canvas = Canvas::new(8, 8, PaletteMode::Colors24).unwrap();
+        let before = canvas.undo_len();
+        for fill in [true, false] {
+            let written = canvas
+                .paint_polygon(
+                    &[(200, 200), (210, 200), (200, 210)],
+                    "纯黑",
+                    fill,
+                    BrushSize::Eight,
+                )
+                .unwrap();
+            assert_eq!(written, 0, "fill={fill}");
+        }
         assert_eq!(canvas.undo_len(), before);
     }
 
