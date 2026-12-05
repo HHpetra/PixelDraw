@@ -2623,12 +2623,12 @@ fn failure_kind(response: &Value) -> String {
     panic!("the call unexpectedly succeeded: {response}");
 }
 
-/// #56 (T1): `draw_batch` runs exactly the eleven kept op types — and a
+/// #56 (T1): `draw_batch` runs exactly the twelve kept op types — and a
 /// removed op type (`motif` / `fill_background` / `move_region` /
 /// `flip_region`) is rejected as an unknown operation, so a batch holding one
 /// executes nothing at all and records no undo step.
 #[test]
-fn stdio_draw_batch_accepts_eleven_ops_and_rejects_removed_op_types() {
+fn stdio_draw_batch_accepts_twelve_ops_and_rejects_removed_op_types() {
     let output = tempfile::tempdir().expect("output directory");
     let mut process = handshake(output.path());
     let created = process.request(
@@ -2638,7 +2638,7 @@ fn stdio_draw_batch_accepts_eleven_ops_and_rejects_removed_op_types() {
     );
     let blank = response_png(&created);
 
-    // All eleven kept op types execute in one ordered batch: one undo step.
+    // All twelve kept op types execute in one ordered batch: one undo step.
     let all = process.request(
         3,
         "tools/call",
@@ -2651,6 +2651,7 @@ fn stdio_draw_batch_accepts_eleven_ops_and_rejects_removed_op_types() {
             {"type":"ellipse","x":4,"y":4,"width":4,"height":2,"color":"B5","fill":true},
             {"type":"diamond","x":5,"y":5,"width":3,"height":3,"color":"C4","fill":false},
             {"type":"curve","points":[[0,7],[3,6],[7,7]],"color":"H7"},
+            {"type":"grid","x":0,"y":6,"legend":{"a":"纯黑"},"rows":["a.a"]},
             {"type":"flood_fill","x":7,"y":7,"color":"A4"},
             {"type":"replace_color","from":"纯黑","to":"F5"},
             {"type":"copy_region","x0":0,"y0":0,"x1":0,"y1":0,"dx":0,"dy":0}
@@ -2658,7 +2659,7 @@ fn stdio_draw_batch_accepts_eleven_ops_and_rejects_removed_op_types() {
     );
     assert_ne!(all["isError"], true, "{all}");
     let text = all["content"][0]["text"].as_str().unwrap().to_string();
-    assert!(text.contains("批量已执行 11 步"), "{text}");
+    assert!(text.contains("批量已执行 12 步"), "{text}");
     assert_ne!(response_png(&all), blank);
     let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
     assert_eq!(response_png(&undone), blank);
@@ -2696,6 +2697,162 @@ fn stdio_draw_batch_accepts_eleven_ops_and_rejects_removed_op_types() {
     assert_eq!(response_png(&still), blank);
     let empty = process.exchange(id + 1, "tools/call", json!({"name":"undo","arguments":{}}));
     assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #64 (T1): `grid` runs end to end over the protocol layer — `create_canvas`
+/// initial ops stamp a legend-mapped character matrix, `draw_batch` mixes a
+/// flipping, scaling grid with other ops and undoes as one step, a ragged
+/// matrix and an unknown legend value are aggregated at their step numbers and
+/// leave the picture untouched, a fully clipped grid warns without failing, and
+/// the tool docs describe the `grid` op and its budgets — kept distinct from
+/// the `preview: "grid"` grid preview mode.
+#[test]
+fn stdio_grid_op_stamps_a_character_matrix_end_to_end() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let black = [0, 0, 0];
+    let red = [0xFC, 0x3D, 0x46];
+    let white = [254, 255, 255];
+
+    // `create_canvas` initial ops accept `grid`: one call draws the matrix and
+    // the initial picture is no undo step.
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","preview":"pixel","ops":[
+            {"type":"grid","x":0,"y":0,"legend":{"a":"纯黑","b":"正红"},"rows":["ab","ba"]}
+        ]}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let text = created["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("可撤回 0 步"), "{text}");
+    let initial_png = response_png(&created);
+    let initial = image::load_from_memory(&initial_png).unwrap().to_rgb8();
+    assert_eq!(cell(&initial, 0, 0), black);
+    assert_eq!(cell(&initial, 1, 0), red);
+    assert_eq!(cell(&initial, 0, 1), red);
+    assert_eq!(cell(&initial, 1, 1), black);
+    assert_eq!(cell(&initial, 2, 0), white);
+
+    // `draw_batch` flips and scales a grid next to other ops in one undo step.
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"preview":"pixel","ops":[
+            {"type":"grid","x":0,"y":0,"legend":{"a":"纯黑","b":"正红"},"rows":["ab"],"scale":2,"flip_x":true},
+            {"type":"pixels","pixels":"3 3 正红"}
+        ]}}),
+    );
+    assert_ne!(drawn["isError"], true, "{drawn}");
+    let text = drawn["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("批量已执行 2 步"), "{text}");
+    assert!(text.contains("可撤回 1 步"), "{text}");
+    let drawn_img = image::load_from_memory(&response_png(&drawn))
+        .unwrap()
+        .to_rgb8();
+    // `ab` flipped left-right is `ba`, each cell a 2×2 block: 正红 owns
+    // (0,0)-(1,1), 纯黑 (2,0)-(3,1), and the triplet landed on (3,3).
+    assert_eq!(cell(&drawn_img, 0, 0), red);
+    assert_eq!(cell(&drawn_img, 1, 1), red);
+    assert_eq!(cell(&drawn_img, 2, 0), black);
+    assert_eq!(cell(&drawn_img, 3, 1), black);
+    assert_eq!(cell(&drawn_img, 3, 3), red);
+    assert_eq!(cell(&drawn_img, 0, 2), white);
+
+    // One undo restores the initial matrix exactly.
+    let undone = process.request(4, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), initial_png);
+
+    // A ragged matrix and an unknown legend value are aggregated at their
+    // 1-based step numbers with candidates, and nothing is drawn.
+    let rejected = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"grid","x":0,"y":0,"legend":{"a":"纯黑"},"rows":["a","aa"]},
+            {"type":"grid","x":0,"y":0,"legend":{"a":"彩虹"},"rows":["a"]}
+        ]}}),
+    );
+    assert!(tool_failed(&rejected), "{rejected}");
+    let text = failure_text(&rejected);
+    assert!(text.contains("批量预校验未通过"), "{text}");
+    assert!(text.contains("- 第 1 步（grid）："), "{text}");
+    assert!(text.contains("第 2 行"), "{text}");
+    assert!(text.contains("- 第 2 步（grid）："), "{text}");
+    assert!(text.contains("最接近的候选"), "{text}");
+    let still = process.request(
+        6,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-grid","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&still), initial_png);
+
+    // A fully clipped grid warns with its 1-based step number instead of
+    // failing, and the second step draws normally.
+    let warned = process.request(
+        7,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"grid","x":200,"y":200,"legend":{"a":"纯黑"},"rows":["a"]},
+            {"type":"pixels","pixels":"3 3 正红"}
+        ]}}),
+    );
+    assert_ne!(warned["isError"], true, "{warned}");
+    let text = warned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+    assert!(text.contains("第 1 步（grid）"), "{text}");
+    assert!(!text.contains("第 2 步"), "{text}");
+
+    // The `draw_batch` description documents the `grid` op, its legend and
+    // budgets — and says outright that the op is not the `preview: "grid"`
+    // preview mode.
+    let listed = process.request(8, "tools/list", json!({}));
+    let batch = tool(&listed, "draw_batch")["description"]
+        .as_str()
+        .unwrap_or_default();
+    for phrase in [
+        "12 种操作",
+        "legend",
+        "- 清为空格",
+        "不是 H2 白豆",
+        "16384",
+        "65536",
+        "flip_x",
+        "scale",
+        "互不相干",
+    ] {
+        assert!(batch.contains(phrase), "{phrase} missing from: {batch}");
+    }
+    let create = tool(&listed, "create_canvas")["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(create.contains("grid"), "{create}");
+
+    // The server instructions carry the same twelve-op list with `grid`.
+    let docs = tempfile::tempdir().expect("instructions output directory");
+    let mut fresh = Process::spawn(
+        docs.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            docs.path().as_os_str(),
+        ],
+    );
+    let initialized = fresh.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "grid-doc-test", "version": "1"}
+        }),
+    );
+    let instructions = initialized["instructions"].as_str().unwrap_or_default();
+    for phrase in ["12 种操作", "字符点阵", "legend", "16384", "互不相干"] {
+        assert!(
+            instructions.contains(phrase),
+            "{phrase} missing from: {instructions}"
+        );
+    }
 }
 
 /// #56 (T1): the server instructions, the five tool descriptions and the
@@ -2782,7 +2939,7 @@ fn stdio_instructions_and_descriptions_only_describe_kept_capabilities() {
 }
 
 /// #41 / #56: every field of every `draw_batch` op still carries a Chinese
-/// `description`, and the eleven kept op wire names stay frozen.
+/// `description`, and the twelve kept op wire names stay frozen.
 #[test]
 fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let output = tempfile::tempdir().expect("output directory");
@@ -2790,7 +2947,7 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
     let listed = process.request(2, "tools/list", json!({}));
     let input = &tool(&listed, "draw_batch")["inputSchema"];
     let variants = batch_ops(input);
-    assert_eq!(variants.len(), 11, "{input}");
+    assert_eq!(variants.len(), 12, "{input}");
 
     // The wire names of the op discriminators stay frozen.
     let kept_ops = [
@@ -2802,6 +2959,7 @@ fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
         "ellipse",
         "diamond",
         "curve",
+        "grid",
         "flood_fill",
         "replace_color",
         "copy_region",
@@ -3028,9 +3186,27 @@ fn stdio_tools_list_declares_machine_readable_schema_constraints() {
     assert_eq!(copy["additionalProperties"], false, "{copy}");
 
     // #56: `DrawOp` reuses the kept request structs, so the batch payloads
-    // publish the same bounds and the eleven frozen op names — the four
+    // publish the same bounds and the twelve frozen op names — the four
     // removed op types are gone from the schema entirely.
-    assert_eq!(variants.len(), 11, "{batch}");
+    assert_eq!(variants.len(), 12, "{batch}");
+
+    // #64 (T1): the `grid` payload publishes the signed anchor range, the
+    // `rows` floor and the 1..=8 `scale` enum.
+    let grid = op_variant(&variants, "grid");
+    for name in ["x", "y"] {
+        let field = resolve(grid, &grid["properties"][name]);
+        assert_eq!(field["type"], "integer", "{name}: {field}");
+        assert_eq!(field["minimum"], -128, "{name}: {field}");
+        assert_eq!(field["maximum"], 256, "{name}: {field}");
+    }
+    let grid_rows = resolve(grid, &grid["properties"]["rows"]);
+    assert_eq!(grid_rows["minItems"], 1, "{grid_rows}");
+    let grid_scale = resolve(grid, &grid["properties"]["scale"]);
+    assert_eq!(
+        grid_scale["enum"],
+        json!([1, 2, 3, 4, 5, 6, 7, 8]),
+        "{grid_scale}"
+    );
 
     // `deny_unknown_fields` stays `additionalProperties: false` everywhere.
     assert_eq!(create["additionalProperties"], false, "{create}");

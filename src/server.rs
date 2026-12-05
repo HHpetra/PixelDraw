@@ -18,9 +18,10 @@ use crate::pattern;
 use crate::schema::{
     Background, CreateCanvasRequest, DrawBatchRequest, DrawCircleRequest, DrawCurveRequest,
     DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawOp, DrawPixelsRequest,
-    DrawRectRequest, DrawTriangleRequest, ExportOutput, FloodFillRequest, ListColorsRequest,
-    MAX_BATCH_OPS, MAX_CURVE_POINTS, ParsedPixels, PreviewMode, RegionRequest, ReplaceColorRequest,
-    ReturnPreview, SaveImageRequest, UndoRequest, parse_batch_pixels,
+    DrawRectRequest, DrawTriangleRequest, ExportOutput, FloodFillRequest, GridRequest,
+    ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, ParsedPixels, PreviewMode, RegionRequest,
+    ReplaceColorRequest, ReturnPreview, SaveImageRequest, UndoRequest, check_grid_budget,
+    parse_batch_pixels,
 };
 
 #[derive(Clone)]
@@ -41,7 +42,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "创建指定尺寸的像素图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明，不计豆数）。可选 background_color 为当前色表的中文名或 MARD 色号：整张铺该色豆；省略时与只传 background 相同。background 为 empty 时不能同时传 background_color。宽和高必须在 1 到 128 之间。(0,0) 为左上角。palette 为色表模式：\"24\"、\"144\" 或 \"221\"，默认 \"221\"。色表在创建时锁定，绘制中途不可更改；要换色表请重新 create_canvas（会覆盖当前图纸）。颜色非法时不创建、不覆盖已有图纸。可选 ops 携带初始绘制（与 draw_batch 的 ops 同构，1 到 1024 步、按顺序原子执行；任一步非法则整次失败，不覆盖已有图纸与历史），成功后初始 ops 就是初始画面、undo 从 0 步开始。可选 preview 取 pixel（8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）；带 ops 时省略默认 pixel，未传 ops 且省略时只返回文本。创建后用 draw_batch 作画，画错可用 undo 撤回；带 ops 的成功文本内含画布摘要。",
+        description = "创建指定尺寸的像素图纸。background 可选 white（默认，H2 白豆）或 empty（空格，不放豆，像素画导出透明，不计豆数）。可选 background_color 为当前色表的中文名或 MARD 色号：整张铺该色豆；省略时与只传 background 相同。background 为 empty 时不能同时传 background_color。宽和高必须在 1 到 128 之间。(0,0) 为左上角。palette 为色表模式：\"24\"、\"144\" 或 \"221\"，默认 \"221\"。色表在创建时锁定，绘制中途不可更改；要换色表请重新 create_canvas（会覆盖当前图纸）。颜色非法时不创建、不覆盖已有图纸。可选 ops 携带初始绘制（与 draw_batch 的 ops 同构、含 grid 字符点阵在内的 12 种操作，1 到 1024 步、按顺序原子执行；任一步非法则整次失败，不覆盖已有图纸与历史），成功后初始 ops 就是初始画面、undo 从 0 步开始。可选 preview 取 pixel（8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）；带 ops 时省略默认 pixel，未传 ops 且省略时只返回文本。创建后用 draw_batch 作画，画错可用 undo 撤回；带 ops 的成功文本内含画布摘要。",
         annotations(
             title = "新建像素图纸",
             read_only_hint = false,
@@ -257,7 +258,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "批量绘制：多笔有序操作一次提交、原子执行，只返回最终一张预览。适合多笔绘制：需要多笔时一次画完，避免拆成多次调用打乱顺序。ops 数组按顺序执行，每项用 type 区分 11 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / replace_color / copy_region（字段见各操作的 Schema 说明）。任一步非法则整批拒绝且画布不变；成功时整批只记一次 undo。执行前预校验并聚合报错：一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。可选 preview 取 pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。成功文本内含画布摘要：宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数（空格不计）与按色表顺序的 code: count 列表。最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号，用 - 清为空格，不是 H2 白豆）；大面积再用图元。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边用 brush=1|2|4|8 控制线宽（向右下扩展 N×N，坐标不必对齐网格），填充与 flood_fill 忽略 brush；pixels 的粗笔刷同样从落点向右下涂满 N×N 并裁剪到画布，不要求网格对齐。7 个图元 line/rect/triangle/circle/ellipse/diamond/curve 的 color 可用 - 挖空为空格（不是 H2 白豆）。它们的坐标（curve 的全部路径点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。circle 用左上角 (x, y) 与直径 diameter；ellipse 用左上角 (x, y)、宽 width、高 height；diamond 用左上角 (x, y) 与外接矩形宽 width、高 height（三者的尺寸均为 ≥1 的整数，超过 512 按 512；ellipse 宽高相等时与同直径的圆逐格相同；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形。flood_fill 从种子点四连通替换同色号区域。replace_color 换色有两种互斥写法：from 与 to 成对给定（把 from 的格子全部改写为 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、A→B 与 B→C 不串色，多个键解析为同一源却映射不同新值按冲突拒绝）；可选含端点区域 x0/y0/x1/y1（4 个坐标全给或全省略，反序归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 二选一），源区域端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空时产生非阻塞警告且不改画布。颜色用当前色表的中文名或 MARD 色号；完整色表调用 list_colors。严格拒绝未知字段。",
+        description = "批量绘制：多笔有序操作一次提交、原子执行，只返回最终一张预览。适合多笔绘制：需要多笔时一次画完，避免拆成多次调用打乱顺序。ops 数组按顺序执行，每项用 type 区分 12 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / flood_fill / replace_color / copy_region（字段见各操作的 Schema 说明；grid 为字符点阵操作，与 preview 的 grid 网格预览模式互不相干）。任一步非法则整批拒绝且画布不变；成功时整批只记一次 undo。执行前预校验并聚合报错：一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。可选 preview 取 pixel（默认，8 倍 PNG）、grid（带 1px 细网格线与外围 0 基坐标标注的 PNG）或 none（只返回文本、不编码 PNG）。成功文本内含画布摘要：宽×高、锁定色表、剩余可撤回步数、已用颜色数、总豆子数（空格不计）与按色表顺序的 code: count 列表。最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点；单个 grid 展开前（行数×列数）不超过 16384 格、单批所有 grid 的非跳过单元（非 . 字符）总数不超过 65536，超出时执行前整批拒绝。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号，用 - 清为空格，不是 H2 白豆）；大面积再用图元。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边用 brush=1|2|4|8 控制线宽（向右下扩展 N×N，坐标不必对齐网格），填充与 flood_fill 忽略 brush；pixels 的粗笔刷同样从落点向右下涂满 N×N 并裁剪到画布，不要求网格对齐。7 个图元 line/rect/triangle/circle/ellipse/diamond/curve 的 color 可用 - 挖空为空格（不是 H2 白豆）。它们的坐标（curve 的全部路径点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。circle 用左上角 (x, y) 与直径 diameter；ellipse 用左上角 (x, y)、宽 width、高 height；diamond 用左上角 (x, y) 与外接矩形宽 width、高 height（三者的尺寸均为 ≥1 的整数，超过 512 按 512；ellipse 宽高相等时与同直径的圆逐格相同；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，填充严格左右、上下对称），fill=false 取该填充的 1 格轮廓。diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形。grid 用多行字符点阵一次画出图案（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到当前色表的规范化色号或 -；- 清为空格（不是 H2 白豆），. 固定跳过不覆盖已有格子；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行剔除后的列数必须一致，空行、行宽不一致或未知字符会报错并指明 1 基行列位置。x、y 为左上角（有界有符号整数 -128..=256，负坐标与右下越界自动裁剪出贴边图形）；可选 scale 为 1 到 8 的逐格放大倍数（默认 1，每格铺成 scale×scale 实心方块），可选 flip_x、flip_y 先于 scale 做左右/上下翻转；legend 的键必须恰好单个字符，不得重定义 .、- 或空白字符。flood_fill 从种子点四连通替换同色号区域。replace_color 换色有两种互斥写法：from 与 to 成对给定（把 from 的格子全部改写为 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、A→B 与 B→C 不串色，多个键解析为同一源却映射不同新值按冲突拒绝）；可选含端点区域 x0/y0/x1/y1（4 个坐标全给或全省略，反序归一化），恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域（dx/dy 或 tx/ty 二选一），源区域端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空时产生非阻塞警告且不改画布。颜色用当前色表的中文名或 MARD 色号；完整色表调用 list_colors。严格拒绝未知字段。",
         annotations(
             title = "批量有序绘制",
             read_only_hint = false,
@@ -450,15 +451,16 @@ impl ServerHandler for PixelDraw {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "PixelDraw：用强约束像素指令绘图，不要直接文生图。共 5 个工具。流程：create_canvas(width, height, palette?, background?, background_color?, ops?, preview?) 建图并锁定色表（ops 可带初始绘制，与 draw_batch 的 ops 同构、按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸；初始 ops 就是初始画面，undo 从 0 步开始；preview 取 pixel/grid/none，带 ops 时默认 pixel，未传 ops 且省略时只回文本）→ draw_batch 多笔一次提交作画（ops 有序数组，原子执行；preview 可选 pixel（默认）/grid/none，成功文本内含画布摘要；多笔请合并进一次调用，禁止并行调用多个工具，会打乱顺序）→ 看 8 倍预览继续修改调整（画错用 undo 撤回）→ save_image 保存。需要查色时用 list_colors（可按 series 过滤色系）。draw_batch 的 ops 用 type 区分 11 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / replace_color / copy_region。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号；用 - 清为空格，不是 H2 白豆），大面积再用图元；7 个几何图元的 color 同样可用 - 挖空为空格。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N 并裁剪；pixels 的粗笔刷同样向右下扩展 N×N 并裁剪到画布，不要求网格对齐）。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y)、宽 width 与高 height，diamond 用左上角 (x,y) 与外接矩形宽 width、高 height（尺寸均为 ≥1 的整数，超过 512 按 512；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，fill=false 取该填充的 1 格轮廓；diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形）。7 个图元 line/rect/triangle/circle/ellipse/diamond/curve 的坐标（curve 的全部路径点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点。flood_fill 从种子点四连通替换同色号区域。replace_color 无状态换色有两种互斥写法：from 与 to 成对给定（把 from 在整张图纸或可选含端点区域 (x0,y0)-(x1,y1)（4 个坐标全给或全省略，反序归一化）内全部改成 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、不串色，同源不同目标按冲突拒绝）；恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域到 dx/dy 或 tx/ty 指定的位置（两组寻址只能给一组），源端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空产生非阻塞警告且不改画布。所有操作严格拒绝未知字段；颜色非法、坐标超出 -128..=256 范围时整批拒绝、画布不变；执行前预校验并聚合报错，一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。draw_batch 最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝。每次成功的 draw_batch 记一步 undo，create_canvas 清空历史，undo 历史最多保留 16 步且撤回后无法再恢复；undo({ steps? }) 撤回最近步骤（默认 1，0 报错）。颜色只用当前锁定色表的中文名或 MARD 色号；完整色表用 list_colors（每行「中文名 色号 #RRGGBB」，series 取 A、B、C、D、E、F、G、H、M）。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both，不覆盖已有文件；return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（output 为 pattern 或 both 时也不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。tools/list 的 JSON Schema 带枚举/范围/长度约束，各工具带标准 MCP Tool Annotations。",
+                "PixelDraw：用强约束像素指令绘图，不要直接文生图。共 5 个工具。流程：create_canvas(width, height, palette?, background?, background_color?, ops?, preview?) 建图并锁定色表（ops 可带初始绘制，与 draw_batch 的 ops 同构、按顺序原子执行，任一步非法则整次失败、不覆盖已有图纸；初始 ops 就是初始画面，undo 从 0 步开始；preview 取 pixel/grid/none，带 ops 时默认 pixel，未传 ops 且省略时只回文本）→ draw_batch 多笔一次提交作画（ops 有序数组，原子执行；preview 可选 pixel（默认）/grid/none，成功文本内含画布摘要；多笔请合并进一次调用，禁止并行调用多个工具，会打乱顺序）→ 看 8 倍预览继续修改调整（画错用 undo 撤回）→ save_image 保存。需要查色时用 list_colors（可按 series 过滤色系）。draw_batch 的 ops 用 type 区分 12 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / flood_fill / replace_color / copy_region（grid 为字符点阵操作，与 preview 的 grid 网格预览模式互不相干）。尽量用 pixels 散点落豆（「x y 颜色」三元组文本，落点坐标同为有界有符号整数 -128..=256、支持负号；用 - 清为空格，不是 H2 白豆），大面积再用图元；7 个几何图元的 color 同样可用 - 挖空为空格。矩形、三角形、圆、椭圆、菱形用 fill=true|false 区分填充/描边；直线、曲线与描边可用 brush=1|2|4|8 控制线宽（从落点向右下扩展 N×N 并裁剪；pixels 的粗笔刷同样向右下扩展 N×N 并裁剪到画布，不要求网格对齐）。circle 用左上角 (x,y) 与直径 diameter，ellipse 用左上角 (x,y)、宽 width 与高 height，diamond 用左上角 (x,y) 与外接矩形宽 width、高 height（尺寸均为 ≥1 的整数，超过 512 按 512；diamond 奇数与偶数宽高都支持，格心落在菱形内才计入，fill=false 取该填充的 1 格轮廓；diamond 的旧参数 cx、cy、rx、ry 已废弃，传入会报错并说明改用 x、y、width、height 外接矩形）。7 个图元 line/rect/triangle/circle/ellipse/diamond/curve 的坐标（curve 的全部路径点同）为有界有符号整数 -128..=256：范围内的负坐标与右下越界自动裁剪出贴边图形，范围外整次拒绝、画布不变；参数合法但裁剪后落入画布 0 格的步骤不报错，成功文本的非阻塞警告段按 1 基步骤序号提示，整批 0 写入不记 undo。curve 的 points 为 [x,y] 列表：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条，最多 1024 个路径点。grid 用多行字符点阵一次画出图案（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到当前色表的规范化色号或 -；- 清为空格（不是 H2 白豆），. 固定跳过不覆盖已有格子；每行先剔除全部 ASCII 空白再按 Unicode 字符计列（可插入空格做视觉分组），各行列数必须一致，空行、行宽不一致或未知字符会报错并指明 1 基行列位置。x、y 为左上角（有界有符号整数 -128..=256，负坐标与右下越界自动裁剪）；可选 scale 为 1 到 8 的逐格放大倍数（默认 1，每格铺成 scale×scale 实心方块），可选 flip_x、flip_y 先于 scale 做左右/上下翻转；legend 的键必须恰好单个字符，不得重定义 .、- 或空白字符。flood_fill 从种子点四连通替换同色号区域。replace_color 无状态换色有两种互斥写法：from 与 to 成对给定（把 from 在整张图纸或可选含端点区域 (x0,y0)-(x1,y1)（4 个坐标全给或全省略，反序归一化）内全部改成 to），或只给非空 map 批量映射（键值都接受中文名、MARD 色号或 -，单遍原子替换、不串色，同源不同目标按冲突拒绝）；恒等映射或 0 匹配不记 undo。copy_region 复制含端点区域到 dx/dy 或 tx/ty 指定的位置（两组寻址只能给一组），源端点必须在画布内、源区域保留；skip_empty 默认 false 目标整块覆盖（空格也覆盖），true 时源空格不覆盖目标格子（透明叠加）；目标矩形允许超出画布并按画布裁剪，完全裁空产生非阻塞警告且不改画布。所有操作严格拒绝未知字段；颜色非法、坐标超出 -128..=256 范围时整批拒绝、画布不变；执行前预校验并聚合报错，一次列出最多前 10 条带步骤序号的错误（还有更多时文末注明总数），未知色号附带最接近的候选色号建议。draw_batch 最多 1024 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；单个 grid 展开前（行数×列数）不超过 16384 格、单批所有 grid 的非跳过单元（非 . 字符）总数不超过 65536，超出时同样执行前整批拒绝。每次成功的 draw_batch 记一步 undo，create_canvas 清空历史，undo 历史最多保留 16 步且撤回后无法再恢复；undo({ steps? }) 撤回最近步骤（默认 1，0 报错）。颜色只用当前锁定色表的中文名或 MARD 色号；完整色表用 list_colors（每行「中文名 色号 #RRGGBB」，series 取 A、B、C、D、E、F、G、H、M）。save_image 的 output 可选 pixel（默认 8 倍 PNG）、pattern（拼豆图纸）或 both，不覆盖已有文件；return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（output 为 pattern 或 both 时也不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。tools/list 的 JSON Schema 带枚举/范围/长度约束，各工具带标准 MCP Tool Annotations。",
             )
     }
 }
 
 /// Pre-execution validation of one `ops` batch, shared by `draw_batch` and
-/// `create_canvas`'s initial `ops`: the step-count limits and the whole-batch
-/// `pixels` budgets (raw bytes and stamps) are enforced before any canvas
-/// work, and every `pixels` payload is parsed exactly once so execution
+/// `create_canvas`'s initial `ops`: the step-count limits, the whole-batch
+/// `pixels` budgets (raw bytes and stamps) and the `grid` budgets (per-grid
+/// expansion cells and the batch non-skip total) are enforced before any
+/// canvas work, and every `pixels` payload is parsed exactly once so execution
 /// replays the parse instead of tokenizing twice.
 fn prepare_ops(ops: &[DrawOp]) -> Result<Vec<Option<ParsedPixels>>, String> {
     if ops.len() > MAX_BATCH_OPS {
@@ -470,7 +472,11 @@ fn prepare_ops(ops: &[DrawOp]) -> Result<Vec<Option<ParsedPixels>>, String> {
     if ops.is_empty() {
         return Err("ops 不能为空。".into());
     }
-    parse_batch_pixels(ops).map_err(|budget| budget.message())
+    let parsed = parse_batch_pixels(ops).map_err(|budget| budget.message())?;
+    // The `grid` budgets are a layer of their own over the `pixels` ones and
+    // run before any canvas work as well.
+    check_grid_budget(ops).map_err(|budget| budget.message())?;
+    Ok(parsed)
 }
 
 /// The clipping-prone ops, by wire name, for the fully-clipped warning list.
@@ -496,6 +502,7 @@ fn op_name(op: &DrawOp) -> &'static str {
         DrawOp::Ellipse(_) => "ellipse",
         DrawOp::Diamond(_) => "diamond",
         DrawOp::Curve(_) => "curve",
+        DrawOp::Grid(_) => "grid",
         DrawOp::FloodFill(_) => "flood_fill",
         DrawOp::ReplaceColor(_) => "replace_color",
         DrawOp::CopyRegion(_) => "copy_region",
@@ -698,6 +705,24 @@ fn apply_draw_op(
             canvas
                 .paint_curve(&path, color, brush)
                 .map(StepOutcome::stamped)
+        }
+        DrawOp::Grid(GridRequest {
+            x,
+            y,
+            legend,
+            rows,
+            scale,
+            flip_x,
+            flip_y,
+        }) => {
+            let outcome =
+                canvas.paint_grid(*x, *y, legend, rows, scale.unwrap_or(1), *flip_x, *flip_y)?;
+            // Like `pixels`: a matrix of all `.` asked for nothing and is not a
+            // clipping warning, while marks that all clipped away are.
+            Ok(StepOutcome {
+                written: outcome.written,
+                clipped_empty: outcome.written == 0 && outcome.requested > 0,
+            })
         }
         DrawOp::FloodFill(FloodFillRequest { x, y, color }) => {
             canvas.flood_fill(*x, *y, color).map(StepOutcome::quiet)
@@ -2806,6 +2831,231 @@ mod tests {
             "{}",
             tool_text(&over_budget)
         );
+    }
+
+    /// #64 (T1): `grid` steps ride the established batch contract — row, legend
+    /// and color errors join the aggregated pre-validation with their 1-based
+    /// step numbers (candidates included) and roll the whole batch back, a
+    /// fully clipped grid warns without failing while an all-`.` grid asks for
+    /// nothing and stays quiet, and one successful batch records exactly one
+    /// undo step that restores the whole picture.
+    #[tokio::test]
+    async fn grid_steps_aggregate_errors_warn_when_clipped_and_undo_as_one() {
+        use std::collections::BTreeMap;
+
+        fn grid(legend: &[(&str, &str)], rows: &[&str], x: i32, y: i32) -> DrawOp {
+            DrawOp::Grid(GridRequest {
+                x,
+                y,
+                legend: legend
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect::<BTreeMap<_, _>>(),
+                rows: rows.iter().map(|row| row.to_string()).collect(),
+                scale: None,
+                flip_x: false,
+                flip_y: false,
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        let blank = server.canvas.lock().unwrap().as_ref().unwrap().codes();
+
+        // Every bad grid is reported at its own step next to a bad non-grid
+        // step, and the batch rolls back completely.
+        let rejected = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    grid(&[("a", "纯黑"), ("b", "纯黑")], &["ab", "a"], 0, 0),
+                    grid(&[("a", "纯黑"), ("b", "纯黑")], &["ab", "bz"], 0, 0),
+                    DrawOp::Line(DrawLineRequest {
+                        x0: 0,
+                        y0: 0,
+                        x1: 1,
+                        y1: 0,
+                        color: "纯黑".into(),
+                        brush: Some(3),
+                    }),
+                    grid(&[("a", "彩虹")], &["a"], 0, 0),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+        let text = tool_text(&rejected);
+        let assert_line = |step: usize, op: &str, reason: &str| {
+            let line = format!("- 第 {step} 步（{op}）：");
+            let at = text
+                .find(&line)
+                .unwrap_or_else(|| panic!("{line} missing from {text}"));
+            assert!(text[at..].contains(reason), "{reason} missing from {text}");
+        };
+        assert_line(1, "grid", "第 2 行");
+        assert_line(2, "grid", "第 2 列");
+        assert_line(3, "line", "笔刷大小无效");
+        assert_line(4, "grid", "最接近的候选");
+        assert!(
+            text.starts_with("批量预校验未通过，整批已拒绝，画布与 undo 历史不变："),
+            "{text}"
+        );
+        {
+            let guard = server.canvas.lock().unwrap();
+            let canvas = guard.as_ref().unwrap();
+            assert_eq!(canvas.codes(), blank);
+            assert_eq!(canvas.undo_len(), 0);
+        }
+
+        // A clipped grid warns with its step number; an all-`.` grid asked for
+        // nothing and stays out of the warning list; the batch records one undo
+        // step for the single bead it wrote.
+        let mixed = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    grid(&[("a", "纯黑")], &["a"], 0, 0),
+                    grid(&[("a", "纯黑")], &["a"], 200, 200),
+                    grid(&[], &["."], 0, 0),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(mixed.is_error, Some(true), "{mixed:?}");
+        let text = tool_text(&mixed);
+        assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
+        assert!(text.contains("第 2 步（grid）"), "{text}");
+        assert!(!text.contains("第 3 步"), "{text}");
+        assert!(text.contains("可撤回 1 步"), "{text}");
+        {
+            let guard = server.canvas.lock().unwrap();
+            assert_eq!(guard.as_ref().unwrap().undo_len(), 1);
+        }
+
+        // A batch that writes nothing at all records no undo step, and undo
+        // takes the mixed batch back to the blank canvas in one call.
+        let nothing = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    grid(&[("a", "纯黑")], &["a"], 200, 200),
+                    grid(&[], &["."], 0, 0),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(nothing.is_error, Some(true), "{nothing:?}");
+        let text = tool_text(&nothing);
+        assert!(text.contains("共绘制 0 个格"), "{text}");
+        assert!(text.contains("第 1 步（grid）"), "{text}");
+        assert!(!text.contains("第 2 步"), "{text}");
+        assert!(text.contains("可撤回 1 步"), "{text}");
+
+        server
+            .undo(Parameters(UndoRequest { steps: None }))
+            .await
+            .unwrap();
+        let guard = server.canvas.lock().unwrap();
+        let canvas = guard.as_ref().unwrap();
+        assert_eq!(canvas.codes(), blank);
+        assert_eq!(canvas.undo_len(), 0);
+    }
+
+    /// #64 (T1): the `grid` budgets reject the whole batch before the first op
+    /// runs — on both entry points — with the grid budget's own message (never
+    /// a `pixels` one), and neither the canvas cells nor the undo history move.
+    #[tokio::test]
+    async fn grid_budgets_reject_the_batch_before_any_step_runs() {
+        use std::collections::BTreeMap;
+
+        fn grid(rows: Vec<String>) -> DrawOp {
+            DrawOp::Grid(GridRequest {
+                x: 0,
+                y: 0,
+                legend: BTreeMap::from([("a".to_string(), "纯黑".to_string())]),
+                rows,
+                scale: None,
+                flip_x: false,
+                flip_y: false,
+            })
+        }
+        fn matrix(rows: usize, cols: usize) -> Vec<String> {
+            (0..rows).map(|_| "a".repeat(cols)).collect()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = PixelDraw::new(dir.path().to_path_buf());
+        create(&server).await;
+        let blank = server.canvas.lock().unwrap().as_ref().unwrap().codes();
+
+        // One grid alone above the expansion cap: step 1 of the batch.
+        let over_single = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![grid(matrix(128, 129))],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(over_single.is_error, Some(true));
+        let text = tool_text(&over_single);
+        assert!(text.contains("grid 预算超限"), "{text}");
+        assert!(text.contains("单个 grid"), "{text}");
+        assert!(text.contains("16384"), "{text}");
+        assert!(text.contains("画布与 undo 历史不变"), "{text}");
+        assert!(!text.contains("pixels 预算超限"), "{text}");
+
+        // Five full grids sum past the batch non-skip total.
+        let over_batch = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![
+                    grid(matrix(128, 128)),
+                    grid(matrix(128, 128)),
+                    grid(matrix(128, 128)),
+                    grid(matrix(128, 128)),
+                    grid(matrix(128, 128)),
+                ],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(over_batch.is_error, Some(true));
+        let text = tool_text(&over_batch);
+        assert!(text.contains("grid 预算超限"), "{text}");
+        assert!(text.contains("非跳过单元"), "{text}");
+        assert!(text.contains("65536"), "{text}");
+
+        // `create_canvas`'s initial ops share the same pre-flight budget and an
+        // over-budget call leaves the current canvas installed.
+        let over_create = server
+            .create_canvas(Parameters(CreateCanvasRequest {
+                ops: Some(vec![grid(matrix(128, 129))]),
+                preview: Some(PreviewMode::None),
+                width: 8,
+                height: 8,
+                palette: Some("24".into()),
+                background: Background::White,
+                background_color: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(over_create.is_error, Some(true));
+        assert!(tool_text(&over_create).contains("grid 预算超限"));
+
+        // Exactly at both caps the batch runs: one 128×128 grid writes what
+        // fits on the 4×4 canvas and records its single undo step.
+        let at_cap = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                preview: Some(PreviewMode::None),
+                ops: vec![grid(matrix(128, 128))],
+            }))
+            .await
+            .unwrap();
+        assert_ne!(at_cap.is_error, Some(true), "{at_cap:?}");
+        let guard = server.canvas.lock().unwrap();
+        let canvas = guard.as_ref().unwrap();
+        assert_ne!(canvas.codes(), blank, "the capped grid must draw");
+        assert_eq!(canvas.undo_len(), 1);
     }
 
     #[tokio::test]
