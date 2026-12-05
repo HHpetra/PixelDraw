@@ -365,7 +365,9 @@ impl Canvas {
     /// RGB of the bead stored in one cell, or `None` for an empty cell.
     ///
     /// Empty cells and `H2` beads stay distinct even though they share a display
-    /// color. O(1): the cell holds the locked palette index.
+    /// color. O(1): the cell holds the locked palette index. Production exports
+    /// read a [`CanvasFrame`] snapshot instead; this seam stays for tests.
+    #[cfg(test)]
     pub fn rgb_at(&self, index: usize) -> Option<[u8; 3]> {
         self.color_at(index).map(|color| color.rgb)
     }
@@ -390,6 +392,7 @@ impl Canvas {
     }
 
     /// Locked palette entry at a cell index, or `None` for an empty cell.
+    #[cfg(test)]
     fn color_at(&self, index: usize) -> Option<&'static Color> {
         self.cells
             .get(index)
@@ -1302,6 +1305,11 @@ impl Canvas {
         Ok(())
     }
 
+    /// Render this canvas at `SCALE` with nearest-neighbor scaling.
+    ///
+    /// Same bytes as [`CanvasFrame::encode_png_8x`]; kept for tests, since
+    /// every production export encodes a [`CanvasFrame`] snapshot.
+    #[cfg(test)]
     pub fn encode_png_8x(&self) -> Result<Vec<u8>, image::ImageError> {
         encode_png_8x_from(self.width, self.height, |index| self.rgb_at(index))
     }

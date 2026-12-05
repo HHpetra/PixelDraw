@@ -2016,3 +2016,1093 @@ fn stdio_large_multi_code_pattern_exports_stay_within_the_cap() {
         sheet.height()
     );
 }
+
+/// Collects the human-readable failure text of a `tools/call` response, no
+/// matter whether the server answered with a JSON-RPC error or a tool error.
+fn failure_text(response: &Value) -> String {
+    let mut text = String::new();
+    if let Some(message) = response["error"]["message"].as_str() {
+        text.push_str(message);
+    }
+    if let Some(blocks) = response["result"]["content"].as_array() {
+        for block in blocks {
+            if let Some(block_text) = block["text"].as_str() {
+                text.push_str(block_text);
+            }
+        }
+    }
+    text
+}
+
+/// Spawns a server writing to `output` and completes the MCP handshake.
+fn handshake(output: &Path) -> Process {
+    let mut process = Process::spawn(
+        output,
+        &[std::ffi::OsStr::new("--output-dir"), output.as_os_str()],
+    );
+    process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "schema-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    process
+}
+
+/// Follows `$ref` chains inside one `inputSchema` document.
+fn resolve<'a>(doc: &'a Value, mut schema: &'a Value) -> &'a Value {
+    while let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        schema = doc
+            .pointer(reference.trim_start_matches('#'))
+            .unwrap_or_else(|| panic!("unresolvable $ref {reference} in {doc}"));
+    }
+    schema
+}
+
+/// The `tools/list` entry of one tool.
+fn tool<'a>(listed: &'a Value, name: &str) -> &'a Value {
+    listed["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"] == name)
+        .unwrap_or_else(|| panic!("{name} tool"))
+}
+
+/// The 13 `draw_batch` op payload schemas, resolved inside the `inputSchema`.
+fn batch_ops(input: &Value) -> Vec<&Value> {
+    let ops = resolve(input, &input["properties"]["ops"]);
+    let items = resolve(input, &ops["items"]);
+    let variants = items["oneOf"].as_array().expect("draw_batch op variants");
+    variants.iter().map(|op| resolve(input, op)).collect()
+}
+
+/// The `draw_batch` op payload schema with the given `type` discriminator.
+fn op_variant<'a>(ops: &[&'a Value], tag: &str) -> &'a Value {
+    ops.iter()
+        .copied()
+        .find(|op| op["properties"]["type"]["const"] == tag)
+        .unwrap_or_else(|| panic!("{tag} op missing"))
+}
+
+/// True when `text` carries at least one CJK ideograph.
+fn has_chinese(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+/// #41, locking #39's result over the wire: every field of every `draw_batch`
+/// op still carries a Chinese `description`, and it is still the very text the
+/// matching single-tool parameter publishes.
+#[test]
+fn stdio_tools_list_describes_every_batch_op_field_in_chinese() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+    let input = &tool(&listed, "draw_batch")["inputSchema"];
+    let variants = batch_ops(input);
+    assert_eq!(variants.len(), 13, "{input}");
+
+    // The wire names of the op discriminators stay frozen.
+    let single_tools = [
+        ("line", "draw_line"),
+        ("rect", "draw_rect"),
+        ("triangle", "draw_triangle"),
+        ("circle", "draw_circle"),
+        ("ellipse", "draw_ellipse"),
+        ("diamond", "draw_diamond"),
+        ("curve", "draw_curve"),
+        ("flood_fill", "flood_fill"),
+        ("fill_background", "fill_background"),
+        ("move_region", "move_region"),
+        ("copy_region", "copy_region"),
+        ("pixels", "draw_pixels"),
+        ("motif", "draw_motif"),
+    ];
+    let mut seen = Vec::new();
+    for op in &variants {
+        let tag = op["properties"]["type"]["const"]
+            .as_str()
+            .expect("type const");
+        seen.push(tag);
+        let tool_name = single_tools
+            .iter()
+            .find(|(name, _)| *name == tag)
+            .unwrap_or_else(|| panic!("unexpected op {tag}"))
+            .1;
+        let description = op["description"].as_str().unwrap_or_default();
+        assert!(
+            has_chinese(description),
+            "{tag} op description lost: {description}"
+        );
+        let single = &tool(&listed, tool_name)["inputSchema"];
+        let mut fields = 0;
+        for (name, property) in op["properties"].as_object().expect("op properties") {
+            if name == "type" {
+                continue;
+            }
+            fields += 1;
+            let description = property["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{tag}.{name} lost its description");
+            assert!(
+                has_chinese(description),
+                "{tag}.{name} description is not Chinese: {description}"
+            );
+            assert!(
+                single["properties"].get(name).is_some(),
+                "{tag}.{name} has no {tool_name} counterpart: {}",
+                single["properties"]
+            );
+            let expected = &resolve(single, &single["properties"][name])["description"];
+            assert_eq!(
+                &property["description"], expected,
+                "{tag}.{name} drifted from {tool_name}"
+            );
+        }
+        assert!(fields > 0, "{tag} declared no payload fields");
+    }
+    seen.sort_unstable();
+    let mut expected: Vec<&str> = single_tools.iter().map(|(name, _)| *name).collect();
+    expected.sort_unstable();
+    assert_eq!(seen, expected);
+}
+
+/// #41: the JSON Schemas on the wire carry machine-readable bounds — the
+/// `palette` enum, the 1..=128 canvas sides, the >= 1 diameter and ellipse
+/// sides (without the wrong 128 bound), the `brush` enum, `points` / `ops`
+/// length bounds and `steps >= 1` — on the single tools and inside the
+/// `draw_batch` op payloads alike, `additionalProperties: false` survives, and
+/// the constraints stay declarations only: the runtime still accepts exactly
+/// the inputs `PaletteMode::parse` has always accepted.
+#[test]
+fn stdio_tools_list_declares_machine_readable_schema_constraints() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+
+    for name in ["create_canvas", "list_colors"] {
+        let input = &tool(&listed, name)["inputSchema"];
+        let palette = resolve(input, &input["properties"]["palette"]);
+        assert_eq!(
+            palette["enum"],
+            json!(["24", "144", "221"]),
+            "{name}: {palette}"
+        );
+    }
+
+    let create = &tool(&listed, "create_canvas")["inputSchema"];
+    for name in ["width", "height"] {
+        let side = &create["properties"][name];
+        assert_eq!(side["minimum"], 1, "{name}: {side}");
+        assert_eq!(side["maximum"], 128, "{name}: {side}");
+    }
+
+    let circle = &tool(&listed, "draw_circle")["inputSchema"];
+    let diameter = &circle["properties"]["diameter"];
+    assert_eq!(diameter["minimum"], 1, "{diameter}");
+    // Values above 512 clamp at runtime instead of being rejected, so neither
+    // the diameter nor the ellipse sides declare a maximum (never 128).
+    assert!(diameter.get("maximum").is_none(), "{diameter}");
+    let ellipse = &tool(&listed, "draw_ellipse")["inputSchema"];
+    for name in ["width", "height"] {
+        let side = &ellipse["properties"][name];
+        assert_eq!(side["minimum"], 1, "{name}: {side}");
+        assert!(side.get("maximum").is_none(), "{name}: {side}");
+    }
+
+    for name in [
+        "draw_pixels",
+        "draw_line",
+        "draw_rect",
+        "draw_triangle",
+        "draw_circle",
+        "draw_ellipse",
+        "draw_diamond",
+        "draw_curve",
+    ] {
+        let input = &tool(&listed, name)["inputSchema"];
+        let brush = resolve(input, &input["properties"]["brush"]);
+        assert_eq!(brush["enum"], json!([1, 2, 4, 8]), "{name}: {brush}");
+    }
+
+    let points = &tool(&listed, "draw_curve")["inputSchema"]["properties"]["points"];
+    assert_eq!(points["minItems"], 2, "{points}");
+    assert_eq!(points["maxItems"], 1024, "{points}");
+
+    let batch = &tool(&listed, "draw_batch")["inputSchema"];
+    let ops = &batch["properties"]["ops"];
+    assert_eq!(ops["minItems"], 1, "{ops}");
+    assert_eq!(ops["maxItems"], 256, "{ops}");
+
+    let steps = &tool(&listed, "undo")["inputSchema"]["properties"]["steps"];
+    assert_eq!(steps["minimum"], 1, "{steps}");
+
+    // `DrawOp` reuses the single-tool request structs, so the batch payloads
+    // publish the same bounds and `draw_motif` keeps its untouched ranges.
+    let variants = batch_ops(batch);
+    assert_eq!(variants.len(), 13, "{batch}");
+    let circle_op = op_variant(&variants, "circle");
+    assert_eq!(circle_op["properties"]["diameter"]["minimum"], 1);
+    for name in ["width", "height"] {
+        assert_eq!(
+            op_variant(&variants, "ellipse")["properties"][name]["minimum"],
+            1
+        );
+    }
+    for tag in [
+        "pixels", "line", "rect", "triangle", "circle", "ellipse", "diamond", "curve",
+    ] {
+        let brush = &op_variant(&variants, tag)["properties"]["brush"];
+        assert_eq!(brush["enum"], json!([1, 2, 4, 8]), "{tag}: {brush}");
+    }
+    let curve_op = &op_variant(&variants, "curve")["properties"]["points"];
+    assert_eq!(curve_op["minItems"], 2, "{curve_op}");
+    assert_eq!(curve_op["maxItems"], 1024, "{curve_op}");
+    let motif_op = op_variant(&variants, "motif");
+    for (name, max) in [("scale", 8), ("face", 6)] {
+        let field = &motif_op["properties"][name];
+        assert_eq!(field["minimum"], 1, "{name}: {field}");
+        assert_eq!(field["maximum"], max, "{name}: {field}");
+    }
+
+    // `deny_unknown_fields` stays `additionalProperties: false` everywhere.
+    assert_eq!(create["additionalProperties"], false, "{create}");
+    assert_eq!(circle["additionalProperties"], false, "{circle}");
+    assert_eq!(circle_op["additionalProperties"], false, "{circle_op}");
+
+    // The bounds express the contract, they are not a new runtime gate: the
+    // trimmed and blank `palette` values `PaletteMode::parse` has always taken
+    // still work, and an unknown mode still fails with the same message.
+    let padded = process.request(
+        3,
+        "tools/call",
+        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "  24  "}}),
+    );
+    assert_ne!(padded["isError"], true, "{padded}");
+    assert!(
+        padded["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("已锁定 24 色模式")
+    );
+    let blank = process.request(
+        4,
+        "tools/call",
+        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "  "}}),
+    );
+    assert_ne!(blank["isError"], true, "{blank}");
+    assert!(
+        blank["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("已锁定 221 色模式")
+    );
+    let unknown = process.exchange(
+        5,
+        "tools/call",
+        json!({"name": "create_canvas", "arguments": {"width": 4, "height": 4, "palette": "25"}}),
+    );
+    assert!(tool_failed(&unknown), "{unknown}");
+    let text = failure_text(&unknown);
+    assert!(text.contains("色表参数无效"), "{text}");
+}
+
+/// #41: all 17 tools (18 on the wire — `move_region` and `copy_region` share
+/// one request struct but are separate tools) carry standard MCP Tool
+/// Annotations: `list_colors` is the single read-only tool, `create_canvas` /
+/// `fill_background` / `undo` are destructive, every drawing and transplant
+/// tool is non-idempotent, and only `save_image` reaches outside the canvas.
+#[test]
+fn stdio_every_tool_declares_standard_mcp_annotations() {
+    let output = tempfile::tempdir().expect("output directory");
+    let mut process = handshake(output.path());
+    let listed = process.request(2, "tools/list", json!({}));
+
+    // name, title, readOnlyHint, destructiveHint, idempotentHint, openWorldHint
+    let expected: [(&str, &str, bool, bool, bool, bool); 18] = [
+        ("create_canvas", "新建像素图纸", false, true, false, false),
+        ("list_colors", "查询色表", true, false, true, false),
+        ("draw_pixels", "像素落点绘制", false, false, false, false),
+        ("draw_line", "绘制直线", false, false, false, false),
+        ("draw_rect", "绘制矩形", false, false, false, false),
+        ("draw_triangle", "绘制三角形", false, false, false, false),
+        ("draw_circle", "绘制像素圆", false, false, false, false),
+        ("draw_ellipse", "绘制椭圆", false, false, false, false),
+        ("draw_diamond", "绘制像素菱形", false, false, false, false),
+        ("draw_motif", "盖预置小图形", false, false, false, false),
+        ("draw_curve", "绘制曲线", false, false, false, false),
+        ("flood_fill", "油漆桶填充", false, false, false, false),
+        ("fill_background", "覆盖背景色", false, true, false, false),
+        ("move_region", "移动矩形区域", false, false, false, false),
+        ("copy_region", "复制矩形区域", false, false, false, false),
+        ("draw_batch", "批量有序绘制", false, false, false, false),
+        ("undo", "撤回绘制步骤", false, true, false, false),
+        ("save_image", "导出 PNG 图像", false, false, false, true),
+    ];
+    let tools = listed["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), expected.len(), "{listed}");
+    for (name, title, read_only, destructive, idempotent, open_world) in expected {
+        let annotations = &tool(&listed, name)["annotations"];
+        assert!(annotations.is_object(), "{name} has no annotations");
+        assert_eq!(annotations["title"], title, "{name}");
+        assert_ne!(
+            annotations["title"], name,
+            "{name} annotations must not repeat the tool name"
+        );
+        assert_eq!(annotations["readOnlyHint"], read_only, "{name}");
+        assert_eq!(annotations["destructiveHint"], destructive, "{name}");
+        assert_eq!(annotations["idempotentHint"], idempotent, "{name}");
+        assert_eq!(annotations["openWorldHint"], open_world, "{name}");
+    }
+
+    let read_only: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
+        .collect();
+    assert_eq!(read_only.len(), 1, "{read_only:?}");
+    assert_eq!(read_only[0]["name"], "list_colors");
+    let open_world: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool["annotations"]["openWorldHint"] == true)
+        .collect();
+    assert_eq!(open_world.len(), 1, "{open_world:?}");
+    assert_eq!(open_world[0]["name"], "save_image");
+    let mut destructive: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool["annotations"]["destructiveHint"] == true)
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect();
+    destructive.sort_unstable();
+    assert_eq!(
+        destructive,
+        ["create_canvas", "fill_background", "undo"],
+        "{destructive:?}"
+    );
+    let mut idempotent: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool["annotations"]["idempotentHint"] == true)
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect();
+    idempotent.sort_unstable();
+    assert_eq!(idempotent, ["list_colors"], "{idempotent:?}");
+}
+
+/// A typo'd or retired parameter must fail the whole single-tool call with an
+/// explicit unknown-field error — never be silently ignored — and the canvas
+/// and the undo history must stay exactly as they were.
+#[test]
+fn stdio_single_tools_reject_unknown_fields_without_touching_the_canvas() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"unknown-fields-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let blank = response_png(&created);
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 纯黑"}}),
+    );
+    let painted = response_png(&drawn);
+
+    let bad = [
+        (
+            "create_canvas",
+            json!({"width":4,"height":4,"bg_color":"正红"}),
+            "bg_color",
+        ),
+        ("list_colors", json!({"format":"hex"}), "format"),
+        (
+            "draw_pixels",
+            json!({"pixels":"1 0 正红","width":2}),
+            "width",
+        ),
+        (
+            "draw_line",
+            json!({"x0":0,"y0":0,"x1":3,"y1":0,"color":"正红","width":2}),
+            "width",
+        ),
+        (
+            "draw_rect",
+            json!({"x0":0,"y0":0,"x1":3,"y1":3,"color":"正红","fill":true,"bg_color":"正红"}),
+            "bg_color",
+        ),
+        (
+            "draw_triangle",
+            json!({"x0":0,"y0":0,"x1":3,"y1":0,"x2":0,"y2":3,"color":"正红","fill":false,"width":2}),
+            "width",
+        ),
+        (
+            "draw_circle",
+            json!({"x":0,"y":0,"diameter":4,"color":"正红","fill":true,"radius":2}),
+            "radius",
+        ),
+        (
+            "draw_ellipse",
+            json!({"x":0,"y":0,"width":4,"height":4,"color":"正红","fill":true,"rx":2}),
+            "rx",
+        ),
+        (
+            "draw_diamond",
+            json!({"cx":2,"cy":2,"rx":1,"ry":1,"color":"正红","fill":true,"radius":1}),
+            "radius",
+        ),
+        (
+            "draw_motif",
+            json!({"name":"十字","x":0,"y":0,"color":"正红","brush":1}),
+            "brush",
+        ),
+        (
+            "draw_curve",
+            json!({"points":[[0,0],[4,4]],"color":"正红","width":2}),
+            "width",
+        ),
+        ("undo", json!({"count":1}), "count"),
+        (
+            "flood_fill",
+            json!({"x":0,"y":0,"color":"正红","tolerance":2}),
+            "tolerance",
+        ),
+        (
+            "fill_background",
+            json!({"color":"正红","bg_color":"正红"}),
+            "bg_color",
+        ),
+        (
+            "move_region",
+            json!({"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}),
+            "offset_x",
+        ),
+        (
+            "copy_region",
+            json!({"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}),
+            "offset_x",
+        ),
+        (
+            "save_image",
+            json!({"filename":"typo","format":"png"}),
+            "format",
+        ),
+    ];
+    let mut id = 4u64;
+    for (name, arguments, field) in bad {
+        let response = process.exchange(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        );
+        id += 1;
+        assert!(tool_failed(&response), "{name} {arguments} -> {response}");
+        let text = failure_text(&response);
+        assert!(text.contains("unknown field"), "{name} -> {text}");
+        assert!(text.contains(field), "{name} -> {text}");
+    }
+    assert_eq!(
+        std::fs::read_dir(output.path()).unwrap().count(),
+        0,
+        "the rejected save_image must not write a file"
+    );
+
+    // The canvas is exactly the painted one and the history holds only the one
+    // step from draw_pixels: the rejects recorded nothing.
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"single-typo","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(response_png(&still), painted);
+    let undone = process.request(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    id += 1;
+    assert_eq!(response_png(&undone), blank);
+    let empty = process.exchange(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// `draw_batch` applies the same unknown-field rule to every op payload —
+/// including the retired circle/ellipse `cx`/`cy`/`radius`/`rx`/`ry` — while
+/// the diamond half-axes `rx`/`ry` stay legal, and a rejected batch touches
+/// neither the canvas nor the undo history.
+#[test]
+fn stdio_batch_ops_reject_unknown_fields_without_touching_the_canvas() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"batch-unknown-fields-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let blank = response_png(&created);
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 纯黑"}}),
+    );
+    let painted = response_png(&drawn);
+
+    let circle = r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"正红","fill":true"#;
+    let ellipse =
+        r#"{"type":"ellipse","x":0,"y":0,"width":4,"height":4,"color":"正红","fill":true"#;
+    let bad: [(&str, &str); 21] = [
+        (
+            r#"{"type":"line","x0":0,"y0":0,"x1":3,"y1":0,"color":"正红","width":2}"#,
+            "width",
+        ),
+        (
+            r#"{"type":"rect","x0":0,"y0":0,"x1":3,"y1":3,"color":"正红","fill":true,"border":1}"#,
+            "border",
+        ),
+        (
+            r#"{"type":"triangle","x0":0,"y0":0,"x1":3,"y1":0,"x2":0,"y2":3,"color":"正红","fill":false,"width":2}"#,
+            "width",
+        ),
+        (&format!("{circle},\"cx\":0}}"), "cx"),
+        (&format!("{circle},\"cy\":0}}"), "cy"),
+        (&format!("{circle},\"radius\":2}}"), "radius"),
+        (&format!("{circle},\"rx\":2}}"), "rx"),
+        (&format!("{circle},\"ry\":2}}"), "ry"),
+        (&format!("{ellipse},\"cx\":0}}"), "cx"),
+        (&format!("{ellipse},\"cy\":0}}"), "cy"),
+        (&format!("{ellipse},\"radius\":2}}"), "radius"),
+        (&format!("{ellipse},\"rx\":2}}"), "rx"),
+        (&format!("{ellipse},\"ry\":2}}"), "ry"),
+        (
+            r#"{"type":"diamond","cx":2,"cy":2,"rx":1,"ry":1,"color":"正红","fill":true,"radius":1}"#,
+            "radius",
+        ),
+        (
+            r#"{"type":"curve","points":[[0,0],[4,4]],"color":"正红","width":2}"#,
+            "width",
+        ),
+        (
+            r#"{"type":"flood_fill","x":0,"y":0,"color":"正红","tolerance":2}"#,
+            "tolerance",
+        ),
+        (
+            r#"{"type":"fill_background","color":"正红","bg_color":"正红"}"#,
+            "bg_color",
+        ),
+        (
+            r#"{"type":"move_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}"#,
+            "offset_x",
+        ),
+        (
+            r#"{"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0,"offset_x":1}"#,
+            "offset_x",
+        ),
+        (
+            r#"{"type":"pixels","pixels":"1 0 正红","width":2}"#,
+            "width",
+        ),
+        (
+            r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"正红","brush":1}"#,
+            "brush",
+        ),
+    ];
+    let mut id = 4u64;
+    for (op, field) in bad {
+        let response = process.exchange(
+            id,
+            "tools/call",
+            json!({
+                "name": "draw_batch",
+                "arguments": {"ops": [
+                    {"type":"pixels","pixels":"3 0 正红"},
+                    serde_json::from_str::<Value>(op).unwrap()
+                ]}
+            }),
+        );
+        id += 1;
+        assert!(tool_failed(&response), "{op} -> {response}");
+        let text = failure_text(&response);
+        assert!(text.contains("unknown field"), "{op} -> {text}");
+        assert!(text.contains(field), "{op} -> {text}");
+    }
+
+    // Rejected batches left the canvas and the single undo step untouched.
+    let still = process.request(
+        id,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"batch-typo","output":"pixel"}}),
+    );
+    id += 1;
+    assert_eq!(response_png(&still), painted);
+
+    // The diamond half-axes rx/ry remain the legal parameters: one batch step.
+    let diamond = process.request(
+        id,
+        "tools/call",
+        json!({
+            "name": "draw_batch",
+            "arguments": {"ops": [
+                {"type":"diamond","cx":4,"cy":4,"rx":1,"ry":0,"color":"A4","fill":true}
+            ]}
+        }),
+    );
+    id += 1;
+    assert_ne!(diamond["isError"], true, "{diamond}");
+    let undone = process.request(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    id += 1;
+    assert_eq!(response_png(&undone), painted);
+    let undone = process.request(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    id += 1;
+    assert_eq!(response_png(&undone), blank);
+    let empty = process.exchange(id, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #40: `draw_curve` accepts at most 1024 path points, in the single tool and
+/// in the `draw_batch` `curve` op alike. An over-long path is a tool error that
+/// names the cap, the new limits are visible in the tool descriptions, and the
+/// rejected calls change neither the canvas nor the undo history.
+#[test]
+fn stdio_curve_point_cap_rejects_single_and_batch_paths() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"curve-cap-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+
+    let listed = process.request(2, "tools/list", json!({}));
+    let tools = listed["tools"].as_array().expect("tools");
+    let description = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} tool"))["description"]
+            .as_str()
+            .expect("tool description")
+            .to_string()
+    };
+    assert!(description("draw_curve").contains("1024"));
+    let batch_description = description("draw_batch");
+    assert!(
+        batch_description.contains("2 MiB（2097152 字节）"),
+        "{batch_description}"
+    );
+    assert!(batch_description.contains("65536"), "{batch_description}");
+    assert!(batch_description.contains("1024"), "{batch_description}");
+    assert!(description("undo").contains("大于等于 1"));
+
+    let created = process.request(
+        3,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let blank = response_png(&created);
+    let drawn = process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 纯黑"}}),
+    );
+    let painted = response_png(&drawn);
+
+    let points: Vec<Value> = (0..1025).map(|i| json!([i % 8, i / 8 % 8])).collect();
+    assert_eq!(points.len(), 1025);
+    let single = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"draw_curve","arguments":{"points":points.clone(),"color":"正红"}}),
+    );
+    assert!(tool_failed(&single), "{single}");
+    let text = failure_text(&single);
+    assert!(text.contains("曲线最多允许"), "{text}");
+    assert!(text.contains("1024"), "{text}");
+
+    let batch = process.exchange(
+        6,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":"7 7 明黄"},
+            {"type":"curve","points":points,"color":"正红"}
+        ]}}),
+    );
+    assert!(tool_failed(&batch), "{batch}");
+    let text = failure_text(&batch);
+    assert!(text.contains("整批已拒绝"), "{text}");
+    assert!(text.contains("1024"), "{text}");
+
+    // The rejected calls painted nothing and recorded no step: the canvas is
+    // still the one-bead picture with exactly one undo step.
+    let still = process.request(
+        7,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"curve-cap","output":"pixel"}}),
+    );
+    assert_eq!(response_png(&still), painted);
+    let undone = process.request(8, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), blank);
+    let empty = process.exchange(9, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #40: one `draw_batch` shares a `pixels` budget — at most 2 MiB of raw
+/// `pixels` bytes and 65536 parsed stamps summed over every `pixels` op —
+/// enforced before the first op runs, so an over-budget batch changes neither
+/// the canvas nor the undo history.
+#[test]
+fn stdio_batch_pixels_budget_rejects_aggregate_bytes_and_stamps() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"batch-budget-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let blank = response_png(&created);
+    let drawn = process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 纯黑"}}),
+    );
+    let painted = response_png(&drawn);
+
+    // Two 1 MiB payloads plus one more byte exceed the 2 MiB byte budget while
+    // every single payload stays inside its own per-call limit.
+    let mib = " ".repeat(1024 * 1024);
+    let bytes = process.exchange(
+        4,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":mib.clone()},
+            {"type":"pixels","pixels":mib},
+            {"type":"pixels","pixels":" "}
+        ]}}),
+    );
+    assert!(tool_failed(&bytes), "{bytes}");
+    let text = failure_text(&bytes);
+    assert!(text.contains("2 MiB（2097152 字节）"), "{text}");
+    assert!(text.contains("2097153"), "{text}");
+
+    // 40000 + 25537 stamps across two ops exceed the 65536-stamp budget.
+    let stamps = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"draw_batch","arguments":{"ops":[
+            {"type":"pixels","pixels":"0 0 H2 ".repeat(40000)},
+            {"type":"pixels","pixels":"0 0 H2 ".repeat(25537)}
+        ]}}),
+    );
+    assert!(tool_failed(&stamps), "{stamps}");
+    let text = failure_text(&stamps);
+    assert!(text.contains("65536"), "{text}");
+    assert!(text.contains("65537"), "{text}");
+
+    // Both batches were rejected before executing: canvas and history are the
+    // one-bead picture with exactly one undo step.
+    let still = process.request(
+        6,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"budget-still","output":"pixel"}}),
+    );
+    assert_eq!(response_png(&still), painted);
+    let undone = process.request(7, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&undone), blank);
+    let empty = process.exchange(8, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+/// #40: `undo({ steps: 0 })` is a tool error demanding `>= 1` and reverts
+/// nothing; omitting `steps` still reverts exactly one step, and `steps` beyond
+/// the history still reverts every available step.
+#[test]
+fn stdio_undo_rejects_zero_steps_without_reverting_anything() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"undo-zero-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24"}}),
+    );
+    let blank = response_png(&created);
+    let first = response_png(&process.request(
+        3,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"0 0 纯黑"}}),
+    ));
+    let second = response_png(&process.request(
+        4,
+        "tools/call",
+        json!({"name":"draw_pixels","arguments":{"pixels":"3 3 正红"}}),
+    ));
+
+    let zero = process.exchange(
+        5,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":0}}),
+    );
+    assert!(tool_failed(&zero), "{zero}");
+    let text = failure_text(&zero);
+    assert!(text.contains("大于等于 1"), "{text}");
+
+    // Nothing was reverted: both steps are still there.
+    let still = process.request(
+        6,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"undo-zero","output":"pixel"}}),
+    );
+    assert_eq!(response_png(&still), second);
+    let one = process.request(7, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert_eq!(response_png(&one), first);
+    let rest = process.request(
+        8,
+        "tools/call",
+        json!({"name":"undo","arguments":{"steps":2}}),
+    );
+    assert_eq!(response_png(&rest), blank);
+    let empty = process.exchange(9, "tools/call", json!({"name":"undo","arguments":{}}));
+    assert!(tool_failed(&empty), "{empty}");
+}
+
+#[test]
+fn stdio_save_image_rejects_empty_stems_and_dot_dash_prefixed_names() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"filename-rules-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4}}),
+    );
+    let mut id = 2;
+    for (filename, mode) in [
+        (".png", "both"),
+        ("..png", "both"),
+        (".a.png", "pixel"),
+        (".hidden.png", "pixel"),
+        ("-a.png", "both"),
+        ("-foo.png", "pixel"),
+    ] {
+        id += 1;
+        let saved = process.request(
+            id,
+            "tools/call",
+            json!({"name":"save_image","arguments":{"filename":filename,"output":mode}}),
+        );
+        assert_eq!(saved["isError"], true, "{filename} -> {saved}");
+    }
+    assert_eq!(
+        std::fs::read_dir(output.path()).unwrap().count(),
+        0,
+        "a rejected save_image must leave no file (and no temp file) behind"
+    );
+}
+
+#[test]
+fn stdio_save_image_reports_lowercase_output_and_paired_names() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"output-mode-text-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4}}),
+    );
+    let pixel = process.request(
+        3,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"lower-pixel","output":"pixel"}}),
+    );
+    assert_ne!(pixel["isError"], true, "{pixel}");
+    let text = pixel["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("output=pixel"), "{text}");
+    assert!(!text.contains("output=Pixel"), "{text}");
+    let both = process.request(
+        4,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"lower-both","output":"both"}}),
+    );
+    assert_ne!(both["isError"], true, "{both}");
+    let text = both["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("output=both"), "{text}");
+    assert!(!text.contains("output=Both"), "{text}");
+    // The companion is the base plus `-pattern` before the extension.
+    assert!(text.contains("lower-both.png"), "{text}");
+    assert!(text.contains("lower-both-pattern.png"), "{text}");
+    assert!(std::fs::read(output.path().join("lower-both.png")).is_ok());
+    assert!(std::fs::read(output.path().join("lower-both-pattern.png")).is_ok());
+    assert!(!output.path().join("lower-both-pattern-1.png").exists());
+}
+
+#[test]
+fn stdio_save_image_preflights_an_explicit_collision_before_writing() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = Process::spawn(
+        output.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(1,"initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"collision-preflight-test","version":"1"}}));
+    process.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4}}),
+    );
+    std::fs::write(output.path().join("taken-pattern.png"), b"keep").unwrap();
+    let saved = process.request(
+        3,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"taken","output":"both"}}),
+    );
+    assert_eq!(saved["isError"], true, "{saved}");
+    let text = saved["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("已存在"), "{text}");
+    assert!(
+        saved["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|block| block["type"] != "image"),
+        "the preflight error must not encode or return any PNG: {saved}"
+    );
+    assert!(!output.path().join("taken.png").exists());
+    assert_eq!(
+        std::fs::read(output.path().join("taken-pattern.png")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(
+        std::fs::read_dir(output.path()).unwrap().count(),
+        1,
+        "the collision preflight leaves no partial file and no temp file"
+    );
+}
+
+/// #43: `--version` / `-V` print `pixeldraw <version>` and exit 0 without a
+/// JSON-RPC handshake. The CLI decides the info commands before it resolves
+/// the default output directory, so `current_dir()` cannot affect them (the
+/// "current_dir() runs only on the default branch" fact is pinned by the unit
+/// tests in `src/main.rs`, which also drive these paths with a failing
+/// `current_dir`).
+#[test]
+fn cli_version_prints_the_version_without_a_handshake() {
+    let cwd = tempfile::tempdir().expect("working directory");
+    for flag in ["--version", "-V"] {
+        let mut version = Process::spawn(cwd.path(), &[std::ffi::OsStr::new(flag)]);
+        let line = version
+            .stdout
+            .recv_timeout(TIMEOUT)
+            .expect("version stdout timed out or closed")
+            .expect("read version");
+        assert_eq!(line, format!("pixeldraw {}", env!("CARGO_PKG_VERSION")));
+        assert!(version.wait().success(), "{flag} must exit 0");
+        // That line is everything the command says: no JSON-RPC follows.
+        assert!(
+            version.stdout.recv_timeout(TIMEOUT).is_err(),
+            "{flag} must not start a JSON-RPC handshake"
+        );
+    }
+}
+
+/// #43: an explicit `--output-dir` is used verbatim and never falls back to the
+/// default `<cwd>/output` branch: the exports land in the named directory and
+/// the working directory stays untouched (no `output` directory appears in
+/// it).
+#[test]
+fn explicit_output_dir_lands_exports_without_touching_the_working_directory() {
+    let cwd = tempfile::tempdir().expect("working directory");
+    let output = tempfile::tempdir().expect("explicit output directory");
+    assert_ne!(output.path(), cwd.path());
+    let mut process = Process::spawn(
+        cwd.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            output.path().as_os_str(),
+        ],
+    );
+    process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "explicit-output-dir-test", "version": "1"}
+        }),
+    );
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":4,"height":4}}),
+    );
+    assert_ne!(created["isError"], true, "{created}");
+    let saved = process.request(
+        3,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"explicit-dir","output":"both"}}),
+    );
+    assert_ne!(saved["isError"], true, "{saved}");
+    for name in ["explicit-dir.png", "explicit-dir-pattern.png"] {
+        assert!(
+            output.path().join(name).is_file(),
+            "{name} must land in the explicit --output-dir"
+        );
+    }
+    assert!(
+        !cwd.path().join("output").exists(),
+        "the default <cwd>/output branch must not run for an explicit --output-dir"
+    );
+    assert_eq!(
+        std::fs::read_dir(cwd.path()).unwrap().count(),
+        0,
+        "the working directory stays untouched"
+    );
+}
