@@ -194,6 +194,44 @@ pub struct ReplaceOutcome {
     pub y1: u32,
 }
 
+/// Result of [`Canvas::flip_region`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlipOutcome {
+    /// Cells whose bead value changed. Zero when the flip left the region
+    /// identical to itself — an already mirrored region or a 1×1 region.
+    pub written: usize,
+    /// Normalized inclusive bounds of the flipped region.
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+/// Mirror axis of [`Canvas::flip_region`], parsed from the wire spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlipAxis {
+    /// Left-right, about the region's vertical center axis.
+    Horizontal,
+    /// Top-bottom, about the region's horizontal center axis.
+    Vertical,
+}
+
+impl FlipAxis {
+    /// Parse `horizontal` / `vertical`, ignoring surrounding whitespace and
+    /// case like the `series` filter. Anything else rejects the whole call.
+    fn parse(input: &str) -> Result<Self, CanvasError> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "horizontal" => Ok(Self::Horizontal),
+            "vertical" => Ok(Self::Vertical),
+            _ => Err(CanvasError::InvalidOp {
+                message: format!(
+                    "翻转轴向「{input}」无效：axis 只能是 horizontal（沿垂直中轴左右翻转）或 vertical（沿水平中轴上下翻转）。"
+                ),
+            }),
+        }
+    }
+}
+
 /// One grid cell.
 ///
 /// `None` is an empty cell (空格, no bead). `Some(index + 1)` is the cell's entry
@@ -1280,6 +1318,85 @@ impl Canvas {
         }
         self.commit_undo(snapshot);
         Ok(ReplaceOutcome { written, ..outcome })
+    }
+
+    /// Mirror one inclusive rectangle in place about its own center axis.
+    ///
+    /// `axis` is `horizontal` (left-right, about the vertical center axis) or
+    /// `vertical` (top-bottom, about the horizontal center axis), spelled like
+    /// the wire parameter and validated before any cell is read. Reversed
+    /// endpoints are normalized like the transplant tools, and an endpoint
+    /// outside the canvas rejects the call with nothing written. The block
+    /// flips as a whole — empty cells and white beads move along with colored
+    /// beads — and, per ADR-0001, the region is passed in on every call: no
+    /// selection state is kept.
+    ///
+    /// The remembered background color is never changed. A flip whose result
+    /// is identical to the region before it (an already mirrored region, a
+    /// 1×1 region) writes nothing, records no undo step and keeps the redo
+    /// stack; an effective flip records one undo step through the shared
+    /// commit entry, which drops the redo stack. Inside a batch the writes
+    /// join the batch step instead.
+    pub fn flip_region(
+        &mut self,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+        axis: &str,
+    ) -> Result<FlipOutcome, CanvasError> {
+        let axis = FlipAxis::parse(axis)?;
+        self.require_point(x0, y0)?;
+        self.require_point(x1, y1)?;
+        let (left, top, right, bottom) =
+            shapes::rect_bounds(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+        let (sx0, sy0, sx1, sy1) = (left as u32, top as u32, right as u32, bottom as u32);
+        let outcome = FlipOutcome {
+            written: 0,
+            x0: sx0,
+            y0: sy0,
+            x1: sx1,
+            y1: sy1,
+        };
+        let width = self.width;
+        let index = |x: u32, y: u32| (y * width + x) as usize;
+        // Swap mirrored pairs on a copy: cells on the middle column/row map to
+        // themselves and are never touched, and a 1×1 region has no pair at all.
+        let mut next = self.cells.clone();
+        match axis {
+            FlipAxis::Horizontal => {
+                let span = sx1 - sx0 + 1;
+                for y in sy0..=sy1 {
+                    for step in 0..span / 2 {
+                        let (a, b) = (index(sx0 + step, y), index(sx1 - step, y));
+                        next.swap(a, b);
+                    }
+                }
+            }
+            FlipAxis::Vertical => {
+                let span = sy1 - sy0 + 1;
+                for x in sx0..=sx1 {
+                    for step in 0..span / 2 {
+                        let (a, b) = (index(x, sy0 + step), index(x, sy1 - step));
+                        next.swap(a, b);
+                    }
+                }
+            }
+        }
+        let written = (sy0..=sy1)
+            .flat_map(|y| (sx0..=sx1).map(move |x| (y * width + x) as usize))
+            .filter(|&i| next[i] != self.cells[i])
+            .count();
+        if written == 0 {
+            return Ok(outcome);
+        }
+        let snapshot = self.undo_snapshot();
+        // The whole region flips at once: copy the planned cells over instead
+        // of resolving bead codes back into colors cell by cell.
+        self.cells = next;
+        self.commit_undo(snapshot);
+        self.batch_wrote = true;
+        Ok(FlipOutcome { written, ..outcome })
     }
 
     /// Replace every cell with `color`, overwriting beads and empty cells alike.
@@ -3152,6 +3269,381 @@ mod tests {
                 .replace_color("正红", "彩虹", None, None, None, None)
                 .is_err()
         );
+        canvas.abort_batch();
+        assert_eq!(canvas.codes(), &before[..]);
+        assert_eq!(canvas.undo_len(), undo_before);
+    }
+
+    /// #49: `flip_region` mirrors the inclusive rectangle in place on both
+    /// axes — odd and even widths and heights alike — moving empty cells and
+    /// white beads along with colored beads, and counting exactly the cells
+    /// whose bead value changed.
+    #[test]
+    fn flip_region_mirrors_odd_and_even_regions_on_both_axes() {
+        // Even width: the whole 4×1 row reverses and every cell changes.
+        let mut canvas = Canvas::new(4, 1, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(0, 0, "正红"),
+                    stamp(1, 0, "纯黑"),
+                    stamp(2, 0, "明黄"),
+                    stamp(3, 0, "湖蓝"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let undo_before = canvas.undo_len();
+
+        let outcome = canvas.flip_region(0, 0, 3, 0, "horizontal").unwrap();
+        assert_eq!(outcome.written, 4);
+        assert_eq!(
+            (outcome.x0, outcome.y0, outcome.x1, outcome.y1),
+            (0, 0, 3, 0)
+        );
+        assert_eq!(
+            canvas.codes(),
+            &[Some("C4"), Some("A4"), Some("H7"), Some("F2")][..]
+        );
+        assert_eq!(canvas.undo_len(), undo_before + 1);
+
+        // Mirroring back restores the row cell by cell, as one more step.
+        let outcome = canvas.flip_region(0, 0, 3, 0, "horizontal").unwrap();
+        assert_eq!(outcome.written, 4);
+        assert_eq!(
+            canvas.codes(),
+            &[Some("F2"), Some("H7"), Some("A4"), Some("C4")][..]
+        );
+        assert_eq!(canvas.undo_len(), undo_before + 2);
+        canvas.undo(2).unwrap();
+        assert_eq!(
+            canvas.codes(),
+            &[Some("F2"), Some("H7"), Some("A4"), Some("C4")][..]
+        );
+
+        // Odd width: columns 0 and 2 swap per row while the middle column
+        // stays put; the empty cell and the H2 white bead move with the rest.
+        let mut odd = Canvas::new(3, 2, PaletteMode::Colors24).unwrap();
+        odd.paint(
+            &[
+                stamp(0, 0, "正红"),
+                stamp(1, 0, "纯黑"),
+                stamp(2, 0, "明黄"),
+                stamp(0, 1, "-"),
+                stamp(1, 1, "湖蓝"),
+                stamp(2, 1, "H2"),
+            ],
+            BrushSize::One,
+        )
+        .unwrap();
+        let outcome = odd.flip_region(0, 0, 2, 1, "horizontal").unwrap();
+        assert_eq!(outcome.written, 4);
+        assert_eq!(
+            odd.codes(),
+            &[
+                Some("A4"),
+                Some("H7"),
+                Some("F2"),
+                Some("H2"),
+                Some("C4"),
+                None,
+            ][..]
+        );
+
+        // Even height: both rows swap on a vertical flip.
+        let mut even = Canvas::new(2, 2, PaletteMode::Colors24).unwrap();
+        even.paint(
+            &[stamp(0, 0, "正红"), stamp(1, 0, "纯黑"), stamp(0, 1, "-")],
+            BrushSize::One,
+        )
+        .unwrap();
+        let outcome = even.flip_region(0, 0, 1, 1, "vertical").unwrap();
+        assert_eq!(outcome.written, 4);
+        assert_eq!(
+            even.codes(),
+            &[None, Some("H2"), Some("F2"), Some("H7")][..]
+        );
+
+        // Odd height: rows 0 and 2 swap while the middle row stays put.
+        let mut tall = Canvas::new(2, 3, PaletteMode::Colors24).unwrap();
+        tall.paint(
+            &[
+                stamp(0, 0, "正红"),
+                stamp(1, 0, "纯黑"),
+                stamp(0, 1, "明黄"),
+                stamp(1, 1, "湖蓝"),
+                stamp(0, 2, "-"),
+                stamp(1, 2, "H2"),
+            ],
+            BrushSize::One,
+        )
+        .unwrap();
+        let outcome = tall.flip_region(0, 0, 1, 2, "vertical").unwrap();
+        assert_eq!(outcome.written, 4);
+        assert_eq!(
+            tall.codes(),
+            &[
+                None,
+                Some("H2"),
+                Some("A4"),
+                Some("C4"),
+                Some("F2"),
+                Some("H7"),
+            ][..]
+        );
+    }
+
+    /// #49: reversed endpoints are normalized exactly like the transplant
+    /// tools, while an endpoint outside the canvas or an axis that is neither
+    /// `horizontal` nor `vertical` rejects the whole call: no cell is written
+    /// and no undo step is recorded. The axis spelling tolerates surrounding
+    /// whitespace and case.
+    #[test]
+    fn flip_region_normalizes_reversed_endpoints_and_rejects_bad_input() {
+        let mut canvas = Canvas::new(3, 2, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(0, 0, "正红"),
+                    stamp(2, 0, "明黄"),
+                    stamp(0, 1, "-"),
+                    stamp(2, 1, "H2"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let undo_before = canvas.undo_len();
+
+        // The reversed call flips the same normalized rectangle, cell for cell.
+        let outcome = canvas.flip_region(2, 1, 0, 0, "  Horizontal  ").unwrap();
+        assert_eq!(outcome.written, 4);
+        assert_eq!(
+            (outcome.x0, outcome.y0, outcome.x1, outcome.y1),
+            (0, 0, 2, 1)
+        );
+        assert_eq!(
+            canvas.codes(),
+            &[
+                Some("A4"),
+                Some("H2"),
+                Some("F2"),
+                Some("H2"),
+                Some("H2"),
+                None
+            ][..]
+        );
+        assert_eq!(canvas.undo_len(), undo_before + 1);
+        canvas.undo(1).unwrap();
+        let before = canvas.codes().to_vec();
+        // The undo above left one replayable redo step behind.
+        let redo_before = canvas.redo_len();
+
+        // Every endpoint must lie on the canvas, reversed or not.
+        for (x0, y0, x1, y1) in [(3, 0, 0, 0), (0, 2, 1, 1), (0, 0, 9, 9), (2, 1, 3, 2)] {
+            let err = canvas.flip_region(x0, y0, x1, y1, "vertical").unwrap_err();
+            assert!(matches!(err, CanvasError::OutOfBounds { .. }), "{err}");
+        }
+        // An unknown axis rejects the whole call even when the region is 1×1
+        // and the flip would change nothing.
+        for axis in ["", "  ", "diagonal", "horizontal2", "左右", "x"] {
+            let err = canvas.flip_region(0, 0, 0, 0, axis).unwrap_err();
+            assert!(
+                matches!(err, CanvasError::InvalidOp { .. }),
+                "{axis}: {err}"
+            );
+            let message = err.to_string();
+            assert!(message.contains("horizontal"), "{message}");
+            assert!(message.contains("vertical"), "{message}");
+        }
+        assert_eq!(canvas.codes(), &before[..]);
+        assert_eq!(canvas.undo_len(), undo_before);
+        // The rejects dropped nothing: the redo step from the undo is still there.
+        assert_eq!(canvas.redo_len(), redo_before);
+    }
+
+    /// #49: a flip that leaves the region identical to itself — an already
+    /// mirrored region, a 1×1 region, or a region one cell wide on `horizontal`
+    /// (one cell tall on `vertical`) — writes nothing: no undo step is recorded
+    /// and the redo stack keeps its replayable step, while an effective flip
+    /// records one step through the shared commit entry and drops it.
+    #[test]
+    fn flip_region_zero_change_keeps_undo_and_redo_but_an_effective_flip_clears_redo() {
+        let mut canvas = Canvas::new(5, 3, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(
+                &[
+                    stamp(0, 0, "正红"),
+                    stamp(1, 0, "纯黑"),
+                    stamp(2, 0, "正红"),
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        canvas
+            .paint(&[stamp(1, 2, "明黄")], BrushSize::One)
+            .unwrap();
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.redo_len(), 1);
+        let before = canvas.codes().to_vec();
+        let undo_before = canvas.undo_len();
+
+        // A symmetric region already mirrors into itself.
+        assert_eq!(
+            canvas
+                .flip_region(0, 0, 2, 0, "horizontal")
+                .unwrap()
+                .written,
+            0
+        );
+        // 1×1 regions map to themselves on both axes.
+        assert_eq!(
+            canvas
+                .flip_region(1, 1, 1, 1, "horizontal")
+                .unwrap()
+                .written,
+            0
+        );
+        assert_eq!(
+            canvas.flip_region(1, 1, 1, 1, "vertical").unwrap().written,
+            0
+        );
+        // A one-cell-wide column has no pair to swap on `horizontal`, and a
+        // one-cell-tall row none on `vertical`.
+        assert_eq!(
+            canvas
+                .flip_region(2, 0, 2, 2, "horizontal")
+                .unwrap()
+                .written,
+            0
+        );
+        assert_eq!(
+            canvas.flip_region(0, 1, 4, 1, "vertical").unwrap().written,
+            0
+        );
+        assert_eq!(canvas.codes(), &before[..]);
+        assert_eq!(canvas.undo_len(), undo_before);
+        assert_eq!(canvas.redo_len(), 1);
+
+        // The kept redo step is still replayable ...
+        canvas.redo(1).unwrap();
+        assert_eq!(canvas.codes()[11], Some("A4"));
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.redo_len(), 1);
+
+        // ... while an effective flip records one step and drops it.
+        let outcome = canvas.flip_region(0, 0, 1, 0, "horizontal").unwrap();
+        assert_eq!(outcome.written, 2);
+        assert_eq!(canvas.codes()[0], Some("H7"));
+        assert_eq!(canvas.codes()[1], Some("F2"));
+        assert_eq!(canvas.undo_len(), undo_before + 1);
+        assert_eq!(canvas.redo_len(), 0);
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.codes(), &before[..]);
+    }
+
+    /// #49: the remembered background color survives `flip_region`, whatever
+    /// the region holds — colored beads, white beads or empty cells — and an
+    /// undo restores the cells without ever touching it.
+    #[test]
+    fn flip_region_never_changes_the_remembered_background() {
+        let mut canvas = Canvas::new(2, 2, PaletteMode::Colors24).unwrap();
+        canvas.fill_background("中国红").unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+            .unwrap();
+        assert_eq!(canvas.background_code(), Some("F5"));
+
+        let outcome = canvas.flip_region(0, 0, 1, 1, "horizontal").unwrap();
+        assert_eq!(outcome.written, 2);
+        assert_eq!(canvas.background_code(), Some("F5"));
+        assert_eq!(canvas.background_label(), "中国红（F5）");
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.background_code(), Some("F5"));
+        assert_eq!(canvas.codes()[0], Some("H7"));
+
+        // An empty canvas keeps "no background" as well.
+        let mut empty = Canvas::new_empty(2, 2, PaletteMode::Colors24).unwrap();
+        empty
+            .paint(&[stamp(0, 0, "纯黑"), stamp(1, 1, "明黄")], BrushSize::One)
+            .unwrap();
+        assert_eq!(
+            empty.flip_region(0, 0, 1, 1, "vertical").unwrap().written,
+            4
+        );
+        assert_eq!(empty.background_code(), None);
+        assert_eq!(empty.background_label(), "空格");
+    }
+
+    /// #49: `flip_region` joins `draw_batch`'s single undo step: flips and
+    /// other writes collapse into one step, a batch whose flips change nothing
+    /// commits no step, an aborted batch rolls its flip back with everything
+    /// else, and a failed flip inside a batch rejects every write of it.
+    #[test]
+    fn flip_region_joins_the_batch_undo_step() {
+        let mut canvas = Canvas::new(4, 2, PaletteMode::Colors24).unwrap();
+        canvas
+            .paint(&[stamp(0, 0, "正红"), stamp(3, 1, "湖蓝")], BrushSize::One)
+            .unwrap();
+        let before = canvas.codes().to_vec();
+        let undo_before = canvas.undo_len();
+
+        canvas.begin_batch();
+        assert_eq!(
+            canvas
+                .flip_region(0, 0, 1, 0, "horizontal")
+                .unwrap()
+                .written,
+            2
+        );
+        canvas
+            .paint(&[stamp(3, 0, "明黄")], BrushSize::One)
+            .unwrap();
+        // A zero-change flip still rides along inside the batch.
+        assert_eq!(
+            canvas.flip_region(0, 1, 1, 1, "vertical").unwrap().written,
+            0
+        );
+        canvas.end_batch();
+        assert_eq!(canvas.undo_len(), undo_before + 1);
+        assert_eq!(canvas.codes()[0], Some("H2"));
+        assert_eq!(canvas.codes()[1], Some("F2"));
+        assert_eq!(canvas.codes()[3], Some("A4"));
+
+        canvas.undo(1).unwrap();
+        assert_eq!(canvas.codes(), &before[..]);
+
+        // A batch whose flips change nothing commits no step.
+        canvas.begin_batch();
+        assert_eq!(
+            canvas
+                .flip_region(1, 0, 2, 0, "horizontal")
+                .unwrap()
+                .written,
+            0
+        );
+        canvas.end_batch();
+        assert_eq!(canvas.undo_len(), undo_before);
+
+        // An aborted batch rolls the flip back with everything else.
+        canvas.begin_batch();
+        assert_eq!(
+            canvas
+                .flip_region(0, 0, 1, 0, "horizontal")
+                .unwrap()
+                .written,
+            2
+        );
+        canvas.abort_batch();
+        assert_eq!(canvas.codes(), &before[..]);
+        assert_eq!(canvas.undo_len(), undo_before);
+
+        // Inside a batch a failed flip rejects every write of the batch.
+        canvas.begin_batch();
+        canvas
+            .paint(&[stamp(2, 1, "纯黑")], BrushSize::One)
+            .unwrap();
+        assert!(canvas.flip_region(0, 0, 9, 9, "horizontal").is_err());
+        assert!(canvas.flip_region(0, 0, 1, 1, "diagonal").is_err());
         canvas.abort_batch();
         assert_eq!(canvas.codes(), &before[..]);
         assert_eq!(canvas.undo_len(), undo_before);

@@ -9,7 +9,9 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 
-use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, RegionOutcome, ReplaceOutcome};
+use crate::canvas::{
+    BrushSize, Canvas, CanvasError, CanvasFrame, FlipOutcome, RegionOutcome, ReplaceOutcome,
+};
 use crate::export::{
     ExportPlan, ExportRole, persist_exports, plan_exports, sanitize_filename, timestamp_filename,
 };
@@ -19,8 +21,8 @@ use crate::schema::{
     Background, CreateCanvasRequest, DrawBatchRequest, DrawCircleRequest, DrawCurveRequest,
     DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawMotifRequest, DrawOp,
     DrawPixelsRequest, DrawRectRequest, DrawTriangleRequest, ExportOutput, FillBackgroundRequest,
-    FloodFillRequest, ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, ParsedPixels,
-    RedoRequest, RegionRequest, ReplaceColorRequest, SaveImageRequest, UndoRequest,
+    FlipRegionRequest, FloodFillRequest, ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS,
+    ParsedPixels, RedoRequest, RegionRequest, ReplaceColorRequest, SaveImageRequest, UndoRequest,
     parse_batch_pixels, parse_pixels,
 };
 
@@ -678,6 +680,56 @@ impl PixelDraw {
     }
 
     #[tool(
+        description = "无状态区域镜像：把含端点矩形区域 (x0,y0)-(x1,y1)（含空格）原地镜像。axis 为 horizontal 时沿垂直中轴左右翻转，为 vertical 时沿水平中轴上下翻转（忽略首尾空白、大小写不敏感）。反序端点自动归一化；端点越界或 axis 非法时整次拒绝，画布不变、不记 undo。每次调用自带源区域，不保存任何选区状态。翻转前后区域逐格完全一致（本身已对称、1×1 或单行/单列无配对）时不写画布、不记 undo、不清空 redo；有变更时记一步 undo 并清空 redo。不改变记住的背景色。也可作为 draw_batch 的 flip_region 操作，与其他操作原子顺序执行、整批一步 undo。返回 8 倍放大 PNG 与翻转区域坐标、变更格数。",
+        annotations(
+            title = "无状态区域镜像",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn flip_region(
+        &self,
+        Parameters(FlipRegionRequest {
+            x0,
+            y0,
+            x1,
+            y1,
+            axis,
+        }): Parameters<FlipRegionRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let outcome = {
+            let mut guard = self.lock_canvas();
+            let Some(canvas) = guard.as_mut() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "尚未创建图纸。请先调用 create_canvas。",
+                )]));
+            };
+            match canvas.flip_region(x0, y0, x1, y1, &axis) {
+                Ok(outcome) => Ok((
+                    outcome,
+                    canvas.background_label(),
+                    canvas.frame(),
+                    canvas.width(),
+                    canvas.height(),
+                )),
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match outcome {
+            Ok((outcome, background, frame, width, height)) => {
+                let png = encode_preview(frame).await?;
+                image_result(
+                    flip_message(&outcome, &axis, &background, width, height),
+                    png,
+                )
+            }
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        }
+    }
+
+    #[tool(
         description = "移动一块矩形区域。源区域 (x0,y0)-(x1,y1) 含端点，反序会自动归一化。整块读取（含空格）后再把源区域改回当前背景色并写入目标，因此重叠搬运（如右移 1 格）结果正确；背景为空格时源区域留空格。不改变已记录的背景色。寻址必须且只能给一组：相对位移 dx、dy（可负），或目标左上角绝对坐标 tx、ty。源端点越界或目标区域越界时整次拒绝，画布不变、不记 undo。内容与搬运结果逐格相同时不改画布、不记 undo。返回 8 倍放大 PNG。",
         annotations(
             title = "移动矩形区域",
@@ -752,7 +804,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "批量绘制：将多条有序操作一次提交、原子执行，只返回最终一张预览。适合需要多笔时一次画完，避免并行调用多个绘制工具造成顺序混乱。ops 数组按顺序执行，每项用 type 区分：line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / fill_background / replace_color / pixels / move_region / copy_region / motif（参数与对应单笔工具相同）。任一步非法则整批拒绝且画布不变。成功时整批只记一次 undo。最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点。尽量使用像素绘制；大面积再用本工具的图元。小图形用 type 为 motif。",
+        description = "批量绘制：将多条有序操作一次提交、原子执行，只返回最终一张预览。适合需要多笔时一次画完，避免并行调用多个绘制工具造成顺序混乱。ops 数组按顺序执行，每项用 type 区分：line / rect / triangle / circle / ellipse / diamond / curve / flood_fill / fill_background / replace_color / flip_region / pixels / move_region / copy_region / motif（参数与对应单笔工具相同）。任一步非法则整批拒绝且画布不变。成功时整批只记一次 undo。最多 256 步；所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝；curve 的 points 最多 1024 个路径点。尽量使用像素绘制；大面积再用本工具的图元。小图形用 type 为 motif。",
         annotations(
             title = "批量有序绘制",
             read_only_hint = false,
@@ -1056,6 +1108,15 @@ fn apply_draw_op(
         }) => canvas
             .replace_color(from, to, *x0, *y0, *x1, *y1)
             .map(|outcome| outcome.written),
+        DrawOp::FlipRegion(FlipRegionRequest {
+            x0,
+            y0,
+            x1,
+            y1,
+            axis,
+        }) => canvas
+            .flip_region(*x0, *y0, *x1, *y1, axis)
+            .map(|outcome| outcome.written),
         DrawOp::MoveRegion(RegionRequest {
             x0,
             y0,
@@ -1217,6 +1278,37 @@ fn replace_message(
     }
     format!(
         "已将{scope}的「{from}」替换为「{to}」，改写 {} 个格，当前图纸 {width}x{height}。当前背景色不变，仍为 {background}。",
+        outcome.written
+    )
+}
+
+/// `flip_region` answer text: the normalized region, the axis it mirrored on,
+/// the changed cell count and the untouched remembered background color, or the
+/// no-change wording that also spells out the missing undo step and kept redo
+/// stack.
+fn flip_message(
+    outcome: &FlipOutcome,
+    axis: &str,
+    background: &str,
+    width: u32,
+    height: u32,
+) -> String {
+    let region = format!(
+        "区域 ({},{})-({},{})",
+        outcome.x0, outcome.y0, outcome.x1, outcome.y1
+    );
+    if outcome.written == 0 {
+        return format!(
+            "内容无变化：{region} 翻转前后逐格一致，画布未修改、未记 undo、不清空 redo。当前背景色为 {background}。"
+        );
+    }
+    let axis_label = if axis.trim().eq_ignore_ascii_case("vertical") {
+        "水平中轴上下"
+    } else {
+        "垂直中轴左右"
+    };
+    format!(
+        "已将{region}沿{axis_label}镜像翻转，改写 {} 个格，当前图纸 {width}x{height}。当前背景色不变，仍为 {background}。",
         outcome.written
     )
 }

@@ -321,6 +321,24 @@ pub(crate) struct ReplaceColorRequest {
     pub(crate) y1: Option<u32>,
 }
 
+/// The single `flip_region` request and the `draw_batch` `flip_region` op
+/// payload (the op wraps this very struct).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FlipRegionRequest {
+    /// 区域起点 X，含端点，可大于 x1，自动归一化；两个端点都必须在图纸内
+    pub(crate) x0: u32,
+    /// 区域起点 Y。空格与豆子一起翻转
+    pub(crate) y0: u32,
+    /// 区域终点 X
+    pub(crate) x1: u32,
+    /// 区域终点 Y
+    pub(crate) y1: u32,
+    /// 翻转轴向：`horizontal` 沿垂直中轴左右翻转、`vertical` 沿水平中轴上下翻转（忽略首尾空白、大小写不敏感）
+    #[schemars(with = "String", extend("enum" = ["horizontal", "vertical"]))]
+    pub(crate) axis: String,
+}
+
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RegionRequest {
@@ -378,6 +396,8 @@ pub(crate) enum DrawOp {
     FillBackground(FillBackgroundRequest),
     /// 无状态换色：把 from 目标的格子整图或区域内替换为 to，不改变记住的背景色
     ReplaceColor(ReplaceColorRequest),
+    /// 无状态区域镜像：把含端点矩形区域（含空格）沿 axis 指定的中轴原地镜像，不改变记住的背景色
+    FlipRegion(FlipRegionRequest),
     /// 移动区域：源矩形整块搬到目标，源区域改回当前背景色
     MoveRegion(RegionRequest),
     /// 复制区域：源矩形整块覆盖目标，源区域保留
@@ -1255,6 +1275,14 @@ mod tests {
                 r#"{"from":"正红","to":"-","brush":1}"#,
             ],
         );
+        assert_strict::<FlipRegionRequest>(
+            "flip_region",
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal"}"#,
+            &[
+                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","brush":1}"#,
+                r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","direction":"left"}"#,
+            ],
+        );
         assert_strict::<RegionRequest>(
             "move_region",
             r#"{"x0":0,"y0":0,"x1":1,"y1":1,"dx":1,"dy":0}"#,
@@ -1482,6 +1510,126 @@ mod tests {
         }
     }
 
+    /// #49: `FlipRegionRequest` takes the four required inclusive region
+    /// coordinates plus a required `axis` limited to the two mirror spellings.
+    /// It keeps `deny_unknown_fields`, and the JSON Schema publishes Chinese
+    /// field descriptions with every field required and the `axis` enum.
+    #[test]
+    fn flip_region_declares_the_region_and_the_axis_enum() {
+        let request: FlipRegionRequest =
+            serde_json::from_str(r#"{"x0":3,"y0":1,"x1":0,"y1":2,"axis":"horizontal"}"#).unwrap();
+        assert_eq!(
+            (request.x0, request.y0, request.x1, request.y1),
+            (3, 1, 0, 2)
+        );
+        assert_eq!(request.axis, "horizontal");
+        let request: FlipRegionRequest =
+            serde_json::from_str(r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":"vertical"}"#).unwrap();
+        assert_eq!(request.axis, "vertical");
+        for json in [
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1}"#,
+            r#"{"x0":0,"y0":0,"x1":1,"axis":"horizontal"}"#,
+            r#"{}"#,
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":5}"#,
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":null}"#,
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1,"axis":["horizontal"]}"#,
+            r#"{"x0":-1,"y0":0,"x1":1,"y1":1,"axis":"horizontal"}"#,
+            r#"{"x0":0,"y0":0,"x1":1,"y1":1.5,"axis":"horizontal"}"#,
+            r#"{"x0":0,"y0":0,"x1":1,"y1":"1","axis":"horizontal"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<FlipRegionRequest>(json).is_err(),
+                "{json}"
+            );
+        }
+
+        let schema = serde_json::to_value(schemars::schema_for!(FlipRegionRequest)).unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let required = schema["required"].as_array().expect("required");
+        for name in ["x0", "y0", "x1", "y1", "axis"] {
+            let field = &schema["properties"][name];
+            let description = field["description"].as_str().unwrap_or_default();
+            assert!(!description.is_empty(), "{name}: {field}");
+            assert!(
+                description
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "{name}: {description}"
+            );
+            assert!(
+                required.iter().any(|item| item == name),
+                "{name} must be required: {required:?}"
+            );
+        }
+        for name in ["x0", "y0", "x1", "y1"] {
+            let field = &schema["properties"][name];
+            assert_eq!(field["type"], "integer", "{name}: {field}");
+        }
+        let axis = &schema["properties"]["axis"];
+        assert_eq!(axis["type"], "string", "{axis}");
+        assert_eq!(
+            axis["enum"],
+            serde_json::json!(["horizontal", "vertical"]),
+            "{axis}"
+        );
+    }
+
+    /// #49: the `draw_batch` `flip_region` op wraps the single-tool request
+    /// struct — same fields, same strict unknown-field rejection with the same
+    /// error text — and the JSON Schema variant carries the same per-field
+    /// Chinese descriptions and `axis` enum under the `flip_region`
+    /// discriminator.
+    #[test]
+    fn flip_region_op_reuses_the_request_struct_with_matching_errors() {
+        let op: DrawOp = serde_json::from_str(
+            r#"{"type":"flip_region","x0":2,"y0":0,"x1":0,"y1":1,"axis":"vertical"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            DrawOp::FlipRegion(FlipRegionRequest {
+                x0: 2,
+                y0: 0,
+                x1: 0,
+                y1: 1,
+                ref axis,
+            }) if axis == "vertical"
+        ));
+
+        let single = serde_json::from_value::<FlipRegionRequest>(serde_json::json!({
+            "x0": 0, "y0": 0, "x1": 1, "y1": 1, "axis": "horizontal", "brush": 1
+        }))
+        .unwrap_err()
+        .to_string();
+        let batch = serde_json::from_value::<DrawOp>(serde_json::json!({
+            "type": "flip_region", "x0": 0, "y0": 0, "x1": 1, "y1": 1, "axis": "horizontal", "brush": 1
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(single.contains("unknown field"), "{single}");
+        assert_eq!(batch, single);
+
+        let request = serde_json::to_value(schemars::schema_for!(FlipRegionRequest)).unwrap();
+        let op = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
+        let owner = find_properties_with(&op, "axis").expect("flip_region op");
+        assert_eq!(
+            owner["properties"]["type"]["const"], "flip_region",
+            "{owner}"
+        );
+        for name in ["x0", "y0", "x1", "y1", "axis"] {
+            assert_eq!(
+                owner["properties"][name]["description"],
+                request["properties"][name]["description"],
+                "{name}"
+            );
+        }
+        assert_eq!(
+            owner["properties"]["axis"]["enum"],
+            serde_json::json!(["horizontal", "vertical"]),
+            "{owner}"
+        );
+    }
+
     /// Every `draw_batch` op payload rejects unknown fields exactly like its
     /// single-tool request, including the retired circle/ellipse parameters,
     /// while the diamond half-axes `rx`/`ry` stay legal on `diamond`.
@@ -1502,6 +1650,8 @@ mod tests {
             r#"{"type":"pixels","pixels":"0 0 纯黑"}"#,
             r#"{"type":"replace_color","from":"正红","to":"-"}"#,
             r#"{"type":"replace_color","from":"-","to":"纯黑","x0":0,"y0":0,"x1":1,"y1":1}"#,
+            r#"{"type":"flip_region","x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal"}"#,
+            r#"{"type":"flip_region","x0":1,"y0":1,"x1":0,"y1":0,"axis":"vertical"}"#,
             r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"纯黑"}"#,
         ];
         for json in valid {
@@ -1522,6 +1672,8 @@ mod tests {
             r#"{"type":"pixels","pixels":"0 0 纯黑","width":2}"#,
             r#"{"type":"replace_color","from":"正红","to":"纯黑","tolerance":2}"#,
             r#"{"type":"replace_color","from":"正红","to":"纯黑","colour":"纯黑"}"#,
+            r#"{"type":"flip_region","x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","brush":1}"#,
+            r#"{"type":"flip_region","x0":0,"y0":0,"x1":1,"y1":1,"axis":"horizontal","direction":"left"}"#,
             r#"{"type":"motif","name":"十字","x":0,"y":0,"color":"纯黑","brush":1}"#,
             // Retired circle parameters: the whole batch is rejected.
             r#"{"type":"circle","x":0,"y":0,"diameter":4,"color":"纯黑","fill":true,"cx":0}"#,
@@ -1633,7 +1785,7 @@ mod tests {
     fn draw_batch_schema_describes_every_operation_field() {
         let schema = serde_json::to_value(schemars::schema_for!(DrawOp)).unwrap();
         let variants = schema["oneOf"].as_array().expect("oneOf variants");
-        assert_eq!(variants.len(), 14, "{schema}");
+        assert_eq!(variants.len(), 15, "{schema}");
         let mut tags = Vec::new();
         for variant in variants {
             let description = variant["description"].as_str().unwrap_or_default();
@@ -1660,6 +1812,7 @@ mod tests {
                 "diamond",
                 "ellipse",
                 "fill_background",
+                "flip_region",
                 "flood_fill",
                 "line",
                 "motif",
