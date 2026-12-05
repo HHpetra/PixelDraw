@@ -511,8 +511,9 @@ impl Canvas {
     /// Resolve one tool color that may be `-` for an empty cell (空格).
     ///
     /// Everything else goes through [`Self::resolve_cell`]; the trimmed `-` is
-    /// the empty-cell spelling shared by the `pixels`, `flood_fill` and
-    /// `replace_color` operations, never an H2 white bead.
+    /// the empty-cell spelling shared by the seven geometry primitives and the
+    /// `pixels`, `flood_fill` and `replace_color` operations, never an H2 white
+    /// bead.
     fn resolve_optional_cell(&self, input: &str) -> Result<Cell, CanvasError> {
         if input.trim() == "-" {
             Ok(None)
@@ -877,7 +878,7 @@ impl Canvas {
 
     /// Paint pre-rasterized shape points with a brush stamp on each point.
     /// Coordinates may fall outside the canvas; those stamps are clipped.
-    /// `-` is not a shape color.
+    /// `-` clears the stamped cells to empty, like every shape color.
     ///
     /// Resolves the color before stamping anything, so an unknown color rejects
     /// the call before any cell is written. The shape painters resolve the color
@@ -900,7 +901,7 @@ impl Canvas {
         color: &str,
         brush: BrushSize,
     ) -> Result<usize, CanvasError> {
-        let cell = self.resolve_cell(color)?;
+        let cell = self.resolve_optional_cell(color)?;
         Ok(self.stamp_points(points, cell, brush.size()))
     }
 
@@ -981,7 +982,7 @@ impl Canvas {
     ) -> Result<usize, CanvasError> {
         self.require_point(x0, y0)?;
         self.require_point(x1, y1)?;
-        let cell = self.resolve_cell(color)?;
+        let cell = self.resolve_optional_cell(color)?;
         let points = shapes::line_points(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
         Ok(self.stamp_points(&points, cell, brush.size()))
     }
@@ -999,7 +1000,7 @@ impl Canvas {
     ) -> Result<usize, CanvasError> {
         self.require_point(x0, y0)?;
         self.require_point(x1, y1)?;
-        let cell = self.resolve_cell(color)?;
+        let cell = self.resolve_optional_cell(color)?;
         let points = if fill {
             shapes::rect_fill_points(x0 as i32, y0 as i32, x1 as i32, y1 as i32)
         } else {
@@ -1026,7 +1027,7 @@ impl Canvas {
         self.require_point(x0, y0)?;
         self.require_point(x1, y1)?;
         self.require_point(x2, y2)?;
-        let cell = self.resolve_cell(color)?;
+        let cell = self.resolve_optional_cell(color)?;
         let points = if fill {
             shapes::triangle_fill_points(
                 x0 as i32, y0 as i32, x1 as i32, y1 as i32, x2 as i32, y2 as i32,
@@ -1058,7 +1059,7 @@ impl Canvas {
                 message: "直径必须是大于等于 1 的整数。".into(),
             });
         }
-        let cell = self.resolve_cell(color)?;
+        let cell = self.resolve_optional_cell(color)?;
         let diameter = diameter.min(MAX_AXIS) as i32;
         let points = if fill {
             shapes::circle_fill_points_clipped(x as i32, y as i32, diameter, self.fill_clip())
@@ -1093,7 +1094,7 @@ impl Canvas {
                 message: "椭圆的宽和高必须是大于等于 1 的整数。".into(),
             });
         }
-        let cell = self.resolve_cell(color)?;
+        let cell = self.resolve_optional_cell(color)?;
         let width = width.min(MAX_AXIS) as i32;
         let height = height.min(MAX_AXIS) as i32;
         let points = if fill {
@@ -1135,7 +1136,7 @@ impl Canvas {
                 message: "像素菱形外接矩形的宽和高必须是大于等于 1 的整数。".into(),
             });
         }
-        let cell = self.resolve_cell(color)?;
+        let cell = self.resolve_optional_cell(color)?;
         let width = width.min(MAX_AXIS) as i32;
         let height = height.min(MAX_AXIS) as i32;
         let points = if fill {
@@ -1164,7 +1165,7 @@ impl Canvas {
         for &(x, y) in points {
             self.require_point(x, y)?;
         }
-        let cell = self.resolve_cell(color)?;
+        let cell = self.resolve_optional_cell(color)?;
         let raster: Vec<(i32, i32)> = match points.len() {
             2 => shapes::line_points(
                 points[0].0 as i32,
@@ -1600,6 +1601,84 @@ mod tests {
         assert_eq!(c.rgb_at(1), None);
         assert_eq!(c.code_at(2), Some("F2"));
         assert_eq!(c.rgb_at(2), Some([0xFC, 0x3D, 0x46]));
+    }
+
+    #[test]
+    fn shape_dash_color_hollows_fill_and_stroke_like_pixels_dash() {
+        // Every geometry primitive takes `-` in fill and stroke mode: the cells
+        // become empty (空格), never an H2 white bead — exactly what writing
+        // `-` through `pixels` at the same cells does.
+        for mode in [
+            PaletteMode::Colors24,
+            PaletteMode::Colors144,
+            PaletteMode::Colors221,
+        ] {
+            for fill in [true, false] {
+                for name in [
+                    "line", "rect", "triangle", "circle", "ellipse", "diamond", "curve",
+                ] {
+                    let draw = |c: &mut Canvas, color: &str| match name {
+                        "line" => {
+                            c.paint_line(1, 1, 5, 3, color, BrushSize::One).unwrap();
+                        }
+                        "rect" => {
+                            c.paint_rect(1, 1, 5, 4, color, fill, BrushSize::One)
+                                .unwrap();
+                        }
+                        "triangle" => {
+                            c.paint_triangle(1, 1, 6, 1, 3, 5, color, fill, BrushSize::One)
+                                .unwrap();
+                        }
+                        "circle" => {
+                            c.paint_circle(1, 1, 5, color, fill, BrushSize::One)
+                                .unwrap();
+                        }
+                        "ellipse" => {
+                            c.paint_ellipse(1, 1, 6, 4, color, fill, BrushSize::One)
+                                .unwrap();
+                        }
+                        "diamond" => {
+                            c.paint_diamond(1, 1, 6, 5, color, fill, BrushSize::One)
+                                .unwrap();
+                        }
+                        "curve" => {
+                            c.paint_curve(&[(1, 1), (3, 0), (5, 4)], color, BrushSize::One)
+                                .unwrap();
+                        }
+                        other => panic!("unknown primitive {other}"),
+                    };
+
+                    // Paint the primitive with a bead, then hollow it out with
+                    // `-`, and compare against writing `-` through `pixels` at
+                    // exactly the cells the first call painted.
+                    let mut painted = Canvas::new(8, 8, mode).unwrap();
+                    draw(&mut painted, "纯黑");
+                    let cells: Vec<(u32, u32)> =
+                        cells_with(&painted, black()).into_iter().collect();
+                    assert!(!cells.is_empty(), "{name} painted nothing");
+
+                    draw(&mut painted, "-");
+                    assert_eq!(painted.undo_len(), 2, "{name} fill={fill}");
+                    // The hollowed cells are empty (空格), never H2 white beads;
+                    // the untouched background beads stay untouched.
+                    for &(x, y) in &cells {
+                        assert_eq!(
+                            painted.codes()[(y * 8 + x) as usize],
+                            None,
+                            "{name} fill={fill} kept a bead at ({x},{y})"
+                        );
+                    }
+
+                    let mut via_pixels = Canvas::new(8, 8, mode).unwrap();
+                    let updates: Vec<_> = cells.iter().map(|&(x, y)| stamp(x, y, "H7")).collect();
+                    via_pixels.paint(&updates, BrushSize::One).unwrap();
+                    let clears: Vec<_> = cells.iter().map(|&(x, y)| stamp(x, y, "-")).collect();
+                    via_pixels.paint(&clears, BrushSize::One).unwrap();
+                    assert_eq!(painted.codes(), via_pixels.codes(), "{name} fill={fill}");
+                    assert_eq!(rgbs(&painted), rgbs(&via_pixels), "{name} fill={fill}");
+                }
+            }
+        }
     }
 
     #[test]
