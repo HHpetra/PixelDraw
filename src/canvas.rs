@@ -119,7 +119,16 @@ impl std::fmt::Display for CanvasError {
                     f,
                     "未知颜色「{color}」。当前为 {} 色模式，请使用该模式中的中文名或 MARD 色号。调用 list_colors 查看完整列表。",
                     mode.as_str()
-                )
+                )?;
+                // Every unknown-color entry point (batch pre-validation, the
+                // ops execution path, `background_color`) shares this text, so
+                // the closest locked-palette candidates show up everywhere.
+                let suggestions = palette::suggest_colors(*mode, color);
+                if suggestions.is_empty() {
+                    write!(f, "没有相近的候选色号。")
+                } else {
+                    write!(f, "最接近的候选：{}。", suggestions.join("、"))
+                }
             }
             Self::InvalidOp { message } => {
                 write!(f, "{message}")
@@ -3882,6 +3891,27 @@ mod tests {
 
         assert_eq!(canvas.codes(), before_codes.as_slice());
         assert_eq!(canvas.undo_len(), before_undo);
+    }
+
+    /// #61 (T6): an unknown-color error carries the closest candidates of the
+    /// locked palette in `中文名(色号)` form — whatever entry point produced the
+    /// error — and keeps the base wording every existing assertion relies on.
+    #[test]
+    fn unknown_color_errors_carry_the_closest_locked_palette_candidates() {
+        let mut canvas = Canvas::new(4, 4, PaletteMode::Colors24).unwrap();
+        let err = canvas
+            .paint_line(0, 0, 3, 3, "f", BrushSize::One)
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("未知颜色「f」"), "{message}");
+        assert!(message.contains("调用 list_colors 查看完整列表"), "{message}");
+        assert!(
+            message.contains("中国红(F5)、正红(F2)、深棕(F11)"),
+            "{message}"
+        );
+
+        let err = Canvas::new_with_color(2, 2, PaletteMode::Colors24, "彩虹").unwrap_err();
+        assert!(err.to_string().contains("最接近的候选："), "{err}");
     }
 
     #[test]
