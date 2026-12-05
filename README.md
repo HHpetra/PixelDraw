@@ -11,26 +11,33 @@ PixelDraw itself needs no API key and exposes no network listener.
 ## What it does
 
 PixelDraw gives an AI assistant a small drawing workspace. You describe what
-to draw in your MCP client; the assistant creates a canvas and draws with lines,
-rectangles, triangles, circles, ellipses, diamonds, curves, flood fill, a full-canvas background color fill, or pixel stamps. After each pass it
-reviews the returned preview, keeps adjusting (undo is available), then saves when satisfied.
+to draw in your MCP client; the assistant picks a palette, creates a canvas and
+lays the picture down in ordered batches — pixel stamps, lines, rectangles,
+triangles, circles, ellipses, diamonds, curves, character grids, sprites,
+polygons, rounded rectangles, flood fill, color replacement, region copies,
+mirrors, automatic outlines and symmetric drawing scopes. After each pass it
+reviews the returned preview, keeps adjusting (undo is available), then saves
+when satisfied.
 
 - **Precise pixel placement:** draw on a 1..128 pixel-wide and -high canvas
   with explicit coordinates, rather than asking an image model to imitate pixels.
 - **Constrained colors:** choose a locked 24-, 144-, or 221-color MARD palette
   and address colors by code or the palette's Chinese names. `list_colors` prints
-  each bead's `#RRGGBB` value and can filter to a single MARD series.
-- **Brush sizes:** aligned 1x1, 2x2, 4x4 and 8x8 stamps, also used as line/curve/stroke
-  width. An invalid batch is rejected without partially painting it.
+  each bead's `#RRGGBB` value and can filter to a single MARD series, while
+  `match_colors` maps any `#RRGGBB` target to the nearest MARD beads by
+  perceptual (Oklab) color distance.
+- **Batch-oriented tools:** six tools cover the whole workflow; every drawing
+  step lives in `draw_batch` (or `create_canvas`'s initial `ops`) and a batch is
+  atomic — an invalid step rejects it without partially painting it.
+- **Composition primitives:** character grids and sprites for fine details,
+  polygons, rounded rectangles and filled curves for large flat areas, `symmetry`
+  and `mirror` for symmetric structures, `outline` for a one-cell contour.
+- **Brush sizes:** 1x1, 2x2, 4x4 and 8x8 stamps, also used as line/curve/stroke
+  width; no grid alignment is required and overhang clips at the canvas edge.
 - **Immediate previews:** creation and drawing return an 8x nearest-neighbor
   PNG so an image-capable client can display the current canvas.
-- **Undo, redo and curves:** reverse recent strokes with `undo`, redo them
-  with `redo`, and draw quadratic / cubic Bezier or smooth multi-point curves
-  with `draw_curve`.
-- **Read-only checks and stateless edits:** `inspect_canvas` reads back exact
-  bead codes, counts and history depth without ever writing, while
-  `replace_color` and `flip_region` replace colors or mirror a region without
-  keeping any selection state.
+- **One-way undo:** `undo` reverses recent batches (up to 16 steps); an undone
+  step is gone and cannot be restored — there is no redo.
 - **Local export:** save PNGs to a configurable directory without overwriting
   existing work. The model and its API billing remain the client's responsibility.
 
@@ -157,13 +164,16 @@ Ask your client:
 
 > Please use MCP tools to draw a pixel-art seaside sunset. The canvas size should be 32*32.
 
-Use shape tools or precise pixel stamps as needed. After drawing, review the
-preview and keep adjusting as needed. Minimal tool sequence (arguments shown as JSON):
+Match a palette first, then draw in batches and review each preview. Minimal
+workflow (arguments shown as JSON):
 
 ```text
+match_colors  {"colors":["#F7B733","#FEFFFF"],"top_k":1}
 create_canvas {"width":16,"height":16,"palette":"24"}
-draw_circle   {"x":2,"y":2,"diameter":12,"color":"C4","fill":true}
-draw_rect     {"x0":2,"y0":2,"x1":13,"y1":13,"color":"A4","fill":false,"brush":2}
+draw_batch    {"ops":[
+  {"type":"circle","x":2,"y":2,"diameter":12,"color":"C4","fill":true},
+  {"type":"rect","x0":2,"y0":2,"x1":13,"y1":13,"color":"A4","fill":false,"brush":2}
+]}
 save_image    {"filename":"first-icon.png"}
 ```
 
@@ -185,12 +195,14 @@ Pattern sheets place a MARD code in each occupied cell and a light-blue index ba
 
 ```text
 create_canvas {"width":24,"height":24,"palette":"221","background":"empty"}
-draw_pixels   {"pixels":"0 0 H2 1 0 H7 2 0 F5"}
-draw_pixels   {"pixels":"2 0 -"}
+draw_batch    {"ops":[
+  {"type":"pixels","pixels":"0 0 H2 1 0 H7 2 0 F5"},
+  {"type":"pixels","pixels":"2 0 -"}
+]}
 save_image    {"filename":"cat.png","output":"both"}
 ```
 
-The default `background: "white"` fills the canvas with H2 beads. `empty` starts without beads. Optional `background_color` (a MARD code or Chinese name) fills every cell with that bead and remembers it as the current background color; omit it to keep the white or empty default. `background: "empty"` cannot be combined with `background_color`. Use `-` to clear cells, with the same brushes and batch validation as painting. H2 always means a real white bead; empty cells have no code label and are excluded from totals. The example uses two beads. No white region is automatically removed as background.
+The default `background: "white"` fills the canvas with H2 beads. `empty` starts without beads. Optional `background_color` (a MARD code or Chinese name) fills every cell with that bead as the initial fill — the canvas keeps no remembered background color, so later steps rewrite those cells like any others. `background: "empty"` cannot be combined with `background_color`. Use `-` to clear cells, with the same brushes and batch validation as painting. H2 always means a real white bead; empty cells have no code label and are excluded from totals. The example uses two beads. No white region is automatically removed as background.
 
 Both exports use the same snapshot with canonical bead codes and occupancy, never RGB-to-code inference. Overlapping strokes count only the final cells.
 
@@ -198,87 +210,50 @@ Each file is saved atomically. `both` checks both names before writing, so exist
 
 ## Tools and constraints
 
-The server exposes 22 tools:
+The server exposes 6 tools:
 
 | Tool | Behavior |
 | --- | --- |
-| `create_canvas` | Canvas (`background`: `white` default beads or `empty`). Optional `background_color` fills every cell with that palette color and stores it as the current background; omitting it preserves the white/empty default. `empty` cannot be combined with `background_color`. Width/height 1..128; locks palette 24, 144 or 221 (default). A successful call replaces the current canvas. An unknown color does not. |
-| `list_colors` | Lists the locked palette as `name code #RRGGBB` lines, or a requested palette before creation. The optional `series` filter lists exactly one MARD series (`A`/`B`/`C`/`D`/`E`/`F`/`G`/`H`/`M`, surrounding whitespace ignored, case-insensitive); an illegal value fails as a tool error naming the legal series. Optional lookup only. |
-| `inspect_canvas` | Read-only inspection: always reports the size, locked palette mode, remembered background label, remaining `undo`/`redo` steps, used colors, total beads (empty cells excluded) and a `code: count` list in locked-palette order. An optional inclusive region (all four coordinates or none, reversed endpoints normalized, out-of-canvas endpoints rejected) additionally returns the per-cell canonical bead-code matrix with `-` for an empty cell, capped at 1024 cells per read-back (a larger region fails with a shrink-the-range message). `grid_preview: true` adds a PNG with 1px grid lines and 0-based coordinate labels — the requested region with its absolute coordinates, or the whole canvas. Ordinary previews and `save_image` exports never carry the grid, and the call never touches cells, background or history. |
-| `draw_line` | Line; `brush` is stroke width 1/2/4/8, coordinates need not align to a grid. |
-| `draw_rect` | Rectangle; `fill` selects filled vs stroked, stroke uses `brush` width. |
-| `draw_triangle` | Triangle; `fill` selects filled vs stroked, stroke uses `brush` width. |
-| `draw_circle` | Circle anchored at top-left `(x, y)` with integer `diameter` ≥ 1 (values above 512 clamp to 512). Occupies `diameter × diameter` cells; a cell is painted when its center lies inside. Anchor must be on the canvas; right and bottom overflow is clipped. `fill` selects the disk or its 1-cell outline. Stroke uses `brush`; fill ignores it. |
-| `draw_ellipse` | Ellipse anchored at top-left `(x, y)` with integer `width` and `height` ≥ 1 (values above 512 clamp to 512). Same center-in-ellipse rule. `width == height` matches `draw_circle` of that diameter. Anchor, clipping, `fill`, and `brush` match the circle. |
-| `draw_diamond` | Pixel diamond centered on cell `(cx, cy)`, not top-left anchored. `rx` and `ry` are diamond half-axes (cells from the center to one side), not the retired ellipse `rx`/`ry`. Width and height are `2*rx+1` and `2*ry+1` (always odd). A cell is painted when its center lies inside (`abs(di)*ry + abs(dj)*rx ≤ rx*ry`, with `di = x-cx` and `dj = y-cy`). Values above 255 clamp to 255. The center must be on the canvas; parts past the edge are clipped. `fill: false` is the 1-cell outline of that fill. Stroke uses `brush`; fill ignores it. Also a `draw_batch` op (`type: diamond`). |
-| `draw_curve` | Curve through `[x,y]` points: 2=line, 3=quadratic Bezier, 4=cubic Bezier, 5+=Catmull-Rom through every point. At most 1024 points, a cap shared with `draw_batch`. |
-| `flood_fill` | Four-connected fill of the seed's current bead code; empty cells are distinct from H2 white beads. Use `-` to clear a region back to empty. |
-| `fill_background` | Overwrites every cell with one palette color (MARD code or Chinese name), including empty cells and existing artwork, and sets the remembered background color to that color. Invalid colors leave the canvas and its background color unchanged. One undo step when any cell changes or the remembered color differs; no step when both already match. Undo restores the previous background color. Also a `draw_batch` op. |
-| `move_region` | Moves an inclusive rectangle (reversed corners are normalized). Address with relative `dx`/`dy` or absolute destination top-left `tx`/`ty`, exactly one pair. Empty cells move with the block. The source is filled with the current background bead, or left empty when the background is empty. The remembered background color is unchanged. A source endpoint or destination rectangle outside the canvas rejects the call. No undo step when the move would not change any cell. Also a `draw_batch` op. |
-| `copy_region` | Same parameters as `move_region`. The source stays, and empty cells overwrite the destination. |
-| `replace_color` | Rewrites every `from` cell as `to` over the whole canvas or one optional inclusive region (all four coordinates or none, reversed endpoints normalized, out-of-canvas endpoints rejected). `from` and `to` take the palette's Chinese name, MARD code or `-` (empty cell, never an H2 bead). The remembered background color is never changed, not even when `from` is that bead. A pair resolving to one target or a scan with zero matches writes nothing, records no undo step and keeps the redo stack; an effective replace is one undo step and drops the redo stack. Also a `draw_batch` op (`type: replace_color`). |
-| `flip_region` | Mirrors one inclusive region in place, empty cells included: `axis: "horizontal"` flips left-right about the vertical center axis, `axis: "vertical"` top-bottom about the horizontal center axis (trimmed, case-insensitive). Reversed endpoints normalize like the transplants; an out-of-canvas endpoint or an unknown `axis` rejects the whole call with the canvas unchanged. Every call carries its own region — no selection state is kept (ADR-0001). A flip identical to its input writes nothing, records no undo step and keeps the redo stack; an effective flip is one undo step and drops the redo stack. The remembered background color is never changed. Also a `draw_batch` op (`type: flip_region`). |
-| `draw_batch` | Ordered atomic batch; any failure rejects the whole batch; one final preview and one undo step. The 15 op types are `line`, `rect`, `triangle`, `circle`, `ellipse`, `diamond`, `curve`, `flood_fill`, `fill_background`, `replace_color`, `flip_region`, `pixels`, `move_region`, `copy_region`, and `motif`. At most 256 ops; the `pixels` payloads of one batch may sum to at most 2 MiB (2097152 bytes) and 65536 stamps, and an over-budget batch is rejected before any op runs with the canvas unchanged. |
-| `draw_pixels` | Whitespace-separated `x y color` triples; `-` clears a cell. |
-| `draw_motif` | Places one embedded motif by Chinese name at the top-left `(x, y)` of its bounding box (the scaled box when `scale` is set). One canonical color per call; `-` clears cells to empty, which is distinct from an H2 white bead. `scale` is an integer 1–8; omitting it means 1, and JSON `null` is rejected. Each occupied cell becomes a solid `scale×scale` block. Gaps in the bitmap are not painted. The anchor must be on the canvas; overflow is clipped. Existing cells are overwritten. The remembered background color is unchanged. One undo step per call, or none when every occupied cell is clipped away. Unknown names, a missing or out-of-range dice `face`, a `face` on any other name, a `scale` outside 1–8, an unknown color, or an anchor outside the canvas reject the call with the canvas unchanged. Also a `draw_batch` op (`type: motif`). |
-| `undo` | Reverses recent drawing steps (`steps` optional, an integer ≥ 1 — passing 0 is an error; default 1). Successful draws are one step each; `draw_batch` is one step; `create_canvas` clears history. An effective new draw drops the redo stack; error calls, zero-change calls and failed batches keep it. |
-| `redo` | Redoes the steps `undo` most recently reverted (`steps` optional, an integer ≥ 1 — passing 0 is an error; default 1; over-asking redoes every available step), restoring cells and the remembered background color together; an empty redo stack is a tool error. Undo and redo each keep up to 64 steps. An effective new draw or `create_canvas` clears the redo stack. |
-| `save_image` | Exports `pixel` (default), `pattern`, or `both` as PNG without overwriting existing files. |
+| `match_colors` | Perceptual palette matching (read-only). `colors` takes 1..=64 hex values such as `#FF8800` or `ff8800` (optional `#`, surrounding whitespace ignored, 6 ASCII hex digits, mixed case); 3-digit shorthand, 8-digit values with alpha, illegal characters and empty strings are rejected, and every illegal item is reported in one aggregate with its 1-based position and raw value (at most the first 10 listed). Each input color answers one line of the nearest MARD beads — Chinese name, code, real `#RRGGBB` and the Oklab distance `Δ` — nearest first (`Δ=0.000` is an exact hit; equal distances keep the palette order). `top_k` (1..=10, default 3) sets the candidates per color and truncates to the palette length; `0` or out-of-range rejects the call. `palette` (`24`/`144`/`221`, default `221`) applies before a canvas exists; with a canvas the locked palette wins and the first line says so. Never touches the canvas or the undo history. |
+| `list_colors` | Lists the palette as `name code #RRGGBB` lines: the locked palette once a canvas exists (noted as locked), or a requested `palette` before creation. The optional `series` filter lists exactly one MARD series (`A`/`B`/`C`/`D`/`E`/`F`/`G`/`H`/`M`, surrounding whitespace ignored, case-insensitive); an illegal value fails as a tool error naming the legal series. Optional lookup only. |
+| `create_canvas` | Creates a `width` x `height` canvas (1..128 each) and locks the palette (`24`, `144` or `221`, default `221`; locked at creation, re-create to switch). `background` is `white` (default, H2 beads) or `empty` (no beads, transparent in the pixel export, excluded from bead totals); `background_color` (Chinese name or MARD code) fills every cell as the initial fill and cannot be combined with `empty` — there is no remembered background color. An unknown color does not create or replace a canvas. Optional `ops` and `sprites` build the first picture in one call through the same pre-checked atomic batch path as `draw_batch` (1..=1024 steps; any illegal step fails the call and leaves the previous canvas, its history and the preview untouched). The initial `ops` are the initial picture: `undo` starts at zero steps, and `create_canvas` clears the history. `preview` picks `pixel` (8x PNG), `grid` (1px grid lines with 0-based coordinate labels) or `none` (text only): with `ops` the default is `pixel`, without `ops` and without an explicit `preview` the answer is text only. With `ops` the success text embeds the canvas summary. |
+| `draw_batch` | Ordered atomic batch of the 18 op types below: any illegal step (colors included) rejects the whole batch with the canvas unchanged, and a successful batch with writes records exactly one undo step. Pre-execution validation aggregates errors (at most the first 10 with step numbers, the total noted when there are more) and lists closest candidates for unknown colors. `ops` takes 1..=1024 steps (`symmetry` children count expanded); `sprites` defines up to 64 request-scoped templates, valid for this call only and never stored on the canvas (ADR-0001); `preview` is `pixel` (default), `grid` or `none`. The success text embeds the canvas summary and non-blocking warnings. |
+| `undo` | Reverses recent drawing steps (`steps` optional, an integer ≥ 1 — passing 0 is an error; default 1; over-asking reverts every available step, and none left is a tool error). One successful `draw_batch` is one step; `create_canvas` clears the history and its initial `ops` are not a step. The history keeps at most 16 steps and evicts the oldest; it is one-directional — an undone step is gone and there is no redo. Answers with the 8x preview. |
+| `save_image` | Exports `pixel` (default, 8x pixel art), `pattern` (bead pattern sheet) or `both` (the second file gains `-pattern`) as PNG into `--output-dir`, never overwriting an existing file; each file lands atomically and `both` is not a transaction. `return_preview` is `pixel` (default — exactly one 8x pixel-art PNG, and the pattern sheet never rides back), `all` (every PNG this `output` exported) or `none` (paths and statistics only). Filenames take ASCII letters, digits, dots, underscores and hyphens only — no paths, empty stems, trailing dots, leading `.`/`-` (`.png`, `..png`, `.a.png`, `-a.png` are rejected) or Windows device names — at most 200 bytes once `.png` is appended; `cat`, `cat.png`, `cat.PNG`, `COM0.png` and `LPT10.png` stay legal. Omitting `filename` auto-names with up to 100 numeric collision retries (`both` inserts the suffix before `-pattern`). The success text reports used colors, total beads and the low-frequency bead reference when present. |
 
-- Prefer `draw_batch` for multi-stroke work; do not call drawing tools in parallel. Review the preview and keep adjusting.
-- Stroke/line `brush` sizes are 1, 2, 4 or 8, expanded as an `N×N` square
-  toward the bottom-right from each raster point (same footprint as `draw_pixels`).
-  Fills and flood fill ignore brush size.
-- For `draw_pixels`, brush positions must be multiples of the brush size, and
-  the entire square must fit inside the canvas.
-- Invalid drawing batches leave the canvas unchanged. Repeated positions
-  are applied in order. Colors use MARD codes or the active palette's Chinese names.
-- Every single tool and every `draw_batch` op rejects unknown fields strictly:
-  a misspelled or leftover argument (such as `format`, `bg_color`) fails the call
-  instead of being silently ignored, and the retired circle/ellipse names `cx`,
-  `cy`, `radius`, `rx`, `ry` are rejected too (`draw_diamond`'s `rx`/`ry` diamond
-  half-axes stay legal).
-- `tools/list` publishes machine-readable schema bounds (the `palette` enum,
-  width/height 1..128, `ops` 1..256, `steps` ≥ 1) and standard MCP Tool
-  Annotations on every tool.
-- `fill_background` replaces every cell and updates the remembered background color. It does not stop at a connected region
-  the way `flood_fill` does, and it does not accept `-`. Undo restores the previous background color with the cells.
-- Circle and ellipse anchors `(x, y)` must stay inside the canvas. `diameter`,
-  `width`, and `height` are integers ≥ 1; values above 512 are treated as 512.
-  Cells past the right or bottom edge are clipped. A cell is included when its
-  center lies inside the ellipse. `fill: false` paints the 1-cell outline of
-  that fill. On circle and ellipse, the old names `cx`, `cy`, `radius`, `rx`,
-  and `ry` are rejected.
-  `draw_diamond` is centered on cell `(cx, cy)`, which must be on the canvas;
-  it is not top-left anchored. `rx` and `ry` are diamond half-axes (not the
-  retired ellipse axes): width and height are `2*rx+1` and `2*ry+1` (always
-  odd). Values above 255 are treated as 255. Parts past the edge are clipped.
-  `fill: false` is the 1-cell outline of that fill.
-  Line ends, curve points, and flood-fill seeds must stay inside the canvas.
-  A region move or copy is rejected entirely when a source endpoint or the
-  destination rectangle falls outside the canvas; the canvas and undo history
-  stay unchanged.
-  A motif anchor `(x, y)` must stay inside the canvas. `scale` is an integer
-  from 1 to 8; omitting it means 1, and JSON `null` is rejected. `face`
-  belongs only to 骰子面 and is an integer from 1 to 6. Omitting `face` means
-  it was not supplied; JSON `null` still counts as supplied and is rejected. 箭头-左 is locked at 4×3 as `.#../####/..#.`: the spec
-  row `. . # . .` has one extra empty cell past the declared width. That cell
-  is dropped, the six occupied coordinates stay, and the bitmap is not
-  replaced by the left-right mirror of 箭头-右.
-  The 32 names (骰子面 expands to six bitmaps): 十字 (3×3, 5), 叉 (3×3, 5),
-  品字-缺左上 (2×2, 3), 品字-缺右上 (2×2, 3), 斜线-短 (2×2, 2), 斜线-长 (3×3, 3),
-  四点 (3×3, 4), T字-下 (3×3, 5), T字-上 (3×3, 5), T字-右 (3×3, 5), T字-左 (3×3, 5),
-  拐角-左上 (2×2, 3), 拐角-右上 (2×2, 3), 拐角-左下 (2×2, 3), 拐角-右下 (2×2, 3),
-  箭头-上 (3×4, 6), 箭头-下 (3×4, 6), 箭头-左 (4×3, 6), 箭头-右 (4×3, 6),
-  对勾 (3×3, 4), 感叹号 (1×5, 4), 四芒闪光 (3×3, 4), 五角星 (5×5, 13),
-  闪电 (3×5, 7), 小爱心 (5×4, 11), 水滴 (3×4, 7), 小花 (5×5, 13),
-  骰子面 (3×3; face=1 is 1 cell, face=2 is 2, face=3 is 3, face=4 is 4, face=5 is 5, face=6 is 6),
-  扑克-红心 (5×4, 11, same bitmap as 小爱心), 扑克-方块 (5×5, 13),
-  扑克-梅花 (5×5, 12), 扑克-黑桃 (5×5, 13).
-- Only one canvas is held in memory per server instance. Restarting loses
-  unsaved work. Undo and redo are in-memory only (up to 64 steps each) and are
-  cleared by `create_canvas`. There is no import, session persistence, or native-size export.
-- Pixel previews are enlarged 8x with nearest-neighbor sampling; bead pattern sheets have a separate grid layout. A MARD code has the same Chinese name and RGB in the 24-, 144-, and 221-color palettes.
+`draw_batch` ops — shared verbatim by `create_canvas`'s initial `ops` — are
+exactly 18 types:
+
+`pixels` / `line` / `rect` / `triangle` / `circle` / `ellipse` / `diamond` / `curve` / `grid` / `polygon` / `rounded_rect` / `flood_fill` / `replace_color` / `copy_region` / `mirror` / `outline` / `sprite` / `symmetry`
+
+- `pixels`: whitespace- or newline-separated `x y color` triples; `-` clears a cell. One payload is at most 1 MiB (1048576 bytes) and 65536 stamps.
+- `line` / `rect` / `triangle`: classic primitives; `fill` selects filled vs stroked and strokes use `brush` width. Rectangular endpoints are inclusive and reversed corners normalize.
+- `circle` / `ellipse`: top-left `(x, y)` with `diameter`, or `width` and `height` (integers ≥ 1, values above 512 clamp to 512). A cell is painted when its center lies inside; `fill: false` paints the 1-cell outline of that fill. `width == height` matches the circle of that diameter.
+- `diamond`: pixel diamond anchored and sized by its bounding box `(x, y, width, height)` (integers ≥ 1, above 512 clamp to 512, odd and even sizes both supported), painted by cell center with strictly left-right, top-bottom symmetric fills; `fill: false` is the 1-cell outline. The retired `cx`/`cy`/`rx`/`ry` parameters fail by name.
+- `curve`: `[x,y]` points (2..=1024): 2=line, 3=quadratic Bezier, 4=cubic Bezier, 5+=Catmull-Rom through every point. `fill: true` closes the sampled polyline and fills it by the cell-center parity rule (at least 3 points or the step is rejected); `fill: false` (default) strokes the sampled curve.
+- `grid`: a character matrix expanded cell by cell. `legend` maps single characters to canonical codes or `-`; `.` skips without overwriting and `-` clears to empty. Rows strip ASCII whitespace before counting columns. Placed at `(x, y)` with `flip_x`/`flip_y` applied before the `scale` (1..=8) block expansion. Unrelated to the `grid` preview mode.
+- `sprite`: places a named template from the request-scoped `sprites` dictionary at `(x, y)`. Transform order is fixed: `rotate` (0/90/180/270), then `flip_x`/`flip_y`, then `scale` (1..=8). An optional per-op `legend` overrides the template's mapping. Templates use the `grid` parsing rules and are validated even when never placed.
+- `polygon`: 3..=1024 `[x,y]` vertices, auto-closed from the last back to the first; `fill` fills by the parity rule, `fill: false` strokes the closed outline.
+- `rounded_rect`: corner-to-corner rectangle (inclusive endpoints, reversed corners normalize) plus `radius`: 0 matches the same `rect`, values above half the short side clamp silently, and the corners follow a pixel circle's center rule; `fill: false` is the 1-cell outline.
+- `flood_fill`: four-connected replacement of the seed's bead code (the seed must be on the canvas); empty cells are distinct from H2 white beads; `-` clears to empty.
+- `replace_color`: stateless recolor — either a `from`/`to` pair or a non-empty `map` of batch mappings, mutually exclusive (conflicting sources rejected; single-pass, so `A→B, B→C` never chains) — over the whole canvas or one inclusive region (all four coordinates or none, reversed corners normalized). Identity mappings and zero matches write nothing and record no undo step.
+- `copy_region`: copies an inclusive source rectangle by relative `dx`/`dy` or absolute `tx`/`ty` (exactly one pair; source endpoints must be on the canvas). The source stays; `skip_empty` (default `false`) switches between whole-block overwrite and a transparent overlay of beads only. The destination may overhang and clips to the canvas; a fully clipped destination warns and writes nothing. A copy identical to its input records no undo step.
+- `mirror`: mirror-copies a source area — an explicit inclusive region, or the left/top half of the canvas by default — to the far side of the axis (`horizontal` flips x, `vertical` flips y; trimmed, case-insensitive) around a `center` that is a multiple of 0.5 (default: geometric center, aligned for odd and even sizes). The source is always kept; `skip_empty` defaults to `true`. Out-of-canvas mirror targets clip; an unchanged result writes nothing.
+- `outline`: wraps the subject with a one-cell outline ring. Cells equal to `background` (default the empty cell; pass `H2` on a white canvas) that touch at least one non-`background` neighbour (`connectivity`: 4 (default) or 8) are rewritten as `color`. One ring only — the write is two-phase and never cascades. An optional inclusive region limits the scan.
+- `symmetry`: symmetric drawing scope. Every cell a child op writes (clearing to empty included) is mirrored to the matching position for `axis: "x"` (left-right), `"y"` (top-bottom) or `"both"` (four quadrants) around `center_x`/`center_y` (multiples of 0.5, default geometric center). Children run in order and sync after each step; one nested `symmetry` is allowed (2 levels total). Expanded children count against the batch cap and the whole batch is one undo step.
+
+Shared rules and limits:
+
+- Coordinates: `(0, 0)` is the top-left and y grows downward. Geometry endpoints, vertices, curve points and `pixels` stamps are bounded signed integers -128..=256: in-range overflow clips to a flush shape and a fully clipped step only warns, while an out-of-range coordinate rejects the call. Flood-fill seeds and region endpoints (`replace_color`, `copy_region`, `mirror`, `outline`) must lie inside the canvas.
+- Brushes are 1, 2, 4 or 8 and expand as an `N×N` square toward the bottom-right from each raster point — no grid alignment required, overhang clips. Strokes use it as line width; fills and flood fill ignore it.
+- Colors take the locked palette's Chinese name or MARD code; `-` clears a cell to empty (never an H2 bead), and empty cells and H2 beads stay distinct. `ops` never accept raw `#RRGGBB`; an unknown color rejects the batch and lists the closest candidates.
+- Batch budgets, all enforced before the first op runs with the canvas untouched: at most 1024 steps (`symmetry` children expanded, nesting at most 2 levels); `pixels` payloads summing to at most 2 MiB (2097152 bytes) and 65536 stamps; `curve` and `polygon` at most 1024 points; one `grid` or sprite template at most 16384 covered cells before scaling; `grid` marks and `sprite` placements summing to at most 65536 non-skip cells per call; at most 64 sprite templates.
+- Every request and every op rejects unknown fields strictly: a misspelled or retired argument (such as the diamond `cx`, `cy`, `rx`, `ry`) fails the call instead of being silently ignored.
+- A step whose legal parameters clip down to zero cells writes nothing and only raises a non-blocking warning; a batch that writes nothing records no undo step.
+- The success texts of `create_canvas` (with `ops`) and `draw_batch` carry the canvas summary (size, locked palette, remaining undo steps, used colors, total beads — empty cells excluded — and a `code: count` list) and `save_image` reports the size, used colors and total beads — all three adding the gentle low-frequency bead reference when present: codes with 1..=3 beads are listed as advisory only, never merged automatically (highlights and accents are legitimate colors to keep), and nothing blocks drawing or export.
+- `tools/list` publishes machine-readable schema bounds (the `palette` enum, width/height 1..128, `ops` 1..1024, `steps` ≥ 1) and standard MCP Tool Annotations on every tool.
+- Only one canvas is held in memory per server instance. Restarting loses unsaved work. The undo history is in-memory only (at most 16 steps) and is cleared by `create_canvas`. There is no import, session persistence, or native-size export.
+- Pixel previews are enlarged 8x with nearest-neighbor sampling; bead pattern sheets have a separate grid layout. A MARD code has the same Chinese name and RGB in the 24-, 144-, and 221-color palettes, and the 24- and 144-color palettes are subsets of the 221-color one (24 ⊂ 144 ⊂ 221).
 
 ## Output and troubleshooting
 
@@ -302,7 +277,7 @@ assuming names transfer between palettes. Use `RUST_LOG=debug` for diagnostics.
 ## Development and licensing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for checks and [AGENTS.md](AGENTS.md)
-for detailed drawing guidance and color tables. Code is licensed under
+for detailed drawing guidance and palette notes. Code is licensed under
 [MIT](LICENSE); see [THIRD_PARTY.md](THIRD_PARTY.md) for palette provenance
 and the scope of third-party rights. Only the selected gallery images are
 included; local reference images, screenshots and the rest of `output/` remain excluded.
