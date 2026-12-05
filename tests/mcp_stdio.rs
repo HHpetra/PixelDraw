@@ -512,6 +512,48 @@ fn stdio_create_canvas_initial_fills_are_cells_and_responses_report_no_backgroun
     assert!(empty_img.pixels().all(|pixel| pixel.0[3] == 0));
 }
 
+/// #57: `background: empty` and `background_color` describe two different
+/// initial fills, so passing both is rejected as a whole call — without
+/// touching the current sheet — and the error text says the two are mutually
+/// exclusive.
+#[test]
+fn stdio_create_canvas_rejects_empty_with_background_color_as_mutually_exclusive() {
+    let output = tempfile::tempdir().unwrap();
+    let mut process = handshake(output.path());
+    let created = process.request(
+        2,
+        "tools/call",
+        json!({"name":"create_canvas","arguments":{"width":8,"height":8,"palette":"24","background_color":"正红"}}),
+    );
+    let filled = response_png(&created);
+
+    let rejected = process.request(
+        3,
+        "tools/call",
+        json!({
+            "name": "create_canvas",
+            "arguments": {
+                "width": 8,
+                "height": 8,
+                "palette": "24",
+                "background": "empty",
+                "background_color": "纯黑"
+            }
+        }),
+    );
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    let text = rejected["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("互斥"), "{text}");
+
+    // The rejection leaves the current sheet untouched.
+    let saved = process.request(
+        4,
+        "tools/call",
+        json!({"name":"save_image","arguments":{"filename":"kept-sheet","output":"pixel"}}),
+    );
+    assert_eq!(tool_png(&saved), filled);
+}
+
 fn tool_failed(response: &Value) -> bool {
     response.get("error").is_some() || response["result"]["isError"] == true
 }

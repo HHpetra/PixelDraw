@@ -72,7 +72,7 @@ impl PixelDraw {
             .filter(|color| !color.is_empty());
         if matches!(background, Background::Empty) && background_color.is_some() {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "background 为 empty 时不能同时指定 background_color。empty 表示不放豆；要设置背景颜色请传入 background_color，并省略 background 或设为 white。",
+                "background 为 empty 与 background_color 互斥，不能同时传入：empty 表示不放豆（留空格）；要整张铺色豆请只传 background_color，并省略 background 或设为 white。",
             )]));
         }
         let canvas = match background_color {
@@ -1922,11 +1922,14 @@ mod tests {
     fn inspect_message_reports_the_summary_without_background_state() {
         let mut canvas = Canvas::new_with_color(2, 2, PaletteMode::Colors24, "正红").unwrap();
         canvas
-            .paint(&[PixelUpdate {
-                x: 0,
-                y: 0,
-                color: "纯黑".into(),
-            }], BrushSize::One)
+            .paint(
+                &[PixelUpdate {
+                    x: 0,
+                    y: 0,
+                    color: "纯黑".into(),
+                }],
+                BrushSize::One,
+            )
             .unwrap();
         let text = inspect_message(&canvas.inspect(None, None, None, None).unwrap());
         assert!(text.contains("画布 2x2，色表 24（已锁定）"), "{text}");
@@ -1941,11 +1944,14 @@ mod tests {
     fn inspect_message_counts_only_undo_steps() {
         let mut canvas = Canvas::new(2, 1, PaletteMode::Colors24).unwrap();
         canvas
-            .paint(&[PixelUpdate {
-                x: 0,
-                y: 0,
-                color: "纯黑".into(),
-            }], BrushSize::One)
+            .paint(
+                &[PixelUpdate {
+                    x: 0,
+                    y: 0,
+                    color: "纯黑".into(),
+                }],
+                BrushSize::One,
+            )
             .unwrap();
         let text = inspect_message(&canvas.inspect(None, None, None, None).unwrap());
         assert!(text.contains("可撤回 1 步"), "{text}");

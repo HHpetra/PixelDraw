@@ -1999,6 +1999,56 @@ mod tests {
         assert!(matches!(canvas.undo(1), Err(CanvasError::EmptyUndo)));
     }
 
+    /// #57: the three creation fills set only the initial cells — `white` lays
+    /// H2 beads, `empty` leaves empty cells and `background_color` lays that
+    /// bead everywhere. The fill is ordinary cell state: a draw rewrites it
+    /// like any other cell and an undo restores the creation grid exactly, so
+    /// nothing about the creation lives outside the grid itself.
+    #[test]
+    fn create_fill_variants_set_only_the_initial_cells() {
+        let variants: [(Canvas, Vec<Option<&'static str>>); 3] = [
+            (
+                Canvas::new(2, 2, PaletteMode::Colors24).unwrap(),
+                vec![Some("H2"); 4],
+            ),
+            (
+                Canvas::new_empty(2, 2, PaletteMode::Colors24).unwrap(),
+                vec![None; 4],
+            ),
+            (
+                Canvas::new_with_color(2, 2, PaletteMode::Colors24, "正红").unwrap(),
+                vec![Some("F2"); 4],
+            ),
+        ];
+        for (mut canvas, expected) in variants {
+            assert_eq!(canvas.codes(), expected.as_slice());
+            assert_eq!(canvas.undo_len(), 0);
+
+            // A draw rewrites the fill like any other cell, and one undo
+            // restores the creation grid exactly.
+            canvas
+                .paint(&[stamp(0, 0, "纯黑")], BrushSize::One)
+                .unwrap();
+            assert_eq!(canvas.codes()[0], Some("H7"));
+            canvas.undo(1).unwrap();
+            assert_eq!(canvas.codes(), expected.as_slice());
+        }
+
+        // The whole fill is plain cells: replacing it recolors every cell and
+        // undoing brings the creation grid back cell by cell.
+        let mut filled = Canvas::new_with_color(2, 2, PaletteMode::Colors24, "正红").unwrap();
+        assert_eq!(
+            filled
+                .replace_color("F2", "纯黑", None, None, None, None)
+                .unwrap()
+                .written,
+            4
+        );
+        assert_eq!(filled.codes(), &vec![Some("H7"); 4][..]);
+        filled.undo(1).unwrap();
+        assert_eq!(filled.codes(), &vec![Some("F2"); 4][..]);
+    }
+
     /// #57: zero-change calls and aborted batches record no undo step — only
     /// effective draws and batches that actually write commit history.
     #[test]
