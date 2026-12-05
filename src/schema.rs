@@ -10,8 +10,9 @@ pub(crate) const MAX_STAMPS: usize = 65_536;
 /// `draw_batch` `curve` op.
 pub(crate) const MAX_CURVE_POINTS: usize = 1024;
 /// Upper bound on `draw_batch` steps, shared by the runtime check in
-/// `server.rs` and the `ops` schema `maxItems`.
-pub(crate) const MAX_BATCH_OPS: usize = 256;
+/// `server.rs` and the `ops` schema `maxItems` (both `draw_batch.ops` and
+/// `create_canvas.ops`).
+pub(crate) const MAX_BATCH_OPS: usize = 1024;
 /// Whole-batch `pixels` budget: the raw `pixels` strings inside one `draw_batch`
 /// may sum to at most 2 MiB, a second layer over the per-call
 /// [`MAX_PIXEL_BYTES`] limit.
@@ -532,7 +533,7 @@ pub(crate) enum DrawOp {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawBatchRequest {
-    /// 有序绘制操作；按数组顺序执行。任一步失败则整批拒绝、画布不变。最多 256 步。所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝。
+    /// 有序绘制操作；按数组顺序执行。任一步失败则整批拒绝、画布不变。最多 1024 步。所有 pixels 操作累计的原始字节数不超过 2 MiB（2097152 字节）、总落点数不超过 65536，超出时执行前整批拒绝。
     // `maxItems` reads `MAX_BATCH_OPS` directly so the schema cannot drift from
     // the runtime cap in `server.rs` (locked in `mod tests`).
     #[schemars(extend("minItems" = 1, "maxItems" = MAX_BATCH_OPS))]
