@@ -1169,6 +1169,54 @@ pub fn catmull_rom_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
     }
 }
 
+/// Rasterized polyline of a `curve` path, by the shared curve semantics:
+/// 2 points draw a line, 3 points a quadratic Bezier (the middle point is the
+/// control point), 4 points a cubic Bezier (the middle two are the control
+/// points) and 5+ points a Catmull-Rom spline through every waypoint. The
+/// chained samples form one 8-connected, gap-free path whose first and last
+/// cells are the two path endpoints.
+pub fn curve_path_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    match points.len() {
+        2 => line_points(points[0].0, points[0].1, points[1].0, points[1].1),
+        3 => quadratic_bezier_points(
+            points[0].0,
+            points[0].1,
+            points[1].0,
+            points[1].1,
+            points[2].0,
+            points[2].1,
+        ),
+        4 => cubic_bezier_points(points[0], points[1], points[2], points[3]),
+        _ => catmull_rom_points(points),
+    }
+}
+
+/// Closed fill of a `curve` path: the sampled polyline of
+/// [`curve_path_points`] closed head-to-tail, filled with the polygon
+/// even-odd cell-center scanline, then unioned with every cell the closed
+/// sampled outline runs through — the polyline cells plus the closing edge's
+/// Bresenham cells. That union is the deliberate difference from the plain
+/// polygon fill: an extremely thin petal or tip can lose its whole row to the
+/// cell-center rule and would otherwise vanish.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
+pub fn curve_fill_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    curve_fill_points_inner(points, None)
+}
+
+/// `curve_fill_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn curve_fill_points_clipped(points: &[(i32, i32)], clip: Clip) -> Vec<(i32, i32)> {
+    curve_fill_points_inner(points, Some(clip))
+}
+
+fn curve_fill_points_inner(points: &[(i32, i32)], clip: Option<Clip>) -> Vec<(i32, i32)> {
+    let path = curve_path_points(points);
+    let mut out = polygon_fill_points_inner(&path, clip);
+    out.extend(polygon_stroke_points_inner(&path, clip));
+    out
+}
+
 /// One `grid` row reduced to its Unicode columns: every ASCII whitespace
 /// character is stripped first (a row may group columns visually), then columns
 /// count `char`s. Shared by the row parser and the batch `grid` budgets.
@@ -3241,5 +3289,121 @@ mod tests {
                 "consecutive duplicate cell in {curve:?}"
             );
         }
+    }
+
+    // --- Curve fill (#67, T4): closed sampled path, even-odd fill + outline ---
+
+    /// #67 (T4): closing the sampled curve fills the loop and never drops a
+    /// thin petal or a tip. The literal art is hand-derived: the quadratic
+    /// `x(t) = 4t, y(t) = 4t(1 - t)` over 32 exact binary-fraction samples
+    /// rounds to the arc `(0,0) (1,0) (1,1) (2,1) (3,1) (4,0)` and the closing
+    /// edge retraces row 0, so the plain even-odd fill of the same sampled
+    /// polyline keeps only the three centers between the arc's two row-0
+    /// crossings — the tips `(0,0) (4,0)` and the arc `(1,1) (2,1) (3,1)` are
+    /// exactly the closed outline's contribution. The straight case is the
+    /// degenerate petal: `x(t) = 8t` on row 0, whose collinear polygon fill is
+    /// empty (the T3 degenerate rule) and whose whole row is outline.
+    #[test]
+    fn curve_fill_closes_the_sampled_path_and_keeps_thin_petal_tips() {
+        let straight = [(0, 0), (4, 0), (8, 0)];
+        assert!(polygon_fill_points(&curve_path_points(&straight)).is_empty());
+        assert_eq!(
+            art(&unique(&curve_fill_points(&straight)), 0, 0, 9, 1),
+            rows(&["#########"])
+        );
+        let petal = [(0, 0), (2, 2), (4, 0)];
+        assert_eq!(
+            art(
+                &unique(&polygon_fill_points(&curve_path_points(&petal))),
+                0,
+                0,
+                5,
+                2
+            ),
+            rows(&[".###.", "....."])
+        );
+        assert_eq!(
+            art(&unique(&curve_fill_points(&petal)), 0, 0, 5, 2),
+            rows(&["#####", ".###."])
+        );
+    }
+
+    /// #67 (T4): the closed curve fill is exactly the spec composition — the
+    /// polygon even-odd fill of the sampled polyline plus every cell of its
+    /// closed outline (the sampled polyline cells and the head-to-tail closing
+    /// edge's Bresenham cells). Locking the composition keeps a later rewrite
+    /// from dropping the outline half (which is what keeps thin petals and
+    /// tips) or from feeding the raw path points instead of the sampled
+    /// polyline to the scanline. One case per curve kind: quadratic Bezier,
+    /// cubic Bezier and the Catmull-Rom spline.
+    #[test]
+    fn curve_fill_is_the_polygon_fill_plus_the_closed_outline_cells() {
+        for points in [
+            &[(0, 0), (4, 4), (8, 0)][..],
+            &[(0, 0), (0, 6), (6, 6), (6, 0)][..],
+            &[(4, 0), (8, 3), (7, 8), (1, 8), (0, 3)][..],
+        ] {
+            let sampled = curve_path_points(points);
+            let mut expected = unique(&polygon_fill_points(&sampled));
+            expected.extend(unique(&polygon_stroke_points(&sampled)));
+            assert_eq!(unique(&curve_fill_points(points)), expected, "{points:?}");
+        }
+    }
+
+    /// #67 (T4): the cubic bulb fills inside and keeps the rounded bottom
+    /// sample the even-odd scanline cannot see — the deepest sample lands
+    /// exactly on `(3.0, 4.5)` and rounds to the single cell `(3, 5)` below
+    /// every scanline of the bulb, so only the outline half of the composition
+    /// keeps it. The hand-picked cells keep 1+ cells of margin from the
+    /// sampled walls: the two middle rows are inside the U, the outside cells
+    /// sit past the last scanline or past the side walls.
+    #[test]
+    fn curve_fill_fills_inside_the_cubic_bulb_and_keeps_the_rounded_tip() {
+        let points = [(0, 0), (0, 6), (6, 6), (6, 0)];
+        let fill = unique(&curve_fill_points(&points));
+        for inside in [(3, 1), (3, 2), (2, 2), (4, 2), (3, 5)] {
+            assert!(fill.contains(&inside), "missing cell {inside:?}");
+        }
+        for outside in [(0, 5), (6, 5), (3, 6), (0, 6), (6, 6)] {
+            assert!(!fill.contains(&outside), "leaked into {outside:?}");
+        }
+        // The union never drops a silhouette cell of the sampled path.
+        for cell in curve_path_points(&points) {
+            assert!(fill.contains(&cell), "silhouette cell {cell:?} dropped");
+        }
+    }
+
+    /// #67 (T4): the closed Catmull-Rom loop fills inside. The loop runs
+    /// through the pentagon `(4,0) (8,3) (7,8) (1,8) (0,3)` and closes on the
+    /// chord `(0,3) → (4,0)`; the sampled silhouette deviates from it by less
+    /// than a cell, so the hand-picked cells keep 1+ cells of margin — the two
+    /// middle rows are inside, the outsides are past the chord, past the left
+    /// wall and past the right wall.
+    #[test]
+    fn curve_fill_fills_inside_the_catmull_rom_loop() {
+        let points = [(4, 0), (8, 3), (7, 8), (1, 8), (0, 3)];
+        let fill = unique(&curve_fill_points(&points));
+        for inside in [(4, 4), (4, 6)] {
+            assert!(fill.contains(&inside), "missing cell {inside:?}");
+        }
+        for outside in [(0, 0), (0, 9), (9, 4)] {
+            assert!(!fill.contains(&outside), "leaked into {outside:?}");
+        }
+        for cell in curve_path_points(&points) {
+            assert!(fill.contains(&cell), "silhouette cell {cell:?} dropped");
+        }
+    }
+
+    /// #67 (T4): the clipped form returns exactly the unclipped cells that
+    /// fall inside the clip, like every other clipped generator.
+    #[test]
+    fn curve_fill_clipped_returns_only_the_cells_inside_the_clip() {
+        let points = [(0, 0), (2, 2), (4, 0)];
+        let clip = Clip::new(1, 0, 3, 1);
+        let expected: HashSet<(i32, i32)> = unique(&curve_fill_points(&points))
+            .into_iter()
+            .filter(|&(x, y)| clip.contains(x, y))
+            .collect();
+        assert_eq!(unique(&curve_fill_points_clipped(&points, clip)), expected);
     }
 }
