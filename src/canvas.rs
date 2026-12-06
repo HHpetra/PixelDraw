@@ -981,10 +981,12 @@ impl Canvas {
     ///
     /// `radius` clamps to `min(w, h) / 2` — an oversized value never fails —
     /// and `radius == 0` paints the plain [`Self::paint_rect`], cell for cell.
-    /// A positive radius cuts each corner with the pixel circle of diameter
-    /// `2 * radius` (the cell-center rule shared with [`Self::paint_circle`]),
-    /// so the fill is strictly symmetric left-right and up-down, and
-    /// `fill: false` takes that fill's 1-cell outline (see
+    /// A positive radius cuts each corner with the Zingl pixel circle of
+    /// diameter `min(2 * radius + 1, min(w, h))` (shared with
+    /// [`Self::paint_circle`]), so `radius == 1` trims 1 cell off corners of
+    /// boxes `>= 3×3`, full-radius squares match [`Self::paint_circle`], the
+    /// fill is strictly symmetric left-right and up-down, and `fill: false`
+    /// takes that fill's 1-cell outline (see
     /// [`shapes::rounded_rect_fill_points_clipped`] /
     /// [`shapes::rounded_rect_stroke_points_clipped`]). Both corners must sit
     /// inside `COORD_MIN..=COORD_MAX`; the footprint clips at every canvas
@@ -1026,6 +1028,13 @@ impl Canvas {
         Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
+    /// Triangle over three bounded signed vertices `(x0, y0)`, `(x1, y1)`,
+    /// `(x2, y2)`. Non-collinear triangles use exact integer cell-center
+    /// rational edge intersections with minimal symmetric diagonal-gap bridging;
+    /// collinear triangles emit the three uniform-run symmetric edges.
+    /// `fill: false` takes the 1-cell outline of that fill (see
+    /// [`shapes::triangle_fill_points_clipped`] /
+    /// [`shapes::triangle_stroke_points_clipped`]).
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn paint_triangle(
         &mut self,
@@ -1044,17 +1053,18 @@ impl Canvas {
         require_geometry_coord(x2, y2)?;
         let cell = self.resolve_optional_cell(color)?;
         let points = if fill {
-            shapes::triangle_fill_points(x0, y0, x1, y1, x2, y2)
+            shapes::triangle_fill_points_clipped(x0, y0, x1, y1, x2, y2, self.fill_clip())
         } else {
-            shapes::triangle_stroke_points(x0, y0, x1, y1, x2, y2)
+            shapes::triangle_stroke_points_clipped(x0, y0, x1, y1, x2, y2, self.stroke_clip(brush))
         };
         let brush = if fill { BrushSize::One } else { brush };
         Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
     /// Arbitrary polygon over `points`, closed from the last vertex back to the
-    /// first. `fill: true` stamps the even-odd cell-center fill, `fill: false`
-    /// the closed vertex-to-vertex Bresenham stroke (see
+    /// first. `fill: true` stamps the boundary-inclusive integer cell-center
+    /// even-odd fill, `fill: false` the closed vertex-to-vertex uniform-run
+    /// symmetric line stroke (see
     /// [`shapes::polygon_fill_points_clipped`] /
     /// [`shapes::polygon_stroke_points_clipped`]).
     ///
@@ -1101,8 +1111,9 @@ impl Canvas {
         Ok(self.stamp_points(&raster, cell, brush.size()))
     }
 
-    /// Pixel circle anchored at the top-left `(x, y)` of a `diameter`×`diameter` box.
-    /// `diameter` must be >= 1; values above [`MAX_AXIS`] are clamped.
+    /// Pixel circle anchored at the top-left `(x, y)` of a `diameter`×`diameter`
+    /// box, rasterized with Alois Zingl's bounding-box integer midpoint
+    /// algorithm. `diameter` must be >= 1; values above [`MAX_AXIS`] are clamped.
     /// The anchor must sit inside `COORD_MIN..=COORD_MAX`; the footprint clips
     /// at every canvas edge.
     pub fn paint_circle(
@@ -1131,8 +1142,10 @@ impl Canvas {
         Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
-    /// Pixel ellipse anchored at the top-left `(x, y)` of a `width`×`height` box.
-    /// `width` and `height` must be >= 1; values above [`MAX_AXIS`] are clamped.
+    /// Pixel ellipse anchored at the top-left `(x, y)` of a `width`×`height`
+    /// box, rasterized with Alois Zingl's canonicalized bounding-box integer
+    /// midpoint algorithm (exact transpose symmetry, zero L-corners). `width`
+    /// and `height` must be >= 1; values above [`MAX_AXIS`] are clamped.
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn paint_ellipse(
         &mut self,
@@ -1162,14 +1175,15 @@ impl Canvas {
         Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
-    /// Pixel diamond in the top-left anchored `width`×`height` bounding box.
+    /// Apex-anchored pixel diamond in the top-left anchored `width`×`height`
+    /// bounding box.
     ///
-    /// A cell is inside when its center satisfies the diamond rule over the
-    /// box, so odd and even sides are both supported and the fill is strictly
-    /// symmetric left/right and up/down; `fill: false` takes that fill's
-    /// 1-cell outline. `width` and `height` must be >= 1; values above
-    /// [`MAX_AXIS`] are clamped. The anchor may sit off the canvas: the
-    /// footprint is clipped at every edge.
+    /// Odd dimensions get sharp 1-cell apexes and even dimensions get clean
+    /// 2-cell apexes; every diamond touches all four edges of its bounding box
+    /// and is strictly symmetric left/right, up/down, and under transpose.
+    /// `fill: false` takes that fill's 1-cell outline. `width` and `height`
+    /// must be >= 1; values above [`MAX_AXIS`] are clamped. The anchor may sit
+    /// off the canvas: the footprint is clipped at every edge.
     #[allow(clippy::too_many_arguments)] // Coordinates mirror the drawing tool parameters.
     pub fn paint_diamond(
         &mut self,
@@ -1199,9 +1213,10 @@ impl Canvas {
         Ok(self.stamp_points(&points, cell, brush.size()))
     }
 
-    /// Smooth curve through waypoints:
-    /// 2 points draw a line, 3 points a quadratic Bezier, 4 points a cubic Bezier,
-    /// and 5+ points a Catmull-Rom spline through every waypoint.
+    /// Pixel-perfect smooth curve through waypoints (L-corner pruned and
+    /// direction-independent): 2 points draw a line, 3 points a quadratic
+    /// Bezier, 4 points a cubic Bezier, and 5+ points a centripetal Catmull-Rom
+    /// spline (`alpha = 0.5`) through every waypoint.
     ///
     /// Every path point must sit inside `COORD_MIN..=COORD_MAX`; the visible
     /// path clips at the canvas edges.
@@ -1226,10 +1241,10 @@ impl Canvas {
 
     /// Closed fill of a smooth curve: the same sampled polyline as
     /// [`Self::paint_curve`], closed head-to-tail and filled like
-    /// [`Self::paint_polygon`] — the even-odd cell-center fill of the sampled
-    /// loop plus every cell of the closed sampled outline (the polyline cells
-    /// and the closing edge's Bresenham cells), so a thin petal or tip never
-    /// drops out.
+    /// [`Self::paint_polygon`] — the boundary-inclusive integer cell-center
+    /// even-odd fill of the sampled loop plus every cell of the closed sampled
+    /// outline (the polyline cells and the closing edge's [`shapes::line_points`]
+    /// cells), so a thin petal or tip never drops out.
     ///
     /// A closed fill takes at least 3 path points; one or two points reject
     /// the whole call before a single bead moves. Like every filled shape the

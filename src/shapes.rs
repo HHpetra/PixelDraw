@@ -7,43 +7,84 @@ use std::collections::BTreeMap;
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 
-/// Integer Bresenham line. Same endpoints always cover the same pixels,
-/// regardless of draw direction (A→B equals reversed B→A).
+/// Uniform-run symmetric pixel-art line (`algo_line_perfect` style).
+///
+/// Divides the inclusive bounding box `(W, H) = (|dx| + 1, |dy| + 1)` with
+/// exact `i128` arithmetic so consecutive horizontal/vertical runs differ in
+/// length by at most 1, runs are palindromic whenever `W` is even or `H` is
+/// odd, reversing `(x0, y0) <-> (x1, y1)` yields the exact reversed trajectory,
+/// and the unique center tie (when `W` is odd and `H` is even) breaks toward
+/// the smaller-`y` end so left/right roof legs (`^` and `v`) stay strictly
+/// mirror-symmetric on every slope.
 pub fn line_points(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
-    // Canonicalize start/end so tie-breaking does not depend on call order.
-    let reverse = (x1, y1) < (x0, y0);
-    let (ax, ay, bx, by) = if reverse {
-        (x1, y1, x0, y0)
+    let dx = (i64::from(x1) - i64::from(x0)).abs();
+    let dy = (i64::from(y1) - i64::from(y0)).abs();
+    if dx == 0 && dy == 0 {
+        return vec![(x0, y0)];
+    }
+    if dx >= dy {
+        let rev = x1 < x0;
+        let (ax, ay, by) = if rev { (x1, y1, y0) } else { (x0, y0, y1) };
+        let sy: i64 = if by >= ay { 1 } else { -1 };
+        let w = i128::from(dx) + 1;
+        let h = i128::from(dy) + 1;
+        let den = 2 * w;
+        let mut points = Vec::with_capacity((dx + 1) as usize);
+        for i in 0..=dx {
+            let k = 2 * i128::from(i) + 1;
+            let num = k * h;
+            let q = num / den;
+            let r = num % den;
+            let step = if r != 0 {
+                q
+            } else if k < w {
+                q - 1
+            } else if k > w {
+                q
+            } else if sy > 0 {
+                q - 1
+            } else {
+                q
+            };
+            points.push((
+                (i64::from(ax) + i) as i32,
+                (i64::from(ay) + sy * (step as i64)) as i32,
+            ));
+        }
+        if rev {
+            points.reverse();
+        }
+        points
     } else {
-        (x0, y0, x1, y1)
-    };
-    let mut points = Vec::new();
-    let mut x = ax;
-    let mut y = ay;
-    let dx = (bx - ax).abs();
-    let dy = -(by - ay).abs();
-    let sx = if ax < bx { 1 } else { -1 };
-    let sy = if ay < by { 1 } else { -1 };
-    let mut err = dx + dy;
-    loop {
-        points.push((x, y));
-        if x == bx && y == by {
-            break;
+        let rev = y1 < y0;
+        let (ax, ay, bx) = if rev { (x1, y1, x0) } else { (x0, y0, x1) };
+        let sx: i64 = if bx >= ax { 1 } else { -1 };
+        let w = i128::from(dy) + 1;
+        let h = i128::from(dx) + 1;
+        let den = 2 * w;
+        let mut points = Vec::with_capacity((dy + 1) as usize);
+        for j in 0..=dy {
+            let k = 2 * i128::from(j) + 1;
+            let num = k * h;
+            let q = num / den;
+            let r = num % den;
+            let step = if r != 0 {
+                q
+            } else if k <= w {
+                q - 1
+            } else {
+                q
+            };
+            points.push((
+                (i64::from(ax) + sx * (step as i64)) as i32,
+                (i64::from(ay) + j) as i32,
+            ));
         }
-        let e2 = 2 * err;
-        if e2 >= dy {
-            err += dy;
-            x += sx;
+        if rev {
+            points.reverse();
         }
-        if e2 <= dx {
-            err += dx;
-            y += sy;
-        }
+        points
     }
-    if reverse {
-        points.reverse();
-    }
-    points
 }
 
 /// Normalize two corners into inclusive min/max bounds.
@@ -83,33 +124,6 @@ pub fn rect_stroke_points(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)>
         points.push((right, y));
     }
     points
-}
-
-/// 1px boundary of a filled cell set (cells with a 4-neighbor outside).
-/// Used so shape strokes stay hollow, thin, and consistent with their fill.
-fn outline_cells(fill: &[(i32, i32)]) -> Vec<(i32, i32)> {
-    use std::collections::HashSet;
-    let set: HashSet<(i32, i32)> = fill.iter().copied().collect();
-    fill.iter()
-        .copied()
-        .filter(|&(x, y)| {
-            !set.contains(&(x + 1, y))
-                || !set.contains(&(x - 1, y))
-                || !set.contains(&(x, y + 1))
-                || !set.contains(&(x, y - 1))
-        })
-        .collect()
-}
-
-/// Inclusive columns of one ellipse row.
-///
-/// `max_dx2` is the greatest squared doubled-offset allowed on this row.
-/// Cell centers sit on odd or even doubled coordinates (same parity as
-/// `1 - width`), so the span is every column whose center satisfies
-/// `|dx|² <= max_dx2`, with no second rounding rule.
-fn column_span(width: i64, max_dx2: i64) -> Option<(i64, i64)> {
-    let max_dx = i64::try_from((max_dx2.max(0) as u64).isqrt()).expect("half-width fits i64");
-    offset_span(width, max_dx)
 }
 
 /// Inclusive cell rectangle that keeps a rasterizer inside the drawable area.
@@ -155,71 +169,127 @@ impl Clip {
     }
 }
 
-/// Per-row spans of a top-left anchored ellipse, in absolute coordinates.
-struct EllipseRaster {
+/// Per-row `(min_x, max_x)` spans of a top-left anchored ellipse over absolute
+/// rows `first_row..=last_row`, using Alois Zingl's bounding-box integer
+/// midpoint algorithm (`plotEllipseRect`).
+///
+/// Canonicalized so `major >= minor` (`a = max(w, h) - 1`, `b = min(w, h) - 1`)
+/// and transposed when `width < height`, guaranteeing exact transpose symmetry
+/// (`ellipse(w, h) == transpose(ellipse(h, w))`), 8-fold symmetry for circles,
+/// full bounding-box coverage, and zero L-corners. Uses `i128` arithmetic so
+/// large clipped shapes never overflow, and allocates only `O(visible_rows)`.
+fn ellipse_row_spans(
     x: i64,
     y: i64,
     width: i64,
     height: i64,
-    w2: i64,
-    h2: i64,
+    first_row: i64,
+    last_row: i64,
+) -> Vec<Option<(i64, i64)>> {
+    if first_row > last_row {
+        return Vec::new();
+    }
+    let transposed = width < height;
+    let a = i128::from(width.max(height) - 1);
+    let b = i128::from(width.min(height) - 1);
+    let mut spans = vec![(i64::MAX, i64::MIN); (last_row - first_row + 1) as usize];
+
+    if b == 0 {
+        if !transposed {
+            if (first_row..=last_row).contains(&y) {
+                spans[(y - first_row) as usize] = (x, x + width - 1);
+            }
+        } else {
+            for py in first_row.max(y)..=last_row.min(y + height - 1) {
+                spans[(py - first_row) as usize] = (x, x);
+            }
+        }
+        return spans
+            .into_iter()
+            .map(|(lo, hi)| (lo <= hi).then_some((lo, hi)))
+            .collect();
+    }
+
+    let mut record = |lx: i128, ly: i128| {
+        let (rx, ry) = if transposed { (ly, lx) } else { (lx, ly) };
+        let px = x + rx as i64;
+        let py = y + ry as i64;
+        if (first_row..=last_row).contains(&py) {
+            let slot = &mut spans[(py - first_row) as usize];
+            slot.0 = slot.0.min(px);
+            slot.1 = slot.1.max(px);
+        }
+    };
+
+    let (mut x0, mut x1) = (0i128, a);
+    let b1 = b & 1;
+    let mut dx = 4 * (1 - a) * b * b;
+    let mut dy = 4 * (b1 + 1) * a * a;
+    let mut err = dx + dy + b1 * a * a;
+    let mut y0 = (b + 1) / 2;
+    let mut y1 = y0 - b1;
+    let aa = 8 * a * a;
+    let bb = 8 * b * b;
+    while x0 <= x1 {
+        record(x1, y0);
+        record(x0, y0);
+        record(x0, y1);
+        record(x1, y1);
+        let e2 = 2 * err;
+        if e2 <= dy {
+            y0 += 1;
+            y1 -= 1;
+            dy += aa;
+            err += dy;
+        }
+        if e2 >= dx || 2 * err > dy {
+            x0 += 1;
+            x1 -= 1;
+            dx += bb;
+            err += dx;
+        }
+    }
+    while y0 - y1 <= b {
+        record(x0 - 1, y0);
+        record(x1 + 1, y0);
+        record(x0 - 1, y1);
+        record(x1 + 1, y1);
+        y0 += 1;
+        y1 -= 1;
+    }
+
+    spans
+        .into_iter()
+        .map(|(lo, hi)| (lo <= hi).then_some((lo, hi)))
+        .collect()
+}
+
+/// Windowed per-row spans of a top-left anchored ellipse, in absolute coordinates.
+struct EllipseRaster {
+    first_row: i64,
+    last_row: i64,
+    spans: Vec<Option<(i64, i64)>>,
 }
 
 impl EllipseRaster {
-    fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
-        let width = i64::from(width);
-        let height = i64::from(height);
+    fn new(x: i64, y: i64, width: i64, height: i64, first_row: i64, last_row: i64) -> Self {
         Self {
-            x: i64::from(x),
-            y: i64::from(y),
-            width,
-            height,
-            w2: width * width,
-            h2: height * height,
+            first_row,
+            last_row,
+            spans: ellipse_row_spans(x, y, width, height, first_row, last_row),
         }
-    }
-
-    /// Inclusive absolute rows the ellipse occupies.
-    fn rows(&self) -> (i64, i64) {
-        (self.y, self.y + self.height - 1)
     }
 
     /// Inclusive absolute column span of the fill on row `py`.
     fn span(&self, py: i64) -> Option<(i64, i64)> {
-        let row = py - self.y;
-        if row < 0 || row >= self.height {
+        if !(self.first_row..=self.last_row).contains(&py) {
             return None;
         }
-        let dy = 2 * row + 1 - self.height;
-        let dy2 = dy * dy;
-        debug_assert!(dy2 < self.h2, "row outside the ellipse");
-        let max_dx2 = self.w2 * (self.h2 - dy2) / self.h2;
-        let (col_min, col_max) = column_span(self.width, max_dx2)?;
-        Some((self.x + col_min, self.x + col_max))
+        self.spans[(py - self.first_row) as usize]
     }
 }
 
-/// Inclusive columns whose doubled center offset `|2*col + 1 - width|` is at
-/// most `max_dx`.
-///
-/// A direct offset bound (not a squared one): `col` runs over
-/// `ceil((width - 1 - max_dx) / 2)` ..= `floor((width - 1 + max_dx) / 2)`, so
-/// the parity of the cell centers falls out of the rounding instead of a
-/// second rule.
-fn offset_span(width: i64, max_dx: i64) -> Option<(i64, i64)> {
-    // ceil((width - 1 - max_dx) / 2).
-    let span_start = width - 1 - max_dx;
-    let col_min = (if span_start >= 0 {
-        (span_start + 1) / 2
-    } else {
-        span_start / 2
-    })
-    .max(0);
-    let col_max = ((width - 1 + max_dx) / 2).min(width - 1);
-    (col_min <= col_max).then_some((col_min, col_max))
-}
-
-/// Per-row spans of a top-left anchored pixel diamond, in absolute coordinates.
+/// Per-row spans of a top-left anchored apex-anchored pixel diamond, in absolute coordinates.
 struct DiamondRaster {
     x: i64,
     y: i64,
@@ -244,22 +314,32 @@ impl DiamondRaster {
 
     /// Inclusive absolute column span of the fill on row `py`.
     ///
-    /// A cell's doubled center offsets are `dx2 = |2*(gx-x)+1-w|` and
-    /// `dy2 = |2*(gy-y)+1-h|`, and the cell is filled when
-    /// `dx2*h + dy2*w <= w*h`. On one row `dy2` is fixed, so the rule solves to
-    /// `dx2 <= w*(h-dy2)/h` (floored) and [`offset_span`] turns that offset
-    /// bound into the inclusive column interval. `h - dy2` is always `>= 1`;
-    /// when the floored bound is `0` and the row has no cell center on the
-    /// axis (even width), the row is empty — exactly what the rule says.
+    /// Anchors apexes directly on the bounding-box edges with half-spans
+    /// `ax = (width - 1) / 2` and `ay = (height - 1) / 2`. Odd sides get sharp
+    /// 1-cell tips and even sides get clean 2-cell tips; every diamond touches
+    /// all four bounding-box edges, satisfies exact 4-fold and transpose
+    /// symmetry, and produces L-corner-free outlines.
     fn span(&self, py: i64) -> Option<(i64, i64)> {
         let row = py - self.y;
         if row < 0 || row >= self.height {
             return None;
         }
-        let dy2 = (2 * row + 1 - self.height).abs();
-        let max_dx = self.width * (self.height - dy2) / self.height;
-        let (col_min, col_max) = offset_span(self.width, max_dx)?;
-        Some((self.x + col_min, self.x + col_max))
+        let ax = (self.width - 1) / 2;
+        let ay = (self.height - 1) / 2;
+        if ax == 0 || ay == 0 {
+            return Some((self.x, self.x + self.width - 1));
+        }
+        let dy = if row <= ay {
+            ay - row
+        } else {
+            row - (self.height - 1 - ay)
+        }
+        .max(0);
+        let max_dx = (i128::from(ax) * i128::from(ay - dy) / i128::from(ay)) as i64;
+        Some((
+            self.x + ax - max_dx,
+            self.x + (self.width - 1 - ax) + max_dx,
+        ))
     }
 }
 
@@ -399,7 +479,7 @@ pub fn circle_fill_points_clipped(x: i32, y: i32, diameter: i32, clip: Clip) -> 
     ellipse_fill_points_clipped(x, y, diameter, diameter, clip)
 }
 
-/// 1-cell outline of `circle_fill_points`. Same predicate, so the stroke
+/// 1-cell outline of `circle_fill_points`. Same row spans, so the stroke
 /// stays inside the fill. The canvas always clips, so this unclipped form
 /// stays for tests.
 #[cfg(test)]
@@ -441,15 +521,183 @@ fn ellipse_stroke_points_inner(
     if width < 1 || height < 1 {
         return Vec::new();
     }
-    let raster = EllipseRaster::new(x, y, width, height);
-    outline_spans(raster.rows(), clip, |py| raster.span(py))
+    let (x, y, w, h) = (
+        i64::from(x),
+        i64::from(y),
+        i64::from(width),
+        i64::from(height),
+    );
+    let fill_rows = (y, y + h - 1);
+    let Some((first, last)) = (match clip {
+        Some(clip) => clip.rows(fill_rows.0, fill_rows.1),
+        None => Some(fill_rows),
+    }) else {
+        return Vec::new();
+    };
+    let span_first = (first - 1).max(fill_rows.0);
+    let span_last = (last + 1).min(fill_rows.1);
+    let raster = EllipseRaster::new(x, y, w, h, span_first, span_last);
+    outline_spans(fill_rows, clip, |py| raster.span(py))
 }
 
-fn edge(ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32) -> i64 {
-    (bx as i64 - ax as i64) * (py as i64 - ay as i64)
-        - (by as i64 - ay as i64) * (px as i64 - ax as i64)
+/// Signed `2 × area` cross product `(b - a) × (p - a)` in `i128` (overflow-free
+/// across the entire `i32` range).
+fn edge(ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32) -> i128 {
+    (i128::from(bx) - i128::from(ax)) * (i128::from(py) - i128::from(ay))
+        - (i128::from(by) - i128::from(ay)) * (i128::from(px) - i128::from(ax))
 }
 
+/// `ceil(value / divisor)` for a positive `i128` divisor.
+fn ceil_div_i128(value: i128, divisor: i128) -> i128 {
+    debug_assert!(divisor > 0);
+    value.div_euclid(divisor) + i128::from(value.rem_euclid(divisor) != 0)
+}
+
+/// `floor(value / divisor)` for a positive `i128` divisor.
+fn floor_div_i128(value: i128, divisor: i128) -> i128 {
+    debug_assert!(divisor > 0);
+    value.div_euclid(divisor)
+}
+
+/// Overflow-safe ordering of two exact rationals `a.0 / a.1` and `b.0 / b.1`
+/// with strictly positive denominators (`div_euclid` / `rem_euclid` quotient first).
+fn cmp_rational(a: (i128, i128), b: (i128, i128)) -> std::cmp::Ordering {
+    debug_assert!(a.1 > 0 && b.1 > 0);
+    let qa = a.0.div_euclid(a.1);
+    let qb = b.0.div_euclid(b.1);
+    qa.cmp(&qb).then_with(|| {
+        let ra = a.0.rem_euclid(a.1);
+        let rb = b.0.rem_euclid(b.1);
+        (ra * b.1).cmp(&(rb * a.1))
+    })
+}
+
+type Edge64 = ((i64, i64), (i64, i64));
+
+/// Raw exact cell-center horizontal span of a non-collinear triangle on row `y`,
+/// before diagonal-gap bridging.
+fn triangle_raw_span(edges: &[Edge64; 3], y: i64) -> (i64, i64) {
+    let y128 = i128::from(y);
+    let mut min_r: Option<(i128, i128)> = None;
+    let mut max_r: Option<(i128, i128)> = None;
+    let mut record = |r: (i128, i128)| {
+        min_r = Some(match min_r {
+            Some(cur) if cmp_rational(cur, r).is_le() => cur,
+            _ => r,
+        });
+        max_r = Some(match max_r {
+            Some(cur) if cmp_rational(cur, r).is_ge() => cur,
+            _ => r,
+        });
+    };
+    for &((ax, ay), (bx, by)) in edges {
+        if ay == by {
+            if ay == y {
+                record((i128::from(ax), 1));
+                record((i128::from(bx), 1));
+            }
+        } else if ay.min(by) <= y && y <= ay.max(by) {
+            let (ax, ay, bx, by) = (
+                i128::from(ax),
+                i128::from(ay),
+                i128::from(bx),
+                i128::from(by),
+            );
+            let mut num = ax * (by - ay) + (bx - ax) * (y128 - ay);
+            let mut den = by - ay;
+            if den < 0 {
+                num = -num;
+                den = -den;
+            }
+            record((num, den));
+        }
+    }
+    let (lo_num, lo_den) = min_r.expect("row inside triangle hits at least one edge");
+    let (hi_num, hi_den) = max_r.expect("row inside triangle hits at least one edge");
+    let lo = ceil_div_i128(lo_num, lo_den);
+    let hi = floor_div_i128(hi_num, hi_den);
+    if lo <= hi {
+        return (lo as i64, hi as i64);
+    }
+    // Ultra-thin row between adjacent integer x centers: round midpoint, with
+    // exact half-integers emitting `(q, q + 1)` to preserve horizontal mirror
+    // symmetry.
+    let m_num = lo_num * hi_den + hi_num * lo_den;
+    let m_den = 2 * lo_den * hi_den;
+    let q = m_num.div_euclid(m_den);
+    let r = m_num.rem_euclid(m_den);
+    match (2 * r).cmp(&m_den) {
+        std::cmp::Ordering::Less => (q as i64, q as i64),
+        std::cmp::Ordering::Greater => ((q + 1) as i64, (q + 1) as i64),
+        std::cmp::Ordering::Equal => (q as i64, (q + 1) as i64),
+    }
+}
+
+/// Compute bridged per-row spans of a non-collinear triangle over rows
+/// `buf_first..=buf_last` (subset of `top..=bottom`).
+///
+/// By triangle convexity, diagonal-gap bridging on consecutive pairs `(g, g+1)`
+/// and `(g+1, g+2)` never conflicts on the shared row, so padding `clip.rows`
+/// by 1 row (fill) or 2 rows (stroke) reproduces the unclipped spans verbatim
+/// in `O(visible_rows)`.
+fn triangle_bridged_spans(
+    verts: [(i32, i32); 3],
+    top: i64,
+    bottom: i64,
+    buf_first: i64,
+    buf_last: i64,
+) -> Vec<(i64, i64)> {
+    let p0 = (i64::from(verts[0].0), i64::from(verts[0].1));
+    let p1 = (i64::from(verts[1].0), i64::from(verts[1].1));
+    let p2 = (i64::from(verts[2].0), i64::from(verts[2].1));
+    let edges = [(p0, p1), (p1, p2), (p2, p0)];
+    let mut spans: Vec<(i64, i64)> = (buf_first..=buf_last)
+        .map(|y| triangle_raw_span(&edges, y))
+        .collect();
+    let total_rows = bottom - top + 1;
+    for idx in 0..spans.len().saturating_sub(1) {
+        let g = (buf_first - top) + idx as i64;
+        let (l0, h0) = spans[idx];
+        let (l1, h1) = spans[idx + 1];
+        let first_half = 2 * i128::from(g) < i128::from(total_rows - 1);
+        if h0 + 1 < l1 {
+            let gap = l1 - h0 - 1;
+            let (add0, add1) = if first_half {
+                ((gap + 1) / 2, gap / 2)
+            } else {
+                (gap / 2, (gap + 1) / 2)
+            };
+            spans[idx].1 += add0;
+            spans[idx + 1].0 -= add1;
+        } else if h1 + 1 < l0 {
+            let gap = l0 - h1 - 1;
+            let (add0, add1) = if first_half {
+                ((gap + 1) / 2, gap / 2)
+            } else {
+                (gap / 2, (gap + 1) / 2)
+            };
+            spans[idx].0 -= add0;
+            spans[idx + 1].1 += add1;
+        }
+    }
+    spans
+}
+
+fn collinear_triangle_edges(verts: [(i32, i32); 3], clip: Option<Clip>) -> Vec<(i32, i32)> {
+    let [(x0, y0), (x1, y1), (x2, y2)] = verts;
+    let iter = line_points(x0, y0, x1, y1)
+        .into_iter()
+        .chain(line_points(x1, y1, x2, y2))
+        .chain(line_points(x2, y2, x0, y0));
+    match clip {
+        Some(clip) => iter.filter(|&(x, y)| clip.contains(x, y)).collect(),
+        None => iter.collect(),
+    }
+}
+
+/// 1-cell outline of `triangle_fill_points` (or the three symmetric edges when
+/// collinear). The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
 pub fn triangle_stroke_points(
     x0: i32,
     y0: i32,
@@ -458,30 +706,52 @@ pub fn triangle_stroke_points(
     x2: i32,
     y2: i32,
 ) -> Vec<(i32, i32)> {
-    // Degenerate (collinear) triangles have no interior — the three edges
-    // already form a thin polyline. Otherwise contour the fill so the ring
-    // always sits on the same boundary as `triangle_fill_points` (Bresenham
-    // edges can fall outside the barycentric fill on acute/flat triangles).
-    if edge(x0, y0, x1, y1, x2, y2) == 0 {
-        return collinear_triangle_edges(x0, y0, x1, y1, x2, y2);
-    }
-    outline_cells(&triangle_fill_points(x0, y0, x1, y1, x2, y2))
+    triangle_stroke_points_inner([(x0, y0), (x1, y1), (x2, y2)], None)
 }
 
-fn collinear_triangle_edges(
+/// `triangle_stroke_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn triangle_stroke_points_clipped(
     x0: i32,
     y0: i32,
     x1: i32,
     y1: i32,
     x2: i32,
     y2: i32,
+    clip: Clip,
 ) -> Vec<(i32, i32)> {
-    let mut points = line_points(x0, y0, x1, y1);
-    points.extend(line_points(x1, y1, x2, y2));
-    points.extend(line_points(x2, y2, x0, y0));
-    points
+    triangle_stroke_points_inner([(x0, y0), (x1, y1), (x2, y2)], Some(clip))
 }
 
+fn triangle_stroke_points_inner(verts: [(i32, i32); 3], clip: Option<Clip>) -> Vec<(i32, i32)> {
+    let [(x0, y0), (x1, y1), (x2, y2)] = verts;
+    if edge(x0, y0, x1, y1, x2, y2) == 0 {
+        return collinear_triangle_edges(verts, clip);
+    }
+    let top = i64::from(y0.min(y1).min(y2));
+    let bottom = i64::from(y0.max(y1).max(y2));
+    let Some((first, last)) = (match clip {
+        Some(clip) => clip.rows(top, bottom),
+        None => Some((top, bottom)),
+    }) else {
+        return Vec::new();
+    };
+    let buf_first = (first - 2).max(top);
+    let buf_last = (last + 2).min(bottom);
+    let spans = triangle_bridged_spans(verts, top, bottom, buf_first, buf_last);
+    outline_spans((top, bottom), clip, |py| {
+        (buf_first..=buf_last)
+            .contains(&py)
+            .then(|| spans[(py - buf_first) as usize])
+    })
+}
+
+/// Filled triangle using exact integer cell-center rational edge intersections
+/// with minimal symmetric diagonal-gap bridging (or the three symmetric edges
+/// when collinear). Strictly vertex-permutation invariant and mirror-symmetric
+/// on isosceles triangles.
+///
+/// The canvas always clips, so this unclipped form stays for tests.
+#[cfg(test)]
 pub fn triangle_fill_points(
     x0: i32,
     y0: i32,
@@ -490,79 +760,63 @@ pub fn triangle_fill_points(
     x2: i32,
     y2: i32,
 ) -> Vec<(i32, i32)> {
-    let area = edge(x0, y0, x1, y1, x2, y2);
-    if area == 0 {
-        return collinear_triangle_edges(x0, y0, x1, y1, x2, y2);
-    }
-    // Center-in barycentric pixels alone leave thin triangles as disconnected
-    // islands (a sharp tip can sit two steps away from the rest). The stroke
-    // is the outline of this fill, so those islands become gaps. Span each
-    // row from the leftmost to the rightmost pixel of the barycentric set
-    // and the three Bresenham edges — edges cover every y, and the span
-    // closes the islands without leaving the vertex bounding box.
-    let left = x0.min(x1).min(x2);
-    let right = x0.max(x1).max(x2);
-    let top = y0.min(y1).min(y2);
-    let bottom = y0.max(y1).max(y2);
-    let rows = (bottom - top + 1) as usize;
-    let mut min_x = vec![i32::MAX; rows];
-    let mut max_x = vec![i32::MIN; rows];
-    let mut cover = |x: i32, y: i32| {
-        let i = (y - top) as usize;
-        min_x[i] = min_x[i].min(x);
-        max_x[i] = max_x[i].max(x);
-    };
-    for y in top..=bottom {
-        for x in left..=right {
-            let w0 = edge(x1, y1, x2, y2, x, y);
-            let w1 = edge(x2, y2, x0, y0, x, y);
-            let w2 = edge(x0, y0, x1, y1, x, y);
-            let same_sign = (w0 >= 0 && w1 >= 0 && w2 >= 0) || (w0 <= 0 && w1 <= 0 && w2 <= 0);
-            if same_sign {
-                cover(x, y);
-            }
-        }
-    }
-    for (x, y) in line_points(x0, y0, x1, y1)
-        .into_iter()
-        .chain(line_points(x1, y1, x2, y2))
-        .chain(line_points(x2, y2, x0, y0))
-    {
-        cover(x, y);
-    }
-    let mut points = Vec::new();
-    for (i, y) in (top..=bottom).enumerate() {
-        for x in min_x[i]..=max_x[i] {
-            points.push((x, y));
-        }
-    }
-    points
+    triangle_fill_points_inner([(x0, y0), (x1, y1), (x2, y2)], None)
 }
 
-/// Filled cells of an arbitrary polygon under the even-odd rule.
+/// `triangle_fill_points` restricted to `clip`; no clipped-away cell is allocated.
+pub fn triangle_fill_points_clipped(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    clip: Clip,
+) -> Vec<(i32, i32)> {
+    triangle_fill_points_inner([(x0, y0), (x1, y1), (x2, y2)], Some(clip))
+}
+
+fn triangle_fill_points_inner(verts: [(i32, i32); 3], clip: Option<Clip>) -> Vec<(i32, i32)> {
+    let [(x0, y0), (x1, y1), (x2, y2)] = verts;
+    if edge(x0, y0, x1, y1, x2, y2) == 0 {
+        return collinear_triangle_edges(verts, clip);
+    }
+    let top = i64::from(y0.min(y1).min(y2));
+    let bottom = i64::from(y0.max(y1).max(y2));
+    let Some((first, last)) = (match clip {
+        Some(clip) => clip.rows(top, bottom),
+        None => Some((top, bottom)),
+    }) else {
+        return Vec::new();
+    };
+    let buf_first = (first - 1).max(top);
+    let buf_last = (last + 1).min(bottom);
+    let spans = triangle_bridged_spans(verts, top, bottom, buf_first, buf_last);
+    fill_spans((top, bottom), clip, |py| {
+        (buf_first..=buf_last)
+            .contains(&py)
+            .then(|| spans[(py - buf_first) as usize])
+    })
+}
+
+/// Filled cells of an arbitrary polygon under the exact integer cell-center
+/// even-odd rule, inclusive of boundary cells.
 ///
-/// A cell belongs to the fill when the closed polyline
-/// `p[0] → p[1] → … → p[n-1] → p[0]` crosses the horizontal line through its
-/// center `(gx + 0.5, gy + 0.5)` an odd number of times — or when that center
-/// lands exactly on the boundary, the same inclusive convention as the pixel
-/// circle / ellipse / diamond `<=` predicate, so single-cell corners and
-/// extremely narrow strips never drop a cell.
+/// Vertices `(x, y)` sit directly at pixel cell centers (matching `rect`,
+/// `triangle`, `line`, `curve`, and `polygon` stroke). A cell `(gx, gy)` is
+/// emitted when it lies on any polygon edge (including horizontal edges and
+/// exact integer crossings) or has an odd half-open scanline crossing count on
+/// row `gy`. All intersections use exact `i128` rationals with overflow-safe
+/// comparison, so the fill is invariant under the full `D_4` symmetry group
+/// (flips and 90° rotations), cyclic vertex shifts, reversal, and duplicate
+/// vertices.
 ///
-/// Everything is exact doubled-integer arithmetic: vertices double to even
-/// coordinates and a scanline sits at the odd `2*gy + 1`, so a scanline never
-/// hits a vertex, a horizontal edge never crosses anything and a duplicate
-/// vertex contributes a zero-length edge that vanishes. Each crossing is the
-/// exact rational `num / den` of its edge with the scanline, so a center on an
-/// edge is compared exactly instead of being rounded one way or the other.
-/// The closing edge is edge `n-1 → 0`, counted by exactly the same rule as
-/// every other edge.
-///
-/// Degenerate (zero-area / collinear) polygons fall out of the same rule with
-/// no special case: usually empty, but a chain that runs exactly through cell
-/// centers keeps those cells.
+/// Degenerate polygons (fewer than 3 vertices, or all vertices collinear)
+/// return empty. Self-intersecting polygons such as bowties (whose signed area
+/// is zero) are NOT treated as collinear and fill normally under even-odd parity.
 ///
 /// The canvas always clips; the unclipped form is also used to tell a
-/// degenerate zero-area ring apart from a fill the canvas clipped away.
+/// degenerate collinear ring apart from a fill the canvas clipped away.
 pub fn polygon_fill_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
     polygon_fill_points_inner(points, None)
 }
@@ -573,75 +827,98 @@ pub fn polygon_fill_points_clipped(points: &[(i32, i32)], clip: Clip) -> Vec<(i3
 }
 
 fn polygon_fill_points_inner(points: &[(i32, i32)], clip: Option<Clip>) -> Vec<(i32, i32)> {
-    if points.len() < 2 {
+    if points.len() < 3 {
         return Vec::new();
     }
-    // The fill stays inside the vertices' bounding box (convex hull), and cell
-    // centers sit at `gy + 0.5`, so only rows `top ..= bottom - 1` can hold one.
+    let p0 = points[0];
+    let Some(&p1) = points[1..].iter().find(|&&p| p != p0) else {
+        return Vec::new();
+    };
+    if points
+        .iter()
+        .all(|&p| edge(p0.0, p0.1, p1.0, p1.1, p.0, p.1) == 0)
+    {
+        return Vec::new();
+    }
+
     let mut top = i64::from(points[0].1);
     let mut bottom = top;
-    for &(_, y) in points {
+    for &(_, y) in &points[1..] {
         let y = i64::from(y);
         top = top.min(y);
         bottom = bottom.max(y);
     }
     let (first, last) = match clip {
-        Some(clip) => match clip.rows(top, bottom - 1) {
+        Some(clip) => match clip.rows(top, bottom) {
             Some(rows) => rows,
             None => return Vec::new(),
         },
-        None => (top, bottom - 1),
+        None => (top, bottom),
     };
-    let doubled: Vec<(i64, i64)> = points
-        .iter()
-        .map(|&(x, y)| (2 * i64::from(x), 2 * i64::from(y)))
-        .collect();
-    let mut crossings: Vec<(i64, i64)> = Vec::with_capacity(points.len());
+
+    let mut crossings: Vec<(i128, i128)> = Vec::with_capacity(points.len());
     let mut spans: Vec<(i64, i64)> = Vec::new();
     let mut out = Vec::new();
     for gy in first..=last {
-        let scan = 2 * gy + 1;
+        let gy128 = i128::from(gy);
         crossings.clear();
-        for index in 0..doubled.len() {
-            let (x0, y0) = doubled[index];
-            let (x1, y1) = doubled[(index + 1) % doubled.len()];
+        spans.clear();
+        for index in 0..points.len() {
+            let (x0, y0) = (i64::from(points[index].0), i64::from(points[index].1));
+            let next = points[(index + 1) % points.len()];
+            let (x1, y1) = (i64::from(next.0), i64::from(next.1));
             if y0 == y1 {
+                if y0 == gy {
+                    spans.push((x0.min(x1), x0.max(x1)));
+                }
                 continue;
             }
-            // Half-open in `y` with the strict form: `scan` is odd and the
-            // endpoints are even, so equality is impossible and each shared
-            // vertex is counted by exactly one of its two edges.
-            if (y0 < scan && scan < y1) || (y1 < scan && scan < y0) {
-                let mut num = x0 * (y1 - y0) + (x1 - x0) * (scan - y0);
-                let mut den = y1 - y0;
+            let y_min = y0.min(y1);
+            let y_max = y0.max(y1);
+            if y_min <= gy && gy <= y_max {
+                let (ax, ay, bx, by) = (
+                    i128::from(x0),
+                    i128::from(y0),
+                    i128::from(x1),
+                    i128::from(y1),
+                );
+                let mut num = ax * (by - ay) + (bx - ax) * (gy128 - ay);
+                let mut den = by - ay;
                 if den < 0 {
                     num = -num;
                     den = -den;
                 }
-                crossings.push((num, den));
+                if num.rem_euclid(den) == 0 {
+                    let ix = num.div_euclid(den) as i64;
+                    spans.push((ix, ix));
+                }
+                if gy < y_max {
+                    crossings.push((num, den));
+                }
             }
         }
-        crossings.sort_unstable_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)));
-        spans.clear();
+        crossings.sort_unstable_by(|&a, &b| cmp_rational(a, b));
         for pair in crossings.as_chunks::<2>().0 {
             let (lo_num, lo_den) = pair[0];
             let (hi_num, hi_den) = pair[1];
-            // Centers `2*gx + 1` inside `[lo, hi]` with both ends inclusive:
-            // `gx >= ceil((lo - 1) / 2)` and `gx <= floor((hi - 1) / 2)`, where
-            // `lo = lo_num / lo_den` and `hi = hi_num / hi_den` are the exact
-            // doubled crossing coordinates.
-            let lo = ceil_div(lo_num - lo_den, 2 * lo_den);
-            let hi = floor_div(hi_num - hi_den, 2 * hi_den);
-            if lo > hi {
-                continue;
-            }
-            match spans.last_mut() {
-                // Coincident crossings can hand the shared boundary cell to two
-                // spans; merge so every cell is emitted once.
-                Some(last) if lo <= last.1 + 1 => last.1 = last.1.max(hi),
-                _ => spans.push((lo, hi)),
+            let lo = ceil_div_i128(lo_num, lo_den) as i64;
+            let hi = floor_div_i128(hi_num, hi_den) as i64;
+            if lo <= hi {
+                spans.push((lo, hi));
             }
         }
+        spans.sort_unstable();
+        let mut merged = 0usize;
+        for read in 0..spans.len() {
+            if merged > 0 && spans[read].0 <= spans[merged - 1].1.saturating_add(1) {
+                spans[merged - 1].1 = spans[merged - 1].1.max(spans[read].1);
+            } else {
+                spans[merged] = spans[read];
+                merged += 1;
+            }
+        }
+        spans.truncate(merged);
+        let gy_i32 = i32::try_from(gy).expect("row fits i32");
         for &(lo, hi) in &spans {
             let (lo, hi) = match clip {
                 Some(clip) => match clip.cols(lo, hi) {
@@ -650,31 +927,18 @@ fn polygon_fill_points_inner(points: &[(i32, i32)], clip: Option<Clip>) -> Vec<(
                 },
                 None => (lo, hi),
             };
-            let gy = i32::try_from(gy).expect("row fits i32");
             for x in lo..=hi {
-                out.push((i32::try_from(x).expect("column fits i32"), gy));
+                out.push((i32::try_from(x).expect("column fits i32"), gy_i32));
             }
         }
     }
     out
 }
 
-/// `ceil(value / divisor)` for a positive divisor.
-fn ceil_div(value: i64, divisor: i64) -> i64 {
-    debug_assert!(divisor > 0);
-    value.div_euclid(divisor) + i64::from(value.rem_euclid(divisor) != 0)
-}
-
-/// `floor(value / divisor)` for a positive divisor.
-fn floor_div(value: i64, divisor: i64) -> i64 {
-    debug_assert!(divisor > 0);
-    value.div_euclid(divisor)
-}
-
 /// Closed vertex-to-vertex stroke of an arbitrary polygon.
 ///
 /// Every `(points[i], points[(i + 1) % n])` pair — the closing edge included —
-/// is drawn with the symmetric [`line_points`] Bresenham, so the ring has no
+/// is drawn with the uniform-run symmetric [`line_points`], so the ring has no
 /// gap at the first/last vertex and a degenerate collinear polygon still draws
 /// its full (retraced) polyline. Segment direction never matters.
 ///
@@ -709,19 +973,14 @@ fn polygon_stroke_points_inner(points: &[(i32, i32)], clip: Option<Clip>) -> Vec
     out
 }
 
-/// Filled pixel ellipse anchored at the top-left `(x, y)`.
+/// Filled pixel ellipse anchored at the top-left `(x, y)` of its `width × height`
+/// bounding box, rasterized with Alois Zingl's bounding-box integer midpoint
+/// algorithm (`plotEllipseRect`).
 ///
-/// A cell `(i, j)` is inside when its center `(i+0.5, j+0.5)` lies in the
-/// ellipse centered at `(x + width/2, y + height/2)` with half-axes
-/// `width/2` and `height/2`. In doubled integers that is
-/// `dx = 2*(i-x)+1-width`, `dy = 2*(j-y)+1-height`, and
-/// `dx² * height² + dy² * width² <= width² * height²`.
-///
-/// Each row takes one half-width from that inequality
-/// (`dx² <= width² * (height² - dy²) / height²`, floored). There is no
-/// half-pixel cover test, no analytic `+1`, and no transpose clamp: the
-/// predicate is symmetric, so a circle is its own transpose and swapping
-/// `width` with `height` swaps the cells.
+/// Canonicalized with `major >= minor` and transposed when `width < height`, so
+/// a circle has exact 8-fold symmetry, swapping `width` with `height` transposes
+/// the cells identically, every ellipse covers all four edges of its bounding
+/// box, and its 4-neighbor outline has zero L-corners.
 ///
 /// `width` and `height` must be >= 1. Callers clamp values above 512.
 ///
@@ -752,20 +1011,30 @@ fn ellipse_fill_points_inner(
     if width < 1 || height < 1 {
         return Vec::new();
     }
-    let raster = EllipseRaster::new(x, y, width, height);
-    fill_spans(raster.rows(), clip, |py| raster.span(py))
+    let (x, y, w, h) = (
+        i64::from(x),
+        i64::from(y),
+        i64::from(width),
+        i64::from(height),
+    );
+    let fill_rows = (y, y + h - 1);
+    let Some((first, last)) = (match clip {
+        Some(clip) => clip.rows(fill_rows.0, fill_rows.1),
+        None => Some(fill_rows),
+    }) else {
+        return Vec::new();
+    };
+    let raster = EllipseRaster::new(x, y, w, h, first, last);
+    fill_spans(fill_rows, clip, |py| raster.span(py))
 }
 
-/// Filled pixel diamond inside the top-left anchored bounding box
+/// Filled apex-anchored pixel diamond inside the top-left anchored bounding box
 /// `[x, x + width) × [y, y + height)`.
 ///
-/// A cell `(gx, gy)` is inside when its center satisfies the diamond rule over
-/// the box: with the doubled center offsets `dx2 = |2*(gx-x)+1-width|` and
-/// `dy2 = |2*(gy-y)+1-height|`, the cell is filled when
-/// `dx2 * height + dy2 * width <= width * height`. There is no coverage test
-/// and no second rule, so odd and even sides are both supported and the fill
-/// is strictly symmetric left/right and up/down. `width` and `height` must be
-/// >= 1. Callers clamp values above 512.
+/// Odd dimensions produce sharp 1-cell apexes and even dimensions produce clean
+/// 2-cell apexes; every diamond touches all four edges of its bounding box and
+/// is strictly symmetric left/right, up/down, and under transpose. `width` and
+/// `height` must be >= 1. Callers clamp values above 512.
 ///
 /// The canvas always clips, so this unclipped form stays for tests.
 #[cfg(test)]
@@ -798,7 +1067,7 @@ fn diamond_fill_points_inner(
     fill_spans(raster.rows(), clip, |py| raster.span(py))
 }
 
-/// 1-cell outline of `diamond_fill_points`. Same predicate as circle and
+/// 1-cell outline of `diamond_fill_points`. Same rule as circle and
 /// ellipse strokes: a filled cell with a 4-neighbor outside the fill.
 ///
 /// The canvas always clips, so this unclipped form stays for tests.
@@ -837,75 +1106,101 @@ fn diamond_stroke_points_inner(
 ///
 /// The effective corner radius is `radius.min(min(w, h) / 2)` — a bigger
 /// `radius` clamps instead of failing, and `radius == 0` degenerates to the
-/// plain rectangle. The middle cross (every row `top + radius ..= bottom -
-/// radius` and every column `left + radius ..= right - radius`) is filled
-/// outright; each `radius × radius` corner keeps exactly the cells of the
-/// pixel circle of diameter `2 * radius` anchored at that corner, and the
-/// three other corners mirror that quadrant. Mirroring is what makes the fill
-/// strictly symmetric left-right and up-down, and every row stays one
-/// contiguous span — the fill is row-convex exactly like the circle / ellipse /
-/// diamond, so [`fill_spans`] and [`outline_spans`] apply unchanged.
+/// plain rectangle. When `radius > 0`, corners follow the Zingl pixel circle
+/// of diameter `min(2 * radius + 1, min(w, h))`, so `radius == 1` trims 1 cell
+/// off every corner of boxes `>= 3×3`, and `radius >= min(w, h) / 2` matches
+/// `circle(side)` on squares and forms a clean pixel capsule on rectangles.
+/// Only the visible corner rows inside `span_first..=span_last` are computed.
 struct RoundedRectRaster {
     left: i64,
     top: i64,
     right: i64,
     bottom: i64,
     radius: i64,
-    /// The corner pixel circle: diameter `2 * radius`, anchored top-left.
-    corner: EllipseRaster,
+    corner_first: i64,
+    corner_spans: Vec<Option<(i64, i64)>>,
 }
 
 impl RoundedRectRaster {
-    fn new(x0: i32, y0: i32, x1: i32, y1: i32, radius: u32) -> Self {
-        let (left, top, right, bottom) = rect_bounds(x0, y0, x1, y1);
-        let width = i64::from(right) - i64::from(left) + 1;
-        let height = i64::from(bottom) - i64::from(top) + 1;
-        let radius = i64::from(radius).min(width.min(height) / 2);
-        let diameter = i32::try_from(2 * radius).expect("clamped radius fits i32");
+    fn new(
+        left: i64,
+        top: i64,
+        right: i64,
+        bottom: i64,
+        radius: u32,
+        span_first: i64,
+        span_last: i64,
+    ) -> Self {
+        let width = right - left + 1;
+        let height = bottom - top + 1;
+        let min_side = width.min(height);
+        let radius = i64::from(radius).min(min_side / 2);
+        let (corner_first, corner_spans) = if radius == 0 || span_first > span_last {
+            (0, Vec::new())
+        } else {
+            let mut c_first = i64::MAX;
+            let mut c_last = i64::MIN;
+            let t0 = span_first.max(top);
+            let t1 = span_last.min(top + radius - 1);
+            if t0 <= t1 {
+                c_first = c_first.min(t0 - top);
+                c_last = c_last.max(t1 - top);
+            }
+            let b0 = span_first.max(bottom - radius + 1);
+            let b1 = span_last.min(bottom);
+            if b0 <= b1 {
+                c_first = c_first.min(bottom - b1);
+                c_last = c_last.max(bottom - b0);
+            }
+            if c_first <= c_last {
+                let corner_d = (2 * radius + 1).min(min_side);
+                (
+                    c_first,
+                    ellipse_row_spans(0, 0, corner_d, corner_d, c_first, c_last),
+                )
+            } else {
+                (0, Vec::new())
+            }
+        };
         Self {
-            left: i64::from(left),
-            top: i64::from(top),
-            right: i64::from(right),
-            bottom: i64::from(bottom),
+            left,
+            top,
+            right,
+            bottom,
             radius,
-            corner: EllipseRaster::new(left, top, diameter, diameter),
+            corner_first,
+            corner_spans,
         }
     }
 
-    /// Inclusive absolute rows the rounded rectangle occupies.
-    fn rows(&self) -> (i64, i64) {
-        (self.top, self.bottom)
-    }
-
     /// Inclusive absolute column span of the fill on row `py`.
-    ///
-    /// Rows of the middle cross span the whole box. A corner row takes its
-    /// inset from the top-left corner circle's span on the matching top row —
-    /// the bottom band mirrors the top band row for row, and the mirrored
-    /// right quadrant cuts the same inset off the right side. With
-    /// `radius == 0` every row is a middle row, so the shape is the plain
-    /// rectangle.
     fn span(&self, py: i64) -> Option<(i64, i64)> {
         if py < self.top || py > self.bottom {
             return None;
+        }
+        if self.radius == 0 {
+            return Some((self.left, self.right));
         }
         let mid_first = self.top + self.radius;
         let mid_last = self.bottom - self.radius;
         if (mid_first..=mid_last).contains(&py) {
             return Some((self.left, self.right));
         }
-        let row = if py < mid_first {
-            py
+        let idx = if py < mid_first {
+            py - self.top
         } else {
-            self.top + self.bottom - py
+            self.bottom - py
         };
-        // The corner circle of diameter `2 * radius` spans every one of its
-        // rows, so a `None` can only mean the quadrant keeps nothing and the
-        // row degenerates to the plain cross band.
+        debug_assert!(
+            idx >= self.corner_first && idx - self.corner_first < self.corner_spans.len() as i64,
+            "corner row {idx} outside cached window"
+        );
         let inset = self
-            .corner
-            .span(row)
-            .map(|(lo, _)| (lo - self.left).max(0))
+            .corner_spans
+            .get((idx - self.corner_first) as usize)
+            .copied()
+            .flatten()
+            .map(|(lo, _)| lo.max(0))
             .unwrap_or(self.radius);
         (self.left + inset <= self.right - inset).then_some((self.left + inset, self.right - inset))
     }
@@ -917,9 +1212,10 @@ impl RoundedRectRaster {
 ///
 /// `radius` clamps to `min(w, h) / 2` — an oversized value never fails — and
 /// `radius == 0` is the plain rectangle, cell for cell. A positive radius cuts
-/// each corner with the pixel circle of diameter `2 * radius` (the cell-center
-/// rule of [`circle_fill_points`]), so the fill is strictly symmetric
-/// left-right and up-down.
+/// each corner with the Zingl pixel circle of diameter
+/// `min(2 * radius + 1, min(w, h))`, so `radius == 1` cuts sharp corners on
+/// boxes `>= 3×3`, full-radius squares match [`circle_fill_points`], and the
+/// fill is strictly symmetric left-right and up-down.
 ///
 /// The canvas always clips, so this unclipped form stays for tests.
 #[cfg(test)]
@@ -953,8 +1249,21 @@ fn rounded_rect_fill_points_inner(
     radius: u32,
     clip: Option<Clip>,
 ) -> Vec<(i32, i32)> {
-    let raster = RoundedRectRaster::new(x0, y0, x1, y1, radius);
-    fill_spans(raster.rows(), clip, |py| raster.span(py))
+    let (left, top, right, bottom) = rect_bounds(x0, y0, x1, y1);
+    let (left, top, right, bottom) = (
+        i64::from(left),
+        i64::from(top),
+        i64::from(right),
+        i64::from(bottom),
+    );
+    let Some((first, last)) = (match clip {
+        Some(clip) => clip.rows(top, bottom),
+        None => Some((top, bottom)),
+    }) else {
+        return Vec::new();
+    };
+    let raster = RoundedRectRaster::new(left, top, right, bottom, radius, first, last);
+    fill_spans((top, bottom), clip, |py| raster.span(py))
 }
 
 /// 1-cell outline of `rounded_rect_fill_points`, the same row-convex
@@ -994,8 +1303,23 @@ fn rounded_rect_stroke_points_inner(
     radius: u32,
     clip: Option<Clip>,
 ) -> Vec<(i32, i32)> {
-    let raster = RoundedRectRaster::new(x0, y0, x1, y1, radius);
-    outline_spans(raster.rows(), clip, |py| raster.span(py))
+    let (left, top, right, bottom) = rect_bounds(x0, y0, x1, y1);
+    let (left, top, right, bottom) = (
+        i64::from(left),
+        i64::from(top),
+        i64::from(right),
+        i64::from(bottom),
+    );
+    let Some((first, last)) = (match clip {
+        Some(clip) => clip.rows(top, bottom),
+        None => Some((top, bottom)),
+    }) else {
+        return Vec::new();
+    };
+    let span_first = (first - 1).max(top);
+    let span_last = (last + 1).min(bottom);
+    let raster = RoundedRectRaster::new(left, top, right, bottom, radius, span_first, span_last);
+    outline_spans((top, bottom), clip, |py| raster.span(py))
 }
 
 /// Manhattan distance between two integer points, in a width that cannot
@@ -1004,32 +1328,197 @@ fn manhattan(a: (i32, i32), b: (i32, i32)) -> i64 {
     (i64::from(b.0) - i64::from(a.0)).abs() + (i64::from(b.1) - i64::from(a.1)).abs()
 }
 
-/// Connect sampled curve positions with Bresenham lines so short segments stay gap-free.
-///
-/// Consecutive samples that round to the same cell collapse, and each
-/// connection skips its first point because the previous connection (or the
-/// very first sample) already emitted it. The result therefore has no
-/// consecutive duplicate coordinates while keeping the first and last samples
-/// (the curve endpoints) and an 8-connected, gap-free path.
-fn chain_samples(samples: &[(f64, f64)]) -> Vec<(i32, i32)> {
-    let mut points = Vec::new();
-    let Some(&(fx, fy)) = samples.first() else {
-        return points;
-    };
-    let mut prev = (fx.round() as i32, fy.round() as i32);
-    points.push(prev);
-    for &(fx, fy) in &samples[1..] {
-        let next = (fx.round() as i32, fy.round() as i32);
-        if next != prev {
-            points.extend(
-                line_points(prev.0, prev.1, next.0, next.1)
-                    .into_iter()
-                    .skip(1),
-            );
-            prev = next;
+/// Manhattan distance between two `i64` points (used for reflected Catmull-Rom
+/// phantom endpoints without overflowing `i32`).
+fn manhattan_i64(a: (i64, i64), b: (i64, i64)) -> i64 {
+    (b.0 - a.0).abs().saturating_add((b.1 - a.1).abs())
+}
+
+/// Canonicalize a point sequence so forward and reversed inputs always sample
+/// in the exact same direction. Returns `(canonical, was_reversed)`.
+fn canonical_points(points: &[(i32, i32)]) -> (Vec<(i32, i32)>, bool) {
+    if points.iter().rev().lt(points.iter()) {
+        (points.iter().rev().copied().collect(), true)
+    } else {
+        (points.to_vec(), false)
+    }
+}
+
+/// Bounding-box midpoint of control points, used for translation-invariant and
+/// mirror-symmetric half-integer tie-breaking during curve rounding.
+fn control_midpoint(points: &[(i32, i32)]) -> (f64, f64) {
+    let mut min_x = i64::from(points[0].0);
+    let mut max_x = min_x;
+    let mut min_y = i64::from(points[0].1);
+    let mut max_y = min_y;
+    for &(x, y) in &points[1..] {
+        let (x, y) = (i64::from(x), i64::from(y));
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    ((min_x + max_x) as f64 / 2.0, (min_y + max_y) as f64 / 2.0)
+}
+
+/// Round `v` to the nearest integer, breaking exact half-integer ties toward
+/// `mid` (and toward `floor` when `v >= mid`).
+fn round_toward_mid(v: f64, mid: f64) -> i32 {
+    let fl = v.floor();
+    let frac = v - fl;
+    if (frac - 0.5).abs() <= 1e-12 {
+        if v < mid {
+            (fl + 1.0) as i32
+        } else {
+            fl as i32
+        }
+    } else if frac < 0.5 {
+        fl as i32
+    } else {
+        (fl + 1.0) as i32
+    }
+}
+
+/// Remove unpinned L-corners (`a -> b -> c` where `a, b` and `b, c` are
+/// 4-adjacent and `a, c` are diagonal neighbors) while preferring to drop cells
+/// farthest from the continuous curve (`d2`) and keeping symmetric runs
+/// mirror-balanced.
+fn pixel_perfect_prune(pts: &mut Vec<(i32, i32)>, d2s: &mut Vec<f64>, pinned: &mut Vec<bool>) {
+    let mut candidates = Vec::new();
+    let mut remove = Vec::new();
+    loop {
+        candidates.clear();
+        let len = pts.len();
+        for i in 1..len.saturating_sub(1) {
+            if pinned[i] {
+                continue;
+            }
+            let (a, b, c) = (pts[i - 1], pts[i], pts[i + 1]);
+            if manhattan(a, b) == 1
+                && manhattan(b, c) == 1
+                && (i64::from(a.0) - i64::from(c.0)).abs() == 1
+                && (i64::from(a.1) - i64::from(c.1)).abs() == 1
+            {
+                candidates.push(i);
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        remove.clear();
+        remove.resize(len, false);
+        let mut start = 0;
+        while start < candidates.len() {
+            let mut end = start + 1;
+            while end < candidates.len() && candidates[end] == candidates[end - 1] + 1 {
+                end += 1;
+            }
+            let run = &candidates[start..end];
+            if run.len() == 1 {
+                remove[run[0]] = true;
+            } else {
+                let best = run
+                    .iter()
+                    .map(|&idx| d2s[idx])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let mut top: Vec<usize> = run
+                    .iter()
+                    .copied()
+                    .filter(|&idx| d2s[idx] >= best - 1e-12)
+                    .collect();
+                if run[0] + run[run.len() - 1] > len - 1 {
+                    top.reverse();
+                }
+                let mut last: Option<usize> = None;
+                for idx in top {
+                    if last.is_none_or(|prev| idx.abs_diff(prev) > 1) {
+                        remove[idx] = true;
+                        last = Some(idx);
+                    }
+                }
+            }
+            start = end;
+        }
+        let mut write = 0;
+        for read in 0..len {
+            if !remove[read] {
+                pts[write] = pts[read];
+                d2s[write] = d2s[read];
+                pinned[write] = pinned[read];
+                write += 1;
+            }
+        }
+        pts.truncate(write);
+        d2s.truncate(write);
+        pinned.truncate(write);
+    }
+}
+
+/// Round sampled curve positions toward `mid`, collapse consecutive duplicate
+/// cells keeping minimum distance `d2` and merged `pinned` flags, bridge any
+/// gap (`chebyshev > 1`) with symmetric [`line_points`], and prune unpinned
+/// pixel-art L-corners.
+fn chain_samples_pixel_perfect(samples: &[(f64, f64, bool)], mid: (f64, f64)) -> Vec<(i32, i32)> {
+    let mut pts: Vec<(i32, i32)> = Vec::new();
+    let mut d2s: Vec<f64> = Vec::new();
+    let mut pinned: Vec<bool> = Vec::new();
+    for &(fx, fy, pin) in samples {
+        let cell = (round_toward_mid(fx, mid.0), round_toward_mid(fy, mid.1));
+        let d2 = (fx - cell.0 as f64).powi(2) + (fy - cell.1 as f64).powi(2);
+        if let Some(&prev) = pts.last() {
+            if cell == prev {
+                let last = d2s.len() - 1;
+                d2s[last] = d2s[last].min(d2);
+                pinned[last] |= pin;
+                continue;
+            }
+            let cheb = (i64::from(cell.0) - i64::from(prev.0))
+                .abs()
+                .max((i64::from(cell.1) - i64::from(prev.1)).abs());
+            if cheb > 1 {
+                let bridge = line_points(prev.0, prev.1, cell.0, cell.1);
+                let bridge_len = bridge.len();
+                for (idx, bp) in bridge.into_iter().enumerate().skip(1) {
+                    pts.push(bp);
+                    if idx + 1 == bridge_len {
+                        d2s.push(d2);
+                        pinned.push(pin);
+                    } else {
+                        d2s.push(0.0);
+                        pinned.push(false);
+                    }
+                }
+            } else {
+                pts.push(cell);
+                d2s.push(d2);
+                pinned.push(pin);
+            }
+        } else {
+            pts.push(cell);
+            d2s.push(d2);
+            pinned.push(pin);
         }
     }
-    points
+    pixel_perfect_prune(&mut pts, &mut d2s, &mut pinned);
+    pts
+}
+
+/// Centripetal knot interval (`alpha = 0.5`, i.e., `|b - a|^0.5 = d2^0.25`).
+fn knot_dt(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let d2 = (b.0 - a.0).powi(2) + (b.1 - a.1).powi(2);
+    if d2 > 0.0 { d2.powf(0.25) } else { 0.0 }
+}
+
+/// Linear interpolation between `a` (at `t0`) and `b` (at `t1`) evaluated at `t`.
+fn lerp_knot(a: (f64, f64), b: (f64, f64), t0: f64, t1: f64, t: f64) -> (f64, f64) {
+    let span = t1 - t0;
+    if span == 0.0 {
+        a
+    } else {
+        let w0 = (t1 - t) / span;
+        let w1 = (t - t0) / span;
+        (w0 * a.0 + w1 * b.0, w0 * a.1 + w1 * b.1)
+    }
 }
 
 /// Sampling steps for a quadratic Bezier over the symmetric control polygon.
@@ -1052,25 +1541,24 @@ fn cubic_bezier_steps(p0: (i32, i32), c1: (i32, i32), c2: (i32, i32), p1: (i32, 
     (span * 4).clamp(8, 4096) as usize
 }
 
-/// Sampling steps for one uniform Catmull-Rom segment `p1 -> p2`.
-///
-/// The chord `p1..p2` alone is blind to the tangents, so two coincident
-/// waypoints with distant neighbors used to collapse to the floor. Uniform
-/// Catmull-Rom has half-tangents `(p2 - p0) / 2` at `p1` and `(p3 - p1) / 2` at
-/// `p2`; adding their two Manhattan lengths keeps the segment smooth, while the
-/// 512 cap bounds what one segment may allocate.
+/// Sampling steps for one Catmull-Rom segment `p1 -> p2` (with reflected
+/// phantom endpoints passed in `i64` to avoid `i32` overflow).
 fn catmull_rom_segment_steps(
-    p0: (i32, i32),
-    p1: (i32, i32),
-    p2: (i32, i32),
-    p3: (i32, i32),
+    p0: (i64, i64),
+    p1: (i64, i64),
+    p2: (i64, i64),
+    p3: (i64, i64),
 ) -> usize {
-    let chord = manhattan(p1, p2);
-    let tangents = (manhattan(p0, p2) + manhattan(p1, p3)) / 2;
-    ((chord + tangents) * 4).clamp(4, 512) as usize
+    let chord = manhattan_i64(p1, p2);
+    let tangents = (manhattan_i64(p0, p2).saturating_add(manhattan_i64(p1, p3))) / 2;
+    chord
+        .saturating_add(tangents)
+        .saturating_mul(4)
+        .clamp(4, 512) as usize
 }
 
-/// Quadratic Bezier (P0, control, P1). Always includes both endpoints.
+/// Pixel-perfect quadratic Bezier (P0, control, P1). Direction-independent,
+/// free of L-corners, and always includes both endpoints.
 pub fn quadratic_bezier_points(
     x0: i32,
     y0: i32,
@@ -1079,28 +1567,44 @@ pub fn quadratic_bezier_points(
     x1: i32,
     y1: i32,
 ) -> Vec<(i32, i32)> {
-    let steps = quadratic_bezier_steps((x0, y0), (cx, cy), (x1, y1));
+    let (pts, rev) = canonical_points(&[(x0, y0), (cx, cy), (x1, y1)]);
+    let mid = control_midpoint(&pts);
+    let (p0, c, p1) = (pts[0], pts[1], pts[2]);
+    let steps = quadratic_bezier_steps(p0, c, p1);
     let (x0, y0, cx, cy, x1, y1) = (
-        x0 as f64, y0 as f64, cx as f64, cy as f64, x1 as f64, y1 as f64,
+        p0.0 as f64,
+        p0.1 as f64,
+        c.0 as f64,
+        c.1 as f64,
+        p1.0 as f64,
+        p1.1 as f64,
     );
     let mut samples = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         let t = i as f64 / steps as f64;
-        let u = 1.0 - t;
+        let u = (steps - i) as f64 / steps as f64;
         let x = u * u * x0 + 2.0 * u * t * cx + t * t * x1;
         let y = u * u * y0 + 2.0 * u * t * cy + t * t * y1;
-        samples.push((x, y));
+        samples.push((x, y, i == 0 || i == steps));
     }
-    chain_samples(&samples)
+    let mut out = chain_samples_pixel_perfect(&samples, mid);
+    if rev {
+        out.reverse();
+    }
+    out
 }
 
-/// Cubic Bezier (P0, C1, C2, P1). Always includes both endpoints.
+/// Pixel-perfect cubic Bezier (P0, C1, C2, P1). Direction-independent, free of
+/// L-corners, and always includes both endpoints.
 pub fn cubic_bezier_points(
     p0: (i32, i32),
     c1: (i32, i32),
     c2: (i32, i32),
     p1: (i32, i32),
 ) -> Vec<(i32, i32)> {
+    let (pts, rev) = canonical_points(&[p0, c1, c2, p1]);
+    let mid = control_midpoint(&pts);
+    let (p0, c1, c2, p1) = (pts[0], pts[1], pts[2], pts[3]);
     let steps = cubic_bezier_steps(p0, c1, c2, p1);
     let (x0, y0, cx1, cy1, cx2, cy2, x1, y1) = (
         p0.0 as f64,
@@ -1115,56 +1619,81 @@ pub fn cubic_bezier_points(
     let mut samples = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         let t = i as f64 / steps as f64;
-        let u = 1.0 - t;
+        let u = (steps - i) as f64 / steps as f64;
         let uu = u * u;
         let tt = t * t;
         let x = uu * u * x0 + 3.0 * uu * t * cx1 + 3.0 * u * tt * cx2 + tt * t * x1;
         let y = uu * u * y0 + 3.0 * uu * t * cy1 + 3.0 * u * tt * cy2 + tt * t * y1;
-        samples.push((x, y));
+        samples.push((x, y, i == 0 || i == steps));
     }
-    chain_samples(&samples)
+    let mut out = chain_samples_pixel_perfect(&samples, mid);
+    if rev {
+        out.reverse();
+    }
+    out
 }
 
-/// Catmull-Rom curve through all waypoints (endpoints included).
-/// Two points collapse to a straight line.
+/// Centripetal Catmull-Rom spline (`alpha = 0.5`) through all waypoints
+/// (endpoints included), evaluated with Barry-Goldman interpolation and
+/// pixel-perfect L-corner pruning. Direction-independent and overshoot-free on
+/// uneven waypoint spacing. Two points collapse to a straight line.
 pub fn catmull_rom_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
     match points.len() {
         0 => Vec::new(),
         1 => vec![points[0]],
         2 => line_points(points[0].0, points[0].1, points[1].0, points[1].1),
         n => {
-            let mut samples: Vec<(f64, f64)> = Vec::new();
+            let (pts, rev) = canonical_points(points);
+            let mid = control_midpoint(&pts);
+            let mut samples: Vec<(f64, f64, bool)> = Vec::new();
             for i in 0..n - 1 {
-                let p0 = points[i.saturating_sub(1)];
-                let p1 = points[i];
-                let p2 = points[i + 1];
-                let p3 = points[(i + 2).min(n - 1)];
-                let (x0, y0) = (p0.0 as f64, p0.1 as f64);
-                let (x1, y1) = (p1.0 as f64, p1.1 as f64);
-                let (x2, y2) = (p2.0 as f64, p2.1 as f64);
-                let (x3, y3) = (p3.0 as f64, p3.1 as f64);
-                let steps = catmull_rom_segment_steps(p0, p1, p2, p3);
-                for step in 0..steps {
-                    let t = step as f64 / steps as f64;
-                    let t2 = t * t;
-                    let t3 = t2 * t;
-                    // Uniform Catmull-Rom, equivalent to a cubic Bezier of the segment.
-                    let x = 0.5
-                        * ((2.0 * x1)
-                            + (-x0 + x2) * t
-                            + (2.0 * x0 - 5.0 * x1 + 4.0 * x2 - x3) * t2
-                            + (-x0 + 3.0 * x1 - 3.0 * x2 + x3) * t3);
-                    let y = 0.5
-                        * ((2.0 * y1)
-                            + (-y0 + y2) * t
-                            + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
-                            + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3);
-                    samples.push((x, y));
+                let p1_i = pts[i];
+                let p2_i = pts[i + 1];
+                let p1 = (p1_i.0 as f64, p1_i.1 as f64);
+                let p2 = (p2_i.0 as f64, p2_i.1 as f64);
+                if p1_i == p2_i {
+                    samples.push((p1.0, p1.1, true));
+                    continue;
+                }
+                let p1_64 = (i64::from(p1_i.0), i64::from(p1_i.1));
+                let p2_64 = (i64::from(p2_i.0), i64::from(p2_i.1));
+                let p0_64 = if i == 0 || pts[i - 1] == p1_i {
+                    (2 * p1_64.0 - p2_64.0, 2 * p1_64.1 - p2_64.1)
+                } else {
+                    (i64::from(pts[i - 1].0), i64::from(pts[i - 1].1))
+                };
+                let p3_64 = if i == n - 2 || pts[i + 2] == p2_i {
+                    (2 * p2_64.0 - p1_64.0, 2 * p2_64.1 - p1_64.1)
+                } else {
+                    (i64::from(pts[i + 2].0), i64::from(pts[i + 2].1))
+                };
+                let p0 = (p0_64.0 as f64, p0_64.1 as f64);
+                let p3 = (p3_64.0 as f64, p3_64.1 as f64);
+                let t0 = 0.0;
+                let t1 = t0 + knot_dt(p0, p1);
+                let t2 = t1 + knot_dt(p1, p2);
+                let t3 = t2 + knot_dt(p2, p3);
+                let steps = catmull_rom_segment_steps(p0_64, p1_64, p2_64, p3_64);
+                for s in 0..steps {
+                    let w1 = s as f64 / steps as f64;
+                    let w0 = (steps - s) as f64 / steps as f64;
+                    let t = t1 * w0 + t2 * w1;
+                    let a1 = lerp_knot(p0, p1, t0, t1, t);
+                    let a2 = lerp_knot(p1, p2, t1, t2, t);
+                    let a3 = lerp_knot(p2, p3, t2, t3, t);
+                    let b1 = lerp_knot(a1, a2, t0, t2, t);
+                    let b2 = lerp_knot(a2, a3, t1, t3, t);
+                    let c = lerp_knot(b1, b2, t1, t2, t);
+                    samples.push((c.0, c.1, s == 0));
                 }
             }
-            let last = points[n - 1];
-            samples.push((last.0 as f64, last.1 as f64));
-            chain_samples(&samples)
+            let last = pts[n - 1];
+            samples.push((last.0 as f64, last.1 as f64, true));
+            let mut out = chain_samples_pixel_perfect(&samples, mid);
+            if rev {
+                out.reverse();
+            }
+            out
         }
     }
 }
@@ -1172,9 +1701,9 @@ pub fn catmull_rom_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
 /// Rasterized polyline of a `curve` path, by the shared curve semantics:
 /// 2 points draw a line, 3 points a quadratic Bezier (the middle point is the
 /// control point), 4 points a cubic Bezier (the middle two are the control
-/// points) and 5+ points a Catmull-Rom spline through every waypoint. The
-/// chained samples form one 8-connected, gap-free path whose first and last
-/// cells are the two path endpoints.
+/// points) and 5+ points a centripetal Catmull-Rom spline through every
+/// waypoint. The chained samples form one 8-connected, pixel-perfect, gap-free
+/// path whose first and last cells are the two path endpoints.
 pub fn curve_path_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
     match points.len() {
         2 => line_points(points[0].0, points[0].1, points[1].0, points[1].1),
@@ -1192,12 +1721,11 @@ pub fn curve_path_points(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
 }
 
 /// Closed fill of a `curve` path: the sampled polyline of
-/// [`curve_path_points`] closed head-to-tail, filled with the polygon
-/// even-odd cell-center scanline, then unioned with every cell the closed
-/// sampled outline runs through — the polyline cells plus the closing edge's
-/// Bresenham cells. That union is the deliberate difference from the plain
-/// polygon fill: an extremely thin petal or tip can lose its whole row to the
-/// cell-center rule and would otherwise vanish.
+/// [`curve_path_points`] closed head-to-tail, filled with the integer
+/// cell-center polygon even-odd scanline, then unioned with every cell the
+/// closed sampled outline runs through — the polyline cells plus the closing
+/// edge's [`line_points`] cells. That union ensures an extremely thin petal or
+/// tip never vanishes.
 ///
 /// The canvas always clips, so this unclipped form stays for tests.
 #[cfg(test)]
@@ -1218,8 +1746,8 @@ fn curve_fill_points_inner(points: &[(i32, i32)], clip: Option<Clip>) -> Vec<(i3
     let mut out = polygon_fill_points_inner(&path, clip);
     // `curve_path_points` is already one 8-connected polyline, so every sample
     // is part of the closed outline. Only the single closing edge still needs
-    // Bresenham — re-stroking every adjacent segment would allocate one Vec per
-    // sample and duplicate the path cells.
+    // `line_points` — re-stroking every adjacent segment would allocate one Vec
+    // per sample and duplicate the path cells.
     match clip {
         Some(clip) => out.extend(path.iter().copied().filter(|&(x, y)| clip.contains(x, y))),
         None => out.extend(path.iter().copied()),
@@ -1370,30 +1898,57 @@ mod tests {
         clip.contains(x, y)
     }
 
-    fn bresenham(x0: i32, y0: i32, x1: i32, y1: i32) -> BTreeSet<(i32, i32)> {
-        let (mut x, mut y) = (x0, y0);
-        let dx = (x1 - x0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        let mut out = BTreeSet::new();
-        loop {
-            out.insert((x, y));
-            if x == x1 && y == y1 {
-                break;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y += sy;
+    fn path_has_l_corner(path: &[(i32, i32)]) -> bool {
+        path.windows(3).any(|w| {
+            let (a, b, c) = (w[0], w[1], w[2]);
+            manhattan(a, b) == 1
+                && manhattan(b, c) == 1
+                && (a.0 - c.0).abs() == 1
+                && (a.1 - c.1).abs() == 1
+        })
+    }
+
+    /// True when a hollow 1px closed stroke contains an interior-adjacent
+    /// 90-degree L-corner `(x+sx, y) - (x, y) - (x, y+sy)` whose opposite
+    /// diagonal `(x+sx, y+sy)` is not in the stroke (so solid 2×2 caps of
+    /// 2-cell-thick tips are not mistaken for L-corners).
+    fn stroke_has_l_corner(stroke: &BTreeSet<(i32, i32)>) -> bool {
+        stroke.iter().any(|&(x, y)| {
+            [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+                .iter()
+                .any(|&(sx, sy)| {
+                    stroke.contains(&(x + sx, y))
+                        && stroke.contains(&(x, y + sy))
+                        && !stroke.contains(&(x + sx, y + sy))
+                })
+        })
+    }
+
+    fn run_lengths(path: &[(i32, i32)], horizontal_major: bool) -> Vec<usize> {
+        let mut runs = Vec::new();
+        let mut cur_key: Option<i32> = None;
+        for &(x, y) in path {
+            let key = if horizontal_major { y } else { x };
+            if cur_key == Some(key) {
+                *runs.last_mut().unwrap() += 1;
+            } else {
+                cur_key = Some(key);
+                runs.push(1);
             }
         }
-        out
+        runs
+    }
+
+    fn assert_full_bbox(cells: &BTreeSet<(i32, i32)>, x: i32, y: i32, width: i32, height: i32) {
+        let min_x = cells.iter().map(|&(cx, _)| cx).min().unwrap();
+        let max_x = cells.iter().map(|&(cx, _)| cx).max().unwrap();
+        let min_y = cells.iter().map(|&(_, cy)| cy).min().unwrap();
+        let max_y = cells.iter().map(|&(_, cy)| cy).max().unwrap();
+        assert_eq!(
+            (min_x, max_x, min_y, max_y),
+            (x, x + width - 1, y, y + height - 1),
+            "shape did not touch all 4 edges of {width}x{height} at ({x},{y})"
+        );
     }
 
     fn is_8_connected(cells: &BTreeSet<(i32, i32)>) -> bool {
@@ -1441,22 +1996,63 @@ mod tests {
     }
 
     #[test]
-    fn line_is_bresenham_in_every_direction() {
-        for &(x0, y0, x1, y1) in &[
-            (0, 0, 9, 0),
-            (0, 0, 0, 9),
-            (0, 0, 9, 4),
-            (0, 9, 9, 0),
-            (-3, -2, 7, 8),
-            (5, 5, 5, 5),
-        ] {
-            let expected = bresenham(x0, y0, x1, y1);
-            let painted = cells(line_points(x0, y0, x1, y1));
-            assert_eq!(painted, expected, "({x0},{y0})-({x1},{y1})");
-            assert_eq!(painted, cells(line_points(x1, y1, x0, y0)));
-            assert!(is_8_connected(&painted));
-        }
+    fn line_uniform_runs_symmetry_and_zero_l_corners() {
         assert_eq!(line_points(0, 0, 0, 0), vec![(0, 0)]);
+        assert_eq!(line_points(5, 5, 5, 5), vec![(5, 5)]);
+        for dx in 0..=32 {
+            for dy in 0..=32 {
+                // Test both upward (`^` left leg) and downward (`v` left leg) signs.
+                for sy in [-1, 1] {
+                    let x0 = 0;
+                    let y0 = if sy > 0 { 0 } else { dy };
+                    let x1 = dx;
+                    let y1 = if sy > 0 { dy } else { 0 };
+                    let fwd = line_points(x0, y0, x1, y1);
+                    let mut rev = line_points(x1, y1, x0, y0);
+                    rev.reverse();
+                    assert_eq!(fwd, rev, "reversal ({x0},{y0})-({x1},{y1})");
+                    assert_eq!(fwd.first(), Some(&(x0, y0)));
+                    assert_eq!(fwd.last(), Some(&(x1, y1)));
+                    assert!(!path_has_l_corner(&fwd), "L-corner on ({dx},{dy},sy={sy})");
+                    assert!(is_8_connected(&cells(fwd.clone())));
+
+                    let runs = run_lengths(&fwd, dx >= dy);
+                    let min_run = *runs.iter().min().unwrap();
+                    let max_run = *runs.iter().max().unwrap();
+                    assert!(
+                        max_run - min_run <= 1,
+                        "non-uniform runs on dx={dx}, dy={dy}, sy={sy}: {runs:?}"
+                    );
+
+                    // Palindromic whenever major W is even or minor H is odd.
+                    let (w, h) = if dx >= dy {
+                        (dx + 1, dy + 1)
+                    } else {
+                        (dy + 1, dx + 1)
+                    };
+                    if w % 2 == 0 || h % 2 == 1 {
+                        let mut rev_runs = runs.clone();
+                        rev_runs.reverse();
+                        assert_eq!(runs, rev_runs, "not palindromic for W={w}, H={h}");
+                    }
+                }
+
+                // Strict horizontal mirror symmetry on ALL slopes (including W odd, H even):
+                // `^` roof: (0, dy) -> (dx, 0) mirrors (2*dx, dy) -> (dx, 0).
+                let left_up = cells(line_points(0, dy, dx, 0));
+                let right_up = cells(line_points(2 * dx, dy, dx, 0));
+                let mirrored_up: BTreeSet<_> =
+                    left_up.iter().map(|&(x, y)| (2 * dx - x, y)).collect();
+                assert_eq!(mirrored_up, right_up, "^ roof dx={dx}, dy={dy}");
+
+                // `v` roof: (0, 0) -> (dx, dy) mirrors (2*dx, 0) -> (dx, dy).
+                let left_dn = cells(line_points(0, 0, dx, dy));
+                let right_dn = cells(line_points(2 * dx, 0, dx, dy));
+                let mirrored_dn: BTreeSet<_> =
+                    left_dn.iter().map(|&(x, y)| (2 * dx - x, y)).collect();
+                assert_eq!(mirrored_dn, right_dn, "v roof dx={dx}, dy={dy}");
+            }
+        }
     }
 
     #[test]
@@ -1473,17 +2069,32 @@ mod tests {
     }
 
     #[test]
-    fn circle_small_sizes_and_cell_center_rule() {
+    fn circle_small_sizes_and_zingl_properties() {
         assert_eq!(cells(circle_fill_points(0, 0, 1)), cells(vec![(0, 0)]));
-        let two = cells(circle_fill_points(0, 0, 2));
-        assert_eq!(two, cells(vec![(0, 0), (1, 0), (0, 1), (1, 1)]));
-        for diameter in 1..=12 {
+        assert_eq!(
+            cells(circle_fill_points(0, 0, 2)),
+            cells(vec![(0, 0), (1, 0), (0, 1), (1, 1)])
+        );
+        // d=3 is the 5-cell plus/cross, NOT a 3×3 square.
+        assert_eq!(
+            cells(circle_fill_points(0, 0, 3)),
+            cells(vec![(1, 0), (0, 1), (1, 1), (2, 1), (1, 2)])
+        );
+        for diameter in 1..=64 {
             let fill = cells(circle_fill_points(4, 4, diameter));
+            assert_full_bbox(&fill, 4, 4, diameter, diameter);
             assert_four_fold(&fill, 4, 4, diameter, diameter);
-            assert!(is_8_connected(&fill));
+            // 8-fold symmetry: equal to its own diagonal transpose around (4, 4).
+            let transposed: BTreeSet<_> = fill.iter().map(|&(x, y)| (y, x)).collect();
+            assert_eq!(fill, transposed, "8-fold d={diameter}");
+            assert!(is_8_connected(&fill), "fill connected d={diameter}");
             let stroke = cells(circle_stroke_points(4, 4, diameter));
-            assert!(is_hollow(&fill, &stroke), "d={diameter}");
-            assert!(is_8_connected(&stroke));
+            assert_eq!(stroke, outline_of(&fill), "outline4 d={diameter}");
+            assert!(is_8_connected(&stroke), "stroke connected d={diameter}");
+            assert!(
+                !stroke_has_l_corner(&stroke),
+                "L-corner on circle d={diameter}"
+            );
         }
     }
 
@@ -1514,10 +2125,14 @@ mod tests {
                 circle_stroke_points(0, 0, d)
             );
         }
-        let flat = cells(ellipse_fill_points(0, 0, 9, 2));
-        assert!(flat.len() < 18, "a flat ellipse is not a rectangle");
-        let tall = cells(ellipse_fill_points(0, 0, 2, 9));
-        assert_eq!(tall.len(), flat.len());
+        let flat3 = cells(ellipse_fill_points(0, 0, 9, 3));
+        assert!(flat3.len() < 27, "a 9x3 ellipse is not a rectangle");
+        let tall3 = cells(ellipse_fill_points(0, 0, 3, 9));
+        assert_eq!(tall3.len(), flat3.len());
+        let flat2 = cells(ellipse_fill_points(0, 0, 9, 2));
+        assert_full_bbox(&flat2, 0, 0, 9, 2);
+        let tall2 = cells(ellipse_fill_points(0, 0, 2, 9));
+        assert_full_bbox(&tall2, 0, 0, 2, 9);
     }
 
     #[test]
@@ -1531,24 +2146,33 @@ mod tests {
     }
 
     #[test]
-    fn diamond_matches_cell_center_oracle_in_both_parities() {
-        for width in 1..=10 {
-            for height in 1..=10 {
+    fn diamond_apex_anchored_properties_and_bbox_coverage() {
+        // Explicit thin/even bounding-box checks.
+        let d4x10 = cells(diamond_fill_points(0, 0, 4, 10));
+        assert_full_bbox(&d4x10, 0, 0, 4, 10);
+        let d8x4 = cells(diamond_fill_points(0, 0, 8, 4));
+        assert_full_bbox(&d8x4, 0, 0, 8, 4);
+        let d4x2 = cells(diamond_fill_points(0, 0, 4, 2));
+        assert_full_bbox(&d4x2, 0, 0, 4, 2);
+
+        for width in 1..=32 {
+            for height in 1..=32 {
                 let fill = cells(diamond_fill_points(2, 3, width, height));
-                let mut expected = BTreeSet::new();
-                for gy in 3..3 + height {
-                    for gx in 2..2 + width {
-                        let dx2 = (2 * (gx - 2) + 1 - width).abs();
-                        let dy2 = (2 * (gy - 3) + 1 - height).abs();
-                        if dx2 * height + dy2 * width <= width * height {
-                            expected.insert((gx, gy));
-                        }
-                    }
-                }
-                assert_eq!(fill, expected, "{width}x{height}");
+                assert_full_bbox(&fill, 2, 3, width, height);
                 assert_four_fold(&fill, 2, 3, width, height);
+                assert!(is_8_connected(&fill), "{width}x{height}");
+                let transposed: BTreeSet<_> = cells(diamond_fill_points(0, 0, height, width))
+                    .into_iter()
+                    .map(|(x, y)| (y + 2, x + 3))
+                    .collect();
+                assert_eq!(fill, transposed, "transpose {width}x{height}");
                 let stroke = cells(diamond_stroke_points(2, 3, width, height));
-                assert!(is_hollow(&fill, &stroke), "{width}x{height}");
+                assert_eq!(stroke, outline_of(&fill), "outline {width}x{height}");
+                assert!(is_8_connected(&stroke), "stroke conn {width}x{height}");
+                assert!(
+                    !stroke_has_l_corner(&stroke),
+                    "L-corner on diamond {width}x{height}"
+                );
             }
         }
     }
@@ -1572,28 +2196,195 @@ mod tests {
     }
 
     #[test]
-    fn polygon_fill_is_the_even_odd_cell_center_scanline() {
+    fn triangle_isosceles_symmetry_permutations_and_thin_connectivity() {
+        for (a, b, apex, axis2) in [
+            ((0, 2), (8, 2), (4, 0), 8),
+            ((0, 3), (12, 3), (6, 0), 12),
+            ((0, 0), (8, 0), (4, 5), 8),
+            ((1, 7), (11, 7), (6, 1), 12),
+        ] {
+            let fill = cells(triangle_fill_points(a.0, a.1, b.0, b.1, apex.0, apex.1));
+            let mirrored: BTreeSet<_> = fill.iter().map(|&(x, y)| (axis2 - x, y)).collect();
+            assert_eq!(fill, mirrored, "mirror {a:?} {b:?} {apex:?}");
+            // Sharp 1px apex on its row.
+            let apex_row: Vec<_> = fill.iter().copied().filter(|&(_, y)| y == apex.1).collect();
+            assert_eq!(apex_row, vec![apex], "sharp apex {apex:?}");
+            let stroke = cells(triangle_stroke_points(a.0, a.1, b.0, b.1, apex.0, apex.1));
+            let mirrored_s: BTreeSet<_> = stroke.iter().map(|&(x, y)| (axis2 - x, y)).collect();
+            assert_eq!(stroke, mirrored_s, "stroke mirror {a:?} {b:?} {apex:?}");
+        }
+
+        // Exact vertex-permutation invariance across all 6 permutations.
+        let tris = [
+            [(0, 0), (9, 2), (3, 7)],
+            [(0, 0), (15, 1), (1, 2)],
+            [(0, 0), (20, 4), (19, 4)],
+            [(0, 0), (10, 5), (20, 10)], // collinear
+        ];
+        let perms = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for v in tris {
+            let base_fill = cells(triangle_fill_points(
+                v[0].0, v[0].1, v[1].0, v[1].1, v[2].0, v[2].1,
+            ));
+            let base_stroke = cells(triangle_stroke_points(
+                v[0].0, v[0].1, v[1].0, v[1].1, v[2].0, v[2].1,
+            ));
+            for p in v {
+                assert!(base_fill.contains(&p), "missing vertex {p:?} in {v:?}");
+            }
+            assert!(is_8_connected(&base_fill), "fill disconnected {v:?}");
+            assert!(is_8_connected(&base_stroke), "stroke disconnected {v:?}");
+            for perm in perms {
+                let (a, b, c) = (v[perm[0]], v[perm[1]], v[perm[2]]);
+                assert_eq!(
+                    cells(triangle_fill_points(a.0, a.1, b.0, b.1, c.0, c.1)),
+                    base_fill,
+                    "perm fill {perm:?} on {v:?}"
+                );
+                assert_eq!(
+                    cells(triangle_stroke_points(a.0, a.1, b.0, b.1, c.0, c.1)),
+                    base_stroke,
+                    "perm stroke {perm:?} on {v:?}"
+                );
+            }
+        }
+
+        // Clipped == unclipped ∩ clip across ultra-thin diagonal-bridged triangles.
+        let clip = Clip::new(2, 1, 14, 3);
+        for v in [
+            [(0, 0), (25, 2), (24, 2)],
+            [(25, 0), (0, 5), (1, 5)],
+            [(0, 0), (1, 1), (18, 4)],
+            [(-3, 0), (15, 6), (2, 2)],
+            [(0, 0), (10, 2), (20, 4)], // collinear
+        ] {
+            let uf = cells(triangle_fill_points(
+                v[0].0, v[0].1, v[1].0, v[1].1, v[2].0, v[2].1,
+            ));
+            let cf = cells(triangle_fill_points_clipped(
+                v[0].0, v[0].1, v[1].0, v[1].1, v[2].0, v[2].1, clip,
+            ));
+            let ef: BTreeSet<_> = uf.into_iter().filter(|&p| inside(clip, p)).collect();
+            assert_eq!(cf, ef, "clipped fill {v:?}");
+
+            let us = cells(triangle_stroke_points(
+                v[0].0, v[0].1, v[1].0, v[1].1, v[2].0, v[2].1,
+            ));
+            let cs = cells(triangle_stroke_points_clipped(
+                v[0].0, v[0].1, v[1].0, v[1].1, v[2].0, v[2].1, clip,
+            ));
+            let es: BTreeSet<_> = us.into_iter().filter(|&p| inside(clip, p)).collect();
+            assert_eq!(cs, es, "clipped stroke {v:?}");
+        }
+    }
+
+    #[test]
+    fn polygon_fill_is_inclusive_integer_cell_center_even_odd() {
         let square = vec![(1, 1), (4, 1), (4, 3), (1, 3)];
-        // Cell centers strictly inside the polygon: rows 1..=2, columns 1..=3.
         assert_eq!(
             cells(polygon_fill_points(&square)),
-            cells(rect_fill_points(1, 1, 3, 2))
+            cells(rect_fill_points(1, 1, 4, 3))
         );
 
         let triangle = [(0, 0), (8, 0), (4, 8)];
         let fill = cells(polygon_fill_points(&triangle));
-        for inside in [(4, 0), (4, 3), (4, 6)] {
-            assert!(fill.contains(&inside), "{inside:?}");
+        assert_eq!(fill, cells(triangle_fill_points(0, 0, 8, 0, 4, 8)));
+        let tri_stroke = cells(polygon_stroke_points(&triangle));
+        for &(x, y) in &fill {
+            let row_min = tri_stroke
+                .iter()
+                .filter(|&&(_, sy)| sy == y)
+                .map(|&(sx, _)| sx)
+                .min()
+                .unwrap();
+            let row_max = tri_stroke
+                .iter()
+                .filter(|&&(_, sy)| sy == y)
+                .map(|&(sx, _)| sx)
+                .max()
+                .unwrap();
+            assert!(
+                (row_min..=row_max).contains(&x),
+                "polygon fill bled outside stroke at ({x},{y}) (stroke row {row_min}..={row_max})"
+            );
         }
-        for outside in [(0, 8), (8, 8), (0, 7), (8, 7)] {
-            assert!(!fill.contains(&outside), "{outside:?}");
+        for inside_pt in [(0, 0), (8, 0), (4, 8), (4, 0), (4, 3), (4, 6)] {
+            assert!(fill.contains(&inside_pt), "{inside_pt:?}");
+        }
+        for outside_pt in [(0, 8), (8, 8), (0, 7), (8, 7)] {
+            assert!(!fill.contains(&outside_pt), "{outside_pt:?}");
         }
 
-        // An L-shaped polygon is the union of its two rectangular arms.
+        // An L-shaped polygon is the inclusive union of its two rectangular arms.
         let l_shape = [(0, 0), (3, 0), (3, 3), (6, 3), (6, 6), (0, 6)];
-        let mut expected = cells(rect_fill_points(0, 0, 2, 5));
-        expected.extend(cells(rect_fill_points(3, 3, 5, 5)));
+        let mut expected = cells(rect_fill_points(0, 0, 3, 6));
+        expected.extend(cells(rect_fill_points(3, 3, 6, 6)));
         assert_eq!(cells(polygon_fill_points(&l_shape)), expected);
+
+        // Self-intersecting bowtie (signed area == 0) still fills properly.
+        let bowtie = [(0, 0), (6, 6), (6, 0), (0, 6)];
+        let bowtie_fill = cells(polygon_fill_points(&bowtie));
+        assert!(bowtie_fill.contains(&(3, 3)));
+        assert!(bowtie_fill.contains(&(1, 3)));
+        assert!(bowtie_fill.contains(&(5, 3)));
+        assert!(!bowtie_fill.contains(&(3, 0)));
+        assert!(!bowtie_fill.contains(&(3, 6)));
+
+        // Even-odd hole (nested square connected by coincident bridge edge).
+        let with_hole = [
+            (0, 0),
+            (8, 0),
+            (8, 8),
+            (0, 8),
+            (0, 0),
+            (2, 2),
+            (2, 6),
+            (6, 6),
+            (6, 2),
+            (2, 2),
+        ];
+        let hole_fill = cells(polygon_fill_points(&with_hole));
+        assert!(hole_fill.contains(&(1, 4)));
+        assert!(hole_fill.contains(&(7, 4)));
+        assert!(!hole_fill.contains(&(4, 4)));
+
+        // Exact D_4 symmetry (horizontal flip, vertical flip, 90° rotation).
+        let shapes_d4: &[&[(i32, i32)]] = &[
+            &[(1, 1), (8, 2), (5, 7)],                 // convex
+            &[(0, 0), (7, 0), (7, 7), (4, 3), (0, 6)], // concave
+            &[
+                (0, 0),
+                (6, 0),
+                (6, 6),
+                (4, 6),
+                (4, 3),
+                (2, 3),
+                (2, 6),
+                (0, 6),
+            ], // U-notch
+            &[(0, 0), (7, 5), (7, 0), (0, 5)],         // self-intersecting bowtie
+        ];
+        for poly in shapes_d4 {
+            let base = cells(polygon_fill_points(poly));
+            let flip_x_poly: Vec<_> = poly.iter().map(|&(x, y)| (-x, y)).collect();
+            let flip_x_exp: BTreeSet<_> = base.iter().map(|&(x, y)| (-x, y)).collect();
+            assert_eq!(cells(polygon_fill_points(&flip_x_poly)), flip_x_exp);
+
+            let flip_y_poly: Vec<_> = poly.iter().map(|&(x, y)| (x, -y)).collect();
+            let flip_y_exp: BTreeSet<_> = base.iter().map(|&(x, y)| (x, -y)).collect();
+            assert_eq!(cells(polygon_fill_points(&flip_y_poly)), flip_y_exp);
+
+            let rot90_poly: Vec<_> = poly.iter().map(|&(x, y)| (-y, x)).collect();
+            let rot90_exp: BTreeSet<_> = base.iter().map(|&(x, y)| (-y, x)).collect();
+            assert_eq!(cells(polygon_fill_points(&rot90_poly)), rot90_exp);
+        }
     }
 
     #[test]
@@ -1611,6 +2402,7 @@ mod tests {
         assert!(polygon_fill_points(&line).is_empty());
         let boundary = vec![(0, 0), (4, 0), (4, 4), (0, 4)];
         assert!(cells(polygon_fill_points(&boundary)).contains(&(0, 0)));
+        assert!(cells(polygon_fill_points(&boundary)).contains(&(4, 4)));
     }
 
     #[test]
@@ -1623,7 +2415,7 @@ mod tests {
         for index in 0..polygon.len() {
             let (x0, y0) = polygon[index];
             let (x1, y1) = polygon[(index + 1) % polygon.len()];
-            assert!(bresenham(x0, y0, x1, y1).is_subset(&stroke));
+            assert!(cells(line_points(x0, y0, x1, y1)).is_subset(&stroke));
         }
     }
 
@@ -1643,12 +2435,47 @@ mod tests {
                 })
             );
         }
-        let plain = cells(rect_fill_points(0, 0, 8, 8));
-        let rounded = cells(rounded_rect_fill_points(0, 0, 8, 8, 2));
-        assert!(!rounded.contains(&(0, 0)));
-        assert!(rounded.contains(&(4, 4)));
-        assert!(rounded.is_subset(&plain));
-        assert_four_fold(&rounded, 0, 0, 9, 9);
+        // r = 1 actually cuts all 4 sharp corners on every box >= 3×3.
+        for w in 3..=14 {
+            for h in 3..=14 {
+                let plain = cells(rect_fill_points(0, 0, w - 1, h - 1));
+                let r1 = cells(rounded_rect_fill_points(0, 0, w - 1, h - 1, 1));
+                assert_ne!(r1, plain, "r=1 must round {w}x{h}");
+                assert!(!r1.contains(&(0, 0)));
+                assert!(!r1.contains(&(w - 1, 0)));
+                assert!(!r1.contains(&(0, h - 1)));
+                assert!(!r1.contains(&(w - 1, h - 1)));
+                assert!(r1.is_subset(&plain));
+                assert_four_fold(&r1, 0, 0, w, h);
+                for r in 1..=(w.min(h) as u32 / 2) {
+                    let stroke = cells(rounded_rect_stroke_points(0, 0, w - 1, h - 1, r));
+                    assert!(
+                        !stroke_has_l_corner(&stroke),
+                        "L-corner on rounded_rect {w}x{h} r={r}"
+                    );
+                }
+            }
+        }
+        // Full radius (r >= side / 2) on a square equals circle(side) cell-for-cell.
+        for side in 1..=24 {
+            let r = (side as u32) / 2;
+            assert_eq!(
+                cells(rounded_rect_fill_points(0, 0, side - 1, side - 1, r)),
+                cells(circle_fill_points(0, 0, side)),
+                "square fill side={side}"
+            );
+            assert_eq!(
+                cells(rounded_rect_stroke_points(0, 0, side - 1, side - 1, r)),
+                cells(circle_stroke_points(0, 0, side)),
+                "square stroke side={side}"
+            );
+            // Clamping holds above side / 2.
+            assert_eq!(
+                rounded_rect_fill_points(0, 0, side - 1, side - 1, r + 50),
+                rounded_rect_fill_points(0, 0, side - 1, side - 1, r),
+                "clamp side={side}"
+            );
+        }
         let clamped = cells(rounded_rect_fill_points(0, 0, 6, 4, 99));
         assert_eq!(clamped, cells(rounded_rect_fill_points(0, 0, 6, 4, 2)));
     }
@@ -1687,6 +2514,14 @@ mod tests {
             (
                 diamond_stroke_points(-3, -3, 13, 9),
                 diamond_stroke_points_clipped(-3, -3, 13, 9, clip),
+            ),
+            (
+                triangle_fill_points(-4, -2, 9, 1, 3, 9),
+                triangle_fill_points_clipped(-4, -2, 9, 1, 3, 9, clip),
+            ),
+            (
+                triangle_stroke_points(-4, -2, 9, 1, 3, 9),
+                triangle_stroke_points_clipped(-4, -2, 9, 1, 3, 9, clip),
             ),
             (
                 polygon_fill_points(&[(-4, -2), (9, 1), (3, 9)]),
@@ -1747,6 +2582,109 @@ mod tests {
     }
 
     #[test]
+    fn curves_pixel_perfect_symmetry_translation_and_centripetal_no_overshoot() {
+        // Zero L-corners on quadratic and cubic Beziers.
+        for quad in [
+            [(0, 0), (5, 10), (10, 0)],
+            [(0, 12), (2, 0), (14, 4)],
+            [(-4, 0), (3, -9), (11, 2)],
+            [(0, 0), (0, 15), (15, 15)],
+        ] {
+            let path = curve_path_points(&quad);
+            assert!(!path_has_l_corner(&path), "L-corner on quad {quad:?}");
+            let mut rev_input = quad;
+            rev_input.reverse();
+            let mut rev_path = curve_path_points(&rev_input);
+            rev_path.reverse();
+            assert_eq!(path, rev_path, "quad reversal {quad:?}");
+        }
+        for cubic in [
+            [(0, 0), (1, 10), (9, 10), (10, 0)],
+            [(0, 0), (4, 12), (10, -4), (16, 8)],
+            [(0, 10), (0, 0), (12, 0), (12, 10)],
+        ] {
+            let path = curve_path_points(&cubic);
+            assert!(!path_has_l_corner(&path), "L-corner on cubic {cubic:?}");
+            let mut rev_input = cubic;
+            rev_input.reverse();
+            let mut rev_path = curve_path_points(&rev_input);
+            rev_path.reverse();
+            assert_eq!(path, rev_path, "cubic reversal {cubic:?}");
+        }
+
+        // Horizontal mirror symmetry and translation invariance on shifted symmetric arches.
+        for shift in [(-11, -7), (0, 0), (5, 3), (17, 13)] {
+            let q = [
+                (shift.0, shift.1),
+                (shift.0 + 5, shift.1 + 10),
+                (shift.0 + 10, shift.1),
+            ];
+            let qp = cells(curve_path_points(&q));
+            let base_q: BTreeSet<_> = curve_path_points(&[(0, 0), (5, 10), (10, 0)])
+                .into_iter()
+                .map(|(x, y)| (x + shift.0, y + shift.1))
+                .collect();
+            assert_eq!(qp, base_q, "quad translation {shift:?}");
+            let q_axis2 = 2 * shift.0 + 10;
+            let q_mir: BTreeSet<_> = qp.iter().map(|&(x, y)| (q_axis2 - x, y)).collect();
+            assert_eq!(qp, q_mir, "quad mirror {shift:?}");
+
+            let c = [
+                (shift.0, shift.1),
+                (shift.0 + 2, shift.1 + 10),
+                (shift.0 + 8, shift.1 + 10),
+                (shift.0 + 10, shift.1),
+            ];
+            let cp = cells(curve_path_points(&c));
+            let base_c: BTreeSet<_> = curve_path_points(&[(0, 0), (2, 10), (8, 10), (10, 0)])
+                .into_iter()
+                .map(|(x, y)| (x + shift.0, y + shift.1))
+                .collect();
+            assert_eq!(cp, base_c, "cubic translation {shift:?}");
+            let c_mir: BTreeSet<_> = cp.iter().map(|&(x, y)| (q_axis2 - x, y)).collect();
+            assert_eq!(cp, c_mir, "cubic mirror {shift:?}");
+        }
+
+        // Centripetal Catmull-Rom: direction-independent, keeps every waypoint,
+        // safe on coincident waypoints, and does NOT overshoot y < 0 on uneven spacing.
+        let uneven = [(0, 5), (1, 5), (10, 0), (11, 0), (16, 5)];
+        let spline = curve_path_points(&uneven);
+        assert!(
+            spline.iter().all(|&(_, y)| y >= 0),
+            "centripetal Catmull-Rom overshot y < 0: {spline:?}"
+        );
+        for wp in uneven {
+            assert!(spline.contains(&wp), "missing waypoint {wp:?}");
+        }
+        let mut rev_uneven = uneven;
+        rev_uneven.reverse();
+        let mut rev_spline = curve_path_points(&rev_uneven);
+        rev_spline.reverse();
+        assert_eq!(spline, rev_spline, "catmull-rom reversal");
+
+        let dup_waypoints = [(0, 0), (4, 4), (4, 4), (8, 0), (12, 4)];
+        let dup_path = curve_path_points(&dup_waypoints);
+        assert!(is_8_connected(&cells(dup_path.clone())));
+        for wp in dup_waypoints {
+            assert!(dup_path.contains(&wp), "missing dup waypoint {wp:?}");
+        }
+
+        // Curve fill has zero top-left bleed outside its closed diagonal loop.
+        let diag_loop = [(4, 0), (8, 4), (4, 8), (0, 4)];
+        let filled = cells(curve_fill_points(&diag_loop));
+        for &(x, y) in &filled {
+            assert!(
+                (0..=8).contains(&x) && (0..=8).contains(&y),
+                "out of loop bbox: ({x},{y})"
+            );
+            assert!(
+                (x - 4).abs() + (y - 4).abs() <= 4,
+                "bleed outside diagonal diamond loop at ({x},{y})"
+            );
+        }
+    }
+
+    #[test]
     fn curve_fill_is_polygon_fill_plus_the_closed_outline() {
         let points = [(0, 0), (10, 0), (10, 8), (0, 8)];
         let path = curve_path_points(&points);
@@ -1754,7 +2692,7 @@ mod tests {
         for index in 0..path.len() {
             let (x0, y0) = path[index];
             let (x1, y1) = path[(index + 1) % path.len()];
-            outline.extend(bresenham(x0, y0, x1, y1));
+            outline.extend(line_points(x0, y0, x1, y1));
         }
         let mut expected = cells(polygon_fill_points(&path));
         expected.extend(outline);
@@ -1811,21 +2749,6 @@ mod tests {
         assert!(ellipse.contains(&(0, 2)) && ellipse.contains(&(8, 2)));
     }
 
-    fn ellipse_oracle(x: i32, y: i32, width: i32, height: i32) -> BTreeSet<(i32, i32)> {
-        let (w, h) = (i64::from(width), i64::from(height));
-        let mut cells = BTreeSet::new();
-        for gy in y..y + height {
-            for gx in x..x + width {
-                let dx2 = (2 * i64::from(gx - x) + 1 - w).abs();
-                let dy2 = (2 * i64::from(gy - y) + 1 - h).abs();
-                if dx2 * dx2 * h * h <= w * w * (h * h - dy2 * dy2) {
-                    cells.insert((gx, gy));
-                }
-            }
-        }
-        cells
-    }
-
     fn outline_of(fill: &BTreeSet<(i32, i32)>) -> BTreeSet<(i32, i32)> {
         fill.iter()
             .copied()
@@ -1838,13 +2761,24 @@ mod tests {
     }
 
     #[test]
-    fn ellipse_matches_the_exact_cell_center_oracle() {
-        for width in 1..=12 {
-            for height in 1..=12 {
-                assert_eq!(
-                    cells(ellipse_fill_points(2, 3, width, height)),
-                    ellipse_oracle(2, 3, width, height),
-                    "{width}x{height}"
+    fn ellipse_grid_properties_transpose_bbox_and_zero_l_corners() {
+        for width in 1..=32 {
+            for height in 1..=32 {
+                let fill = cells(ellipse_fill_points(2, 3, width, height));
+                assert_full_bbox(&fill, 2, 3, width, height);
+                assert_four_fold(&fill, 2, 3, width, height);
+                assert!(is_8_connected(&fill), "{width}x{height}");
+                let transposed: BTreeSet<_> = cells(ellipse_fill_points(0, 0, height, width))
+                    .into_iter()
+                    .map(|(x, y)| (y + 2, x + 3))
+                    .collect();
+                assert_eq!(fill, transposed, "transpose {width}x{height}");
+                let stroke = cells(ellipse_stroke_points(2, 3, width, height));
+                assert_eq!(stroke, outline_of(&fill), "outline {width}x{height}");
+                assert!(is_8_connected(&stroke), "stroke conn {width}x{height}");
+                assert!(
+                    !stroke_has_l_corner(&stroke),
+                    "L-corner on ellipse {width}x{height}"
                 );
             }
         }
@@ -1890,18 +2824,23 @@ mod tests {
         );
         assert!(!rounded.contains(&(0, 0)) && !rounded.contains(&(8, 8)));
         assert_four_fold(&rounded, 0, 0, 9, 9);
-        // Radius 4 on a 9x9 box clamps to 4 and still fills the centre.
-        assert!(cells(rounded_rect_fill_points(0, 0, 8, 8, 4)).contains(&(4, 4)));
+        // Radius 4 on a 9x9 box matches circle(9) and fills the centre.
+        assert_eq!(
+            cells(rounded_rect_fill_points(0, 0, 8, 8, 4)),
+            cells(circle_fill_points(0, 0, 9))
+        );
     }
 
     #[test]
-    fn polygon_degenerate_chains_keep_only_their_cell_centers() {
-        // A chain running exactly through cell centers keeps those cells.
-        let centers: Vec<(i32, i32)> = vec![(0, 0), (1, 1), (2, 2), (3, 3)];
-        assert!(!polygon_fill_points(&centers).is_empty());
-        // The same chain one cell off the centers encloses zero area.
-        let off = vec![(0, 1), (1, 3), (2, 5), (3, 7)];
-        assert!(polygon_fill_points(&off).is_empty());
+    fn polygon_collinear_chains_return_empty() {
+        let horizontal = vec![(0, 2), (3, 2), (7, 2)];
+        assert!(polygon_fill_points(&horizontal).is_empty());
+        let diagonal = vec![(0, 0), (1, 1), (2, 2), (3, 3)];
+        assert!(polygon_fill_points(&diagonal).is_empty());
+        let steep = vec![(0, 1), (1, 3), (2, 5), (3, 7)];
+        assert!(polygon_fill_points(&steep).is_empty());
+        let identical = vec![(2, 2), (2, 2), (2, 2)];
+        assert!(polygon_fill_points(&identical).is_empty());
     }
 
     #[test]
@@ -1921,6 +2860,11 @@ mod tests {
         let big = circle_fill_points_clipped(-1000, -1000, 3000, clip);
         assert_eq!(big.len(), 100);
         assert!(big.iter().all(|&(x, y)| clip.contains(x, y)));
+        let big_tri = triangle_fill_points_clipped(-5000, -5000, 10000, -5000, 0, 10000, clip);
+        assert_eq!(big_tri.len(), 100);
+        assert!(big_tri.iter().all(|&(x, y)| clip.contains(x, y)));
+        let big_rr = rounded_rect_fill_points_clipped(-1000, -1000, 2000, 2000, 400, clip);
+        assert_eq!(big_rr.len(), 100);
         let polygon = [(0, 0), (20, 0), (20, 20), (0, 20)];
         let clipped = polygon_fill_points_clipped(&polygon, clip);
         assert_eq!(clipped.len(), 100);

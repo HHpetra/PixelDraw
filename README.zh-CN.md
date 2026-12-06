@@ -210,14 +210,14 @@ pixeldraw verify-log cat.bflog.jsonl.zst --bfp cat.bfp
 `pixels` / `line` / `rect` / `triangle` / `circle` / `ellipse` / `diamond` / `curve` / `grid` / `polygon` / `rounded_rect` / `flood_fill` / `replace_color` / `copy_region` / `mirror` / `outline` / `sprite` / `symmetry`
 
 - `pixels`：空格或换行分隔的 `x y 颜色` 三元组，`-` 清为空格。单个载荷最多 1 MiB（1048576 字节）、65536 个落点。
-- `line` / `rect` / `triangle`：基础图元；`fill` 区分填充/描边，描边用 `brush` 线宽。矩形端点含端点、反序自动归一化。
-- `circle` / `ellipse`：左上角 `(x, y)` 与 `diameter`，或 `width` 与 `height`（≥ 1 的整数，超过 512 按 512）；格心落在图形内才计入；`fill: false` 画该填充的 1 格轮廓。宽高相等的椭圆与同直径的圆逐格相同。
-- `diamond`：像素菱形，按外接矩形 `(x, y, width, height)` 锚定与定尺寸（≥ 1 的整数，超过 512 按 512，奇偶宽高都支持），格心判据、填充严格左右上下对称；`fill: false` 为 1 格轮廓。旧参数 `cx`、`cy`、`rx`、`ry` 会被严格拒绝。
-- `curve`：`points` 为 `[x,y]` 列表（2 到 1024 个）：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条。`fill: true` 把采样折线首尾闭合后按格心奇偶规则填充（至少 3 个路径点，否则整步拒绝）；默认 `fill: false` 沿采样曲线描边。
+- `line` / `rect` / `triangle`：像素风基础图元（`line` 为等步长对称像素直线、无 L 形拐角；`triangle` 按整数格心精确有理数求交并做最小对称桥接、顶点置换无关）；`fill` 区分填充/描边，描边用 `brush` 线宽。矩形端点含端点、反序自动归一化。
+- `circle` / `ellipse`：左上角 `(x, y)` 与 `diameter`，或 `width` 与 `height`（≥ 1 的整数，超过 512 按 512），采用归一化 Alois Zingl 外接矩形整数中点算法（四边全触达、四向与转置严格对称、圆为八向对称、无 L 形拐角，`diameter=3` 为 5 格十字）；`fill: false` 画该填充的 1 格轮廓。宽高相等的椭圆与同直径的圆逐格相同。
+- `diamond`：像素菱形，按外接矩形 `(x, y, width, height)` 锚定与定尺寸（≥ 1 的整数，超过 512 按 512，奇偶宽高都支持），顶点锚定四边（奇边 1 格尖端、偶边 2 格尖端，四边全触达），填充严格左右上下及转置对称且无 L 形拐角；`fill: false` 为 1 格轮廓。旧参数 `cx`、`cy`、`rx`、`ry` 会被严格拒绝。
+- `curve`：`points` 为 `[x,y]` 列表（2 到 1024 个）：2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点向心 Catmull-Rom 过点平滑样条（`α=0.5`，不等距点位不过冲），经方向归一化、对称取整与像素完美 L 形拐角剔除。`fill: true` 把采样折线首尾闭合后按整数格心奇偶规则（含边界）填充（至少 3 个路径点，否则整步拒绝）；默认 `fill: false` 沿采样曲线描边。
 - `grid`：字符点阵逐格展开。`legend` 把单字符映射到规范化色号或 `-`；`.` 跳过不覆盖、`-` 清为空格；每行剔除 ASCII 空白后计列。以 `(x, y)` 为左上角，`flip_x`/`flip_y` 先于 `scale`（1..=8）逐格放大生效。与 `preview` 的 `grid` 网格预览互不相干。
 - `sprite`：摆放请求级 `sprites` 字典里的模板，`(x, y)` 为左上角。变换顺序固定：先 `rotate`（0/90/180/270），再 `flip_x`/`flip_y`，最后 `scale`（1..=8）；可选 `legend` 局部覆盖模板映射。模板与 `grid` 共用字符解析规则，未被引用的模板同样校验。
-- `polygon`：3 到 1024 个 `[x,y]` 顶点，末点到首点自动闭合；`fill` 按格心奇偶规则填充，`fill: false` 沿顶点连线首尾闭合描边。
-- `rounded_rect`：对角两点（含端点，反序归一化）加 `radius`：0 等同同坐标的 `rect`，超过短边一半自动钳位，四角按像素圆格心判据裁出圆角；`fill: false` 为 1 格轮廓。
+- `polygon`：3 到 1024 个 `[x,y]` 格心顶点，末点到首点自动闭合；`fill` 按整数格心奇偶规则（含边界）填充（共线退化返回空，自交蝴蝶结正常填充），`fill: false` 沿顶点连线首尾闭合描边。
+- `rounded_rect`：对角两点（含端点，反序归一化）加 `radius`：0 等同同坐标的 `rect`，超过短边一半自动钳位，正半径四角按直径 `min(2×radius+1, min(w, h))` 的 Zingl 像素圆弧裁出圆角（`radius=1` 在 `≥3×3` 矩形上即切去四角，满半径正方形与同边长 `circle` 逐格一致）；`fill: false` 为 1 格轮廓。
 - `flood_fill`：四连通替换种子点同色号区域（种子必须在画布内）；空格与 H2 白豆分开处理；`-` 清为空格。
 - `replace_color`：无状态换色——`from`/`to` 成对，或非空 `map` 批量映射，二者互斥（同源冲突拒绝；单遍原子替换，`A→B、B→C` 不串色）——作用于整张图纸或一个含端点区域（4 个坐标全给或全省略，反序归一化）。恒等映射或 0 匹配不写画布、不记 undo。
 - `copy_region`：复制含端点区域（源端点必须在画布内），用相对位移 `dx`/`dy` 或目标左上角 `tx`/`ty` 寻址（必须且只能给一组）。源区域保留；`skip_empty`（默认 `false`）在整块覆盖与只复制非空豆的透明叠加之间切换。目标矩形允许超出画布并裁剪（完全裁空只警告、不改画布）。结果无变化不记 undo。

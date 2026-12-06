@@ -365,7 +365,7 @@ pub(crate) struct DrawDiamondRequest {
     /// 外接矩形宽度（格子数），必须 ≥ 1；超过 512 按 512。奇数与偶数宽高的填充都严格左右、上下对称
     #[schemars(range(min = 1))]
     pub(crate) width: u32,
-    /// 外接矩形高度（格子数），必须 ≥ 1；超过 512 按 512。格心落在菱形内才计入
+    /// 外接矩形高度（格子数），必须 ≥ 1；超过 512 按 512。顶点锚定外接矩形四边（奇边 1 格尖端、偶边 2 格尖端），四边全触达
     #[schemars(range(min = 1))]
     pub(crate) height: u32,
     /// 规范化色号（当前色表的中文名或 MARD 色号）；- 清为空格（不是 H2 白豆）
@@ -390,7 +390,7 @@ pub(crate) struct BoundedCoord(#[schemars(range(min = COORD_MIN, max = COORD_MAX
 #[serde(deny_unknown_fields)]
 pub(crate) struct DrawCurveRequest {
     /// 路径点列表，每项为 [x, y]，至少 2 个点、最多 1024 个点。
-    /// 2 点画直线；3 点为二次贝塞尔（中点为控制点）；4 点为三次贝塞尔（中间两点为控制点）；5 点及以上为过点平滑样条（Catmull-Rom，曲线经过每个点）。
+    /// 2 点画直线；3 点为二次贝塞尔（中点为控制点）；4 点为三次贝塞尔（中间两点为控制点）；5 点及以上为向心 Catmull-Rom 过点平滑样条（曲线经过每个点、不等距点位不过冲）；自动剔除 L 形拐角且方向无关。
     /// 每个路径点都是有界有符号坐标：范围内的负坐标与右下越界自动裁剪出贴边曲线，范围外整次拒绝。
     // `minItems` 2 mirrors `Canvas::paint_curve`'s "at least 2 path points"
     // rejection and `maxItems` reads `MAX_CURVE_POINTS` directly, so neither
@@ -405,7 +405,7 @@ pub(crate) struct DrawCurveRequest {
     pub(crate) points: Vec<[i32; 2]>,
     /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
-    /// 闭合填充开关，默认 false：false 为沿采样曲线描边（与不传该字段逐格一致）；true 为把采样折线首尾闭合后按格心奇偶规则填充内部，并把闭合轮廓经过的全部格子一并计入（防止极细花瓣与尖端丢格）；此时至少需要 3 个路径点、不足整次拒绝，填充忽略 brush；`-` 把填充格清为空格（不是 H2 白豆）
+    /// 闭合填充开关，默认 false：false 为沿采样曲线描边（与不传该字段逐格一致）；true 为把采样折线首尾闭合后按整数格心奇偶规则（含边界）填充内部，并把闭合轮廓经过的全部格子一并计入（防止极细花瓣与尖端丢格）；此时至少需要 3 个路径点、不足整次拒绝，填充忽略 brush；`-` 把填充格清为空格（不是 H2 白豆）
     #[serde(default)]
     pub(crate) fill: bool,
     /// 线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 pixels 一致），坐标不必对齐网格；填充时忽略
@@ -499,7 +499,7 @@ pub(crate) struct PolygonRequest {
     pub(crate) points: Vec<[i32; 2]>,
     /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
     pub(crate) color: String,
-    /// true 为按格心奇偶规则填充多边形内部，false 为沿顶点连线首尾闭合描边
+    /// true 为按整数格心奇偶规则（顶点为格心、含边界）填充多边形内部，false 为沿顶点连线首尾闭合描边
     pub(crate) fill: bool,
     /// 描边线宽笔刷 1/2/4/8，默认 1。从落点向右下扩展 N×N（与 pixels 一致），坐标不必对齐网格；填充时忽略
     #[serde(default)]
@@ -524,7 +524,7 @@ pub(crate) struct RoundedRectRequest {
     /// 对角终点 Y（含端点）。同 x0 的范围与裁剪规则
     #[schemars(range(min = COORD_MIN, max = COORD_MAX))]
     pub(crate) y1: i32,
-    /// 圆角半径（格子数），非负整数。radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致；超过短边一半时自动钳位到短边一半（不报错）；大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称
+    /// 圆角半径（格子数），非负整数。radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致；超过短边一半时自动钳位到短边一半（不报错）；大于 0 时四角按直径 min(2×radius+1, min(w, h)) 的 Zingl 像素圆弧裁出圆角（radius=1 在 ≥3×3 矩形上即切去四角，满半径正方形与同边长圆逐格一致），填充严格左右、上下对称
     #[schemars(range(min = 0))]
     pub(crate) radius: u32,
     /// 规范化色号（当前色表的中文名或 MARD 色号）；`-` 清为空格（不是 H2 白豆）
@@ -740,17 +740,17 @@ pub(crate) enum DrawOp {
     Circle(DrawCircleRequest),
     /// 椭圆。左上角 (x,y)，宽 width、高 height（≥1，超过 512 按 512）
     Ellipse(DrawEllipseRequest),
-    /// 像素菱形。左上角 (x, y) 与外接矩形宽 width、高 height（≥1，超过 512 按 512，奇数与偶数宽高都支持），格心落在菱形内才计入；fill=false 取该填充的 1 格轮廓
+    /// 像素菱形。左上角 (x, y) 与外接矩形宽 width、高 height（≥1，超过 512 按 512，奇数与偶数宽高都支持），顶点锚定四边（奇边 1 格尖端、偶边 2 格尖端，四向与转置严格对称）；fill=false 取该填充的 1 格轮廓
     Diamond(DrawDiamondRequest),
-    /// 曲线：points 为 [x,y] 列表；2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点过点平滑样条；fill=true 时首尾闭合按格心奇偶规则填充内部（至少 3 个路径点），fill=false（默认）沿采样曲线描边
+    /// 曲线：points 为 [x,y] 列表；2 点直线、3 点二次贝塞尔、4 点三次贝塞尔、≥5 点向心 Catmull-Rom 过点平滑样条（自动剔除 L 形拐角、方向无关）；fill=true 时首尾闭合按整数格心奇偶规则（含边界）填充内部（至少 3 个路径点），fill=false（默认）沿采样曲线描边
     Curve(DrawCurveRequest),
     /// 字符点阵（与 preview 的 grid 网格预览模式互不相干）：rows 为按行的字符矩阵，legend 把单字符映射到规范化色号或 -；. 跳过不覆盖已有格子、- 清为空格（不是 H2 白豆）；先 flip_x/flip_y 翻转点阵，再以 (x, y) 为左上角按 scale×scale 实心方块展开写入并裁剪
     Grid(GridRequest),
     /// 摆放 sprite 模板：name 引用本次请求 sprites 里定义的模板（模板只在当次调用内有效、不跨调用保留），以 (x, y) 为左上角写入。变换顺序固定：先 rotate（顺时针 0/90/180/270），再 flip_x/flip_y（作用于旋转后的矩阵），最后按 scale（1..=8）逐格铺成实心方块并裁剪；legend 为局部图例覆盖（与模板同名键合并、op 侧优先），. 跳过不覆盖、- 清为空格（不是 H2 白豆）
     Sprite(SpriteRequest),
-    /// 任意多边形：points 为 [x, y] 顶点列（3 到 1024 个，末点到首点自动闭合）；fill=true 按格心奇偶规则填充内部，fill=false 对每对相邻顶点（含末点到首点的闭合边）用对称 Bresenham 直线首尾闭合描边（描边可用 brush）
+    /// 任意多边形：points 为 [x, y] 顶点列（3 到 1024 个，顶点为格心，末点到首点自动闭合）；fill=true 按整数格心奇偶规则（含边界）填充内部，fill=false 对每对相邻顶点（含末点到首点的闭合边）用等步长对称像素直线首尾闭合描边（描边可用 brush）
     Polygon(PolygonRequest),
-    /// 圆角矩形：对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius；radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，超过短边一半自动钳位到短边一半（不报错）；大于 0 时四角按像素圆（直径 2×radius）的格心判据裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）
+    /// 圆角矩形：对角两点 (x0,y0)-(x1,y1)（含端点，反序自动归一化）与圆角半径 radius；radius 为 0 时与同坐标、同 fill、同颜色的 rect 逐格一致，超过短边一半自动钳位到短边一半（不报错）；大于 0 时四角按直径 min(2×radius+1, min(w, h)) 的 Zingl 像素圆弧裁出圆角，填充严格左右、上下对称；fill=true 填充、fill=false 取该填充的 1 格轮廓（描边可用 brush 向右下扩展 N×N 并裁剪，填充忽略 brush）
     RoundedRect(RoundedRectRequest),
     /// 油漆桶
     FloodFill(FloodFillRequest),
