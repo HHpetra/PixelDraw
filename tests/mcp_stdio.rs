@@ -751,8 +751,48 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
         json!({"filename": "pixel", "output": "pixel", "return_preview": "all"}),
     );
     assert!(tool_text(&pixel).contains("output=pixel"));
-    assert_eq!(tool_pngs(&pixel).len(), 1);
-    assert!(output.path().join("pixel.png").exists());
+    let pixel_pngs = tool_pngs(&pixel);
+    assert_eq!(pixel_pngs.len(), 1);
+    let disk_pixel = std::fs::read(output.path().join("pixel.png")).expect("pixel.png");
+    assert_eq!(
+        image::load_from_memory(&disk_pixel)
+            .expect("decode disk pixel.png")
+            .to_rgba8()
+            .dimensions(),
+        (128, 128)
+    );
+    assert_eq!(
+        image::load_from_memory(&pixel_pngs[0])
+            .expect("decode returned pixel.png")
+            .to_rgba8()
+            .dimensions(),
+        (128, 128)
+    );
+
+    // Default `return_preview` ("pixel") keeps returning a lightweight 8x PNG
+    // even while disk `output=pixel` writes the dynamically upscaled PNG.
+    let pixel_default = call(
+        &mut process,
+        9,
+        "save_image",
+        json!({"filename": "pixel-default", "output": "pixel"}),
+    );
+    assert_eq!(
+        image::load_from_memory(
+            &std::fs::read(output.path().join("pixel-default.png")).expect("pixel-default.png")
+        )
+        .expect("decode disk pixel-default.png")
+        .to_rgba8()
+        .dimensions(),
+        (128, 128)
+    );
+    assert_eq!(
+        image::load_from_memory(&response_png(&pixel_default))
+            .expect("decode 8x preview")
+            .to_rgba8()
+            .dimensions(),
+        (32, 32)
+    );
 
     let pattern = call(
         &mut process,
@@ -813,7 +853,14 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
             && text.contains("log_sha256="),
         "{text}"
     );
-    assert_eq!(tool_pngs(&trio).len(), 1);
+    let trio_png = response_png(&trio);
+    assert_eq!(
+        image::load_from_memory(&trio_png)
+            .expect("decode trio preview")
+            .to_rgba8()
+            .dimensions(),
+        (32, 32)
+    );
     assert!(output.path().join("trio.bfp").exists());
     assert!(output.path().join("trio.bflog.jsonl.zst").exists());
     assert!(output.path().join("trio.manifest.json").exists());

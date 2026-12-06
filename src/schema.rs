@@ -797,11 +797,11 @@ pub(crate) struct SaveImageRequest {
     /// 可选文件名，例如 `cat.bfp` 或 `cat.png`，不填则按时间戳自动命名。不覆盖已有文件；任一派生目标已存在则整次拒绝、不写任何文件。仅允许 ASCII 字母、数字、点、下划线和连字符；禁止路径、空名、尾点、空主干名（`.png`、`..png`）、以 `.` 或 `-` 开头的名字（`.hidden.png`、`-a.png`）、Windows 设备名。可省略扩展名，或带与所选 output 匹配的扩展名（如 `.bfp` / `.png`，大小写不敏感，不匹配即拒绝）；补全派生名后每个文件名最多 200 字节。自动命名重名时最多尝试 100 个数字后缀，`-k` 插在派生后缀之前（`<base>-1.bfp` / `<base>-1.png` + `<base>-1-pattern.png`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) filename: Option<String>,
-    /// 导出模式：bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（8 倍像素画 PNG）、pattern（四边序号、逐格色号、计数线与色号数量图例的拼豆图纸 PNG）、both（像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份，共享主干名）。
+    /// 导出模式：bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（按尺寸动态最近邻放大的像素画 PNG：目标长边 ≤ 1024px，整数倍 8..=32×）、pattern（四边序号、逐格色号、计数线与色号数量图例的拼豆图纸 PNG）、both（像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份，共享主干名）。
     #[serde(default)]
     #[schemars(extend("default" = "bfp"))]
     pub(crate) output: ExportOutput,
-    /// 回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG；all 附带本次 output 导出的全部 PNG（output=bfp 时为 0 张）；none 只返回保存路径与统计文本，不附带任何 PNG。无论 output 是 pattern、both 还是 bfp，pixel 都不回传拼豆图纸。
+    /// 回传预览：pixel（默认）只附带 1 张轻量 8 倍像素画 PNG；all 附带本次 output 导出的全部 PNG（output=bfp 时为 0 张）；none 只返回保存路径与统计文本，不附带任何 PNG。无论 output 是 pattern、both 还是 bfp，pixel 都不回传拼豆图纸。
     #[serde(default)]
     #[schemars(
         with = "String",

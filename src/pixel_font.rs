@@ -5,8 +5,10 @@
 //! keeping tiny bead codes crisp on dense sheets.
 //!
 //! # Licensing
-//! - `Tiny3x5`, `Medium4x6`, and `Regular5x7` ASCII label tables are original
-//!   to PixelDraw and licensed under MIT (`LICENSE`).
+//! - `Tiny3x5`, `Medium4x6`, `Regular5x7` ASCII label tables and the 2-color
+//!   pixel badge bitmap (`draw_xhs_badge`) are original to PixelDraw and
+//!   licensed under MIT (`LICENSE`); the third-party trademark notice for
+//!   "小红书" remains documented in `THIRD_PARTY.md`.
 //! - The `FUSION_12_GLYPHS` subset used for the sheet header is extracted from
 //!   **Fusion Pixel Font 12px Proportional zh_hans** (`v2026.11.10`,
 //!   <https://github.com/TakWolf/fusion-pixel-font>), Copyright (c) 2022 TakWolf,
@@ -718,6 +720,146 @@ pub fn draw_header_text(
         }
         pen_x += g.advance as i32 * s;
     }
+}
+
+/// Brand red used for the 2-color pixel-font Xiaohongshu header badge.
+pub const XHS_RED_RGB: [u8; 3] = [0xFF, 0x24, 0x42];
+const XHS_BADGE_PAD_X: u32 = 3;
+const XHS_BADGE_PAD_Y: u32 = 2;
+const XHS_BADGE_GAP: u32 = 1;
+/// Native (`scale = 1`) width of the `[小红书]` badge: `3 + 11 + 1 + 11 + 1 + 10 + 3`.
+const XHS_BADGE_NATIVE_W: u32 = 40;
+/// Native (`scale = 1`) height of the `[小红书]` badge: `2 + 11 + 2`.
+const XHS_BADGE_NATIVE_H: u32 = 15;
+
+/// Encode one wide pixel-art row (`'.'` = off, `'#'` = on) MSB-first into `u16`.
+const fn pack_row_u16(s: &str) -> u16 {
+    let bytes = s.as_bytes();
+    assert!(bytes.len() <= 16);
+    let mut out = 0u16;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            out |= 0x8000u16 >> i;
+        }
+        i += 1;
+    }
+    out
+}
+
+struct BadgeGlyph {
+    width: u32,
+    rows: [u16; 11],
+}
+
+/// Original 11 px tall 1-bit pixel bitmaps for `小`, `红`, `书`, matching the
+/// optical height of the 12 px header font while adding only a single color
+/// (`XHS_RED_RGB`) alongside white.
+const XHS_BADGE_GLYPHS: [BadgeGlyph; 3] = [
+    // 小 (11×11)
+    BadgeGlyph {
+        width: 11,
+        rows: [
+            pack_row_u16(".....#....."),
+            pack_row_u16(".....#....."),
+            pack_row_u16(".....#....."),
+            pack_row_u16("..#..#..#.."),
+            pack_row_u16("..#..#..#.."),
+            pack_row_u16(".#...#...#."),
+            pack_row_u16(".#...#...#."),
+            pack_row_u16("#....#....#"),
+            pack_row_u16("#....#....#"),
+            pack_row_u16("...#.#....."),
+            pack_row_u16("....#......"),
+        ],
+    },
+    // 红 (11×11)
+    BadgeGlyph {
+        width: 11,
+        rows: [
+            pack_row_u16("..#........"),
+            pack_row_u16(".#...#####."),
+            pack_row_u16(".#.#...#..."),
+            pack_row_u16("#..#...#..."),
+            pack_row_u16("####...#..."),
+            pack_row_u16("..#....#..."),
+            pack_row_u16(".#.....#..."),
+            pack_row_u16("####...#..."),
+            pack_row_u16(".......#..."),
+            pack_row_u16("..##...#..."),
+            pack_row_u16("##..#######"),
+        ],
+    },
+    // 书 (10×11)
+    BadgeGlyph {
+        width: 10,
+        rows: [
+            pack_row_u16("....#....."),
+            pack_row_u16("....#...#."),
+            pack_row_u16(".######..#"),
+            pack_row_u16("....#.#..."),
+            pack_row_u16("....#.#..."),
+            pack_row_u16("##########"),
+            pack_row_u16("....#....#"),
+            pack_row_u16("....#....#"),
+            pack_row_u16("....#....#"),
+            pack_row_u16("....#..##."),
+            pack_row_u16("....#....."),
+        ],
+    },
+];
+
+/// Exact `(width, height)` in pixels of the 2-color `[小红书]` header badge at
+/// integer `scale` (`40×15` at `1×`, `80×30` at `2×`).
+pub const fn xhs_badge_size(scale: u32) -> (u32, u32) {
+    (XHS_BADGE_NATIVE_W * scale, XHS_BADGE_NATIVE_H * scale)
+}
+
+/// Draw the crisp 2-color pixel-font `[小红书]` rounded pill badge with
+/// top-left `(x, y)` at integer `scale`. Emits strictly [`XHS_RED_RGB`] and
+/// pure white `[255, 255, 255]` (no anti-aliased fringe colors).
+pub fn draw_xhs_badge(image: &mut RgbImage, x: u32, y: u32, scale: u32) -> u32 {
+    if scale == 0 {
+        return 0;
+    }
+    let s = scale as i32;
+    let ox = x as i32;
+    let oy = y as i32;
+    for py in 0..XHS_BADGE_NATIVE_H {
+        let dy = py.min(XHS_BADGE_NATIVE_H - 1 - py);
+        for px in 0..XHS_BADGE_NATIVE_W {
+            let dx = px.min(XHS_BADGE_NATIVE_W - 1 - px);
+            // 2-step pixel corner chamfer for a crisp rounded pill with zero AA.
+            if dx + dy <= 1 {
+                continue;
+            }
+            put_scaled_pixel(
+                image,
+                ox + px as i32 * s,
+                oy + py as i32 * s,
+                s,
+                XHS_RED_RGB,
+            );
+        }
+    }
+    let mut pen_x = XHS_BADGE_PAD_X;
+    for glyph in &XHS_BADGE_GLYPHS {
+        for (row_idx, &bits) in glyph.rows.iter().enumerate() {
+            for col in 0..glyph.width {
+                if (bits & (0x8000u16 >> col)) != 0 {
+                    put_scaled_pixel(
+                        image,
+                        ox + (pen_x + col) as i32 * s,
+                        oy + (XHS_BADGE_PAD_Y + row_idx as u32) as i32 * s,
+                        s,
+                        [255, 255, 255],
+                    );
+                }
+            }
+        }
+        pen_x += glyph.width + XHS_BADGE_GAP;
+    }
+    XHS_BADGE_NATIVE_W * scale
 }
 
 #[inline]

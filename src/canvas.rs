@@ -1,14 +1,28 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::Cursor;
 use std::num::NonZeroU8;
 
-use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba, imageops::FilterType};
+use image::{ImageBuffer, Rgba, imageops::FilterType};
 
+use crate::export::encode_rgba_png;
 use crate::palette::{self, BeadId, Color, PalettePack};
 use crate::shapes;
 
 pub const MAX_SIZE: u32 = 128;
 pub const SCALE: u32 = 8;
+/// Target maximum long side (in pixels) for dynamically upscaled `save_image`
+/// pixel-art PNG exports (`output = pixel | both | all`).
+pub const EXPORT_TARGET_LONG_SIDE: u32 = 1024;
+/// Maximum integer nearest-neighbor scale for exported pixel-art PNGs so small
+/// canvases (e.g. `4×4`, `16×16`) do not inflate into giant flat blocks.
+pub const MAX_EXPORT_SCALE: u32 = 32;
+
+/// Compute the dynamic integer nearest-neighbor scale for an exported pixel-art
+/// PNG. Targets a long side at most [`EXPORT_TARGET_LONG_SIDE`] (1024 px) and
+/// clamps to `SCALE..=MAX_EXPORT_SCALE` (`8..=32`).
+pub fn export_pixel_scale(width: u32, height: u32) -> u32 {
+    let long = width.max(height).max(1);
+    (EXPORT_TARGET_LONG_SIDE / long).clamp(SCALE, MAX_EXPORT_SCALE)
+}
 /// Diameters and ellipse axes larger than this are capped before rasterization.
 /// Same order of magnitude as the old radius cap of 256 (`diameter = 2×radius + 1`).
 /// The pixel diamond's bounding-box sides clamp to the same scale.
@@ -346,10 +360,29 @@ impl CanvasFrame {
             .and_then(|cell| color_of_cell(self.pack, cell))
     }
 
-    /// Render this frame at [`SCALE`] with nearest-neighbor scaling.
+    /// Dynamic integer scale used when exporting this frame as a pixel-art PNG.
+    pub fn export_scale(&self) -> u32 {
+        export_pixel_scale(self.width, self.height)
+    }
+
+    /// Render this frame at [`SCALE`] (8x) with nearest-neighbor scaling for
+    /// lightweight in-context MCP previews.
     ///
     /// Empty cells become transparent pixels; beads become opaque.
-    pub fn encode_png_8x(&self) -> Result<Vec<u8>, image::ImageError> {
+    pub fn encode_png_8x(&self) -> Result<Vec<u8>, png::EncodingError> {
+        self.encode_png_scaled(SCALE)
+    }
+
+    /// Render this frame at its dynamic export scale ([`Self::export_scale`])
+    /// with nearest-neighbor scaling for `save_image` disk PNG exports.
+    ///
+    /// Empty cells become transparent pixels; beads become opaque.
+    pub fn encode_png_export(&self) -> Result<Vec<u8>, png::EncodingError> {
+        self.encode_png_scaled(self.export_scale())
+    }
+
+    fn encode_png_scaled(&self, scale: u32) -> Result<Vec<u8>, png::EncodingError> {
+        debug_assert!(scale >= 1);
         let img = ImageBuffer::from_fn(self.width, self.height, |x, y| {
             let index = (y * self.width + x) as usize;
             match self.rgb_at(index) {
@@ -359,13 +392,11 @@ impl CanvasFrame {
         });
         let scaled = image::imageops::resize(
             &img,
-            self.width * SCALE,
-            self.height * SCALE,
+            self.width * scale,
+            self.height * scale,
             FilterType::Nearest,
         );
-        let mut buf = Vec::new();
-        DynamicImage::ImageRgba8(scaled).write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)?;
-        Ok(buf)
+        encode_rgba_png(&scaled)
     }
 }
 
@@ -3548,6 +3579,44 @@ mod tests {
             0,
             "empty cells are transparent"
         );
+    }
+
+    #[test]
+    fn pixel_export_scale_adapts_to_canvas_size_within_1024_and_keeps_transparency() {
+        for (w, h, expected_scale) in [
+            (1, 1, 32),
+            (4, 4, 32),
+            (16, 16, 32),
+            (24, 24, 32),
+            (32, 32, 32),
+            (36, 36, 28),
+            (52, 52, 19),
+            (64, 64, 16),
+            (52, 104, 9),
+            (104, 52, 9),
+            (104, 104, 9),
+            (128, 128, 8),
+        ] {
+            let scale = export_pixel_scale(w, h);
+            assert_eq!(scale, expected_scale, "{w}x{h}");
+            assert_eq!(export_pixel_scale(h, w), scale, "transpose {w}x{h}");
+        }
+        let mut prev = MAX_EXPORT_SCALE;
+        for side in 1..=MAX_SIZE {
+            let scale = export_pixel_scale(side, side);
+            assert!((SCALE..=MAX_EXPORT_SCALE).contains(&scale), "side={side}");
+            assert!(side * scale <= EXPORT_TARGET_LONG_SIDE, "side={side}");
+            assert!(scale <= prev, "non-increasing at side={side}");
+            prev = scale;
+        }
+        let mut c = empty(52, 52);
+        c.paint(&[stamp(0, 0, "正红")], BrushSize::One).unwrap();
+        let exported = c.frame().encode_png_export().unwrap();
+        let img = image::load_from_memory(&exported).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (52 * 19, 52 * 19));
+        assert_eq!(img.get_pixel(0, 0).0, [0xFC, 0x3D, 0x46, 255]);
+        assert_eq!(img.get_pixel(18, 18).0, [0xFC, 0x3D, 0x46, 255]);
+        assert_eq!(img.get_pixel(19, 0).0[3], 0, "empty cells stay transparent");
     }
 
     #[test]

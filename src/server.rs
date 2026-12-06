@@ -12,7 +12,7 @@ use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde::Serialize;
 
 use crate::bfp;
-use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, CanvasSummary};
+use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, CanvasSummary, SCALE};
 use crate::export::{
     ExportBuilder, ExportOutput, ExportPlan, ExportRole, persist_exports, plan_exports,
     timestamp_stem,
@@ -532,7 +532,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "导出当前快照：output 为 bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（8 倍 PNG）、pattern（四边序号、逐格 MARD 色号、自中心每 10 格计数线与色号数量图例的拼豆图纸）、both（像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份、共享主干名）。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，任一目标已存在则整次拒绝、不写任何文件；多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径、空名、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名，可省略扩展名或带与 output 匹配的扩展名（如 .bfp / .png，大小写不敏感，不匹配即拒绝），补全后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（-k 插在派生后缀之前，如 <base>-1.bfp / <base>-1-pattern.png）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张 8 倍像素画 PNG（不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。含 .bfp 导出时成功文本附 canvas_sha256、bfp_sha256、log_sha256。保存失败返回工具错误。",
+        description = "导出当前快照：output 为 bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（按尺寸动态最近邻放大的像素画 PNG：目标长边 ≤ 1024px，整数倍 8..=32×）、pattern（四边序号、逐格 MARD 色号、自中心每 10 格计数线与色号数量图例的拼豆图纸）、both（像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份、共享主干名）。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，任一目标已存在则整次拒绝、不写任何文件；多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径、空名、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名，可省略扩展名或带与 output 匹配的扩展名（如 .bfp / .png，大小写不敏感，不匹配即拒绝），补全后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（-k 插在派生后缀之前，如 <base>-1.bfp / <base>-1-pattern.png）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张轻量 8 倍像素画 PNG（不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。含 .bfp 导出时成功文本附 canvas_sha256、bfp_sha256、log_sha256。保存失败返回工具错误。",
         annotations(
             title = "导出图纸与数据包",
             read_only_hint = false,
@@ -587,7 +587,7 @@ impl PixelDraw {
         let mut pattern_png = None;
         for role in plan.roles() {
             match role {
-                ExportRole::Pixel => pixel_png = Some(encode_preview(frame.clone()).await?),
+                ExportRole::Pixel => pixel_png = Some(encode_pixel_export(frame.clone()).await?),
                 ExportRole::Pattern => pattern_png = Some(encode_pattern(frame.clone()).await?),
                 ExportRole::Bfp | ExportRole::Log | ExportRole::Manifest => {}
             }
@@ -617,13 +617,15 @@ impl PixelDraw {
                 .flatten()
                 .map(|png| STANDARD.encode(png))
                 .collect(),
-            // Exactly the light 8x pixel-art preview: the pattern sheet never
-            // rides back into the model's context, whatever `output` exported —
-            // and a trio-only export still previews the picture.
+            // Always return the lightweight 8x pixel-art preview: the pattern
+            // sheet never rides back into the model's context, whatever
+            // `output` exported — and a trio-only export still previews the
+            // picture. Only reuse the disk export when its dynamic scale is
+            // already 8x (e.g. 128x128).
             ReturnPreview::Pixel => {
                 let png = match &pixel_png {
-                    Some(png) => png.clone(),
-                    None => encode_preview(frame.clone()).await?,
+                    Some(png) if frame.export_scale() == SCALE => png.clone(),
+                    _ => encode_preview(frame.clone()).await?,
                 };
                 vec![STANDARD.encode(png)]
             }
@@ -1341,6 +1343,15 @@ fn curve_path(points: &[[i32; 2]]) -> Result<Vec<(i32, i32)>, String> {
 /// canvas — so no canvas lock is held while the encoding runs.
 async fn encode_preview(frame: CanvasFrame) -> Result<Vec<u8>, McpError> {
     blocking(move || frame.encode_png_8x())
+        .await
+        .map_err(|err| McpError::internal_error(format!("PNG 编码失败: {err}"), None))
+}
+
+/// Encode the dynamically upscaled pixel-art PNG for `save_image` disk exports
+/// on a blocking thread (integer nearest-neighbor scale targeting `<= 1024 px`
+/// on the long side, clamped to `8..=32`).
+async fn encode_pixel_export(frame: CanvasFrame) -> Result<Vec<u8>, McpError> {
+    blocking(move || frame.encode_png_export())
         .await
         .map_err(|err| McpError::internal_error(format!("PNG 编码失败: {err}"), None))
 }
@@ -2500,8 +2511,49 @@ mod tests {
             .await
             .unwrap();
         assert!(assert_ok(&pixel).contains("output=pixel"));
-        assert_eq!(images(&pixel).len(), 1);
-        assert!(dir.path().join("pixel.png").exists());
+        let pixel_imgs = images(&pixel);
+        assert_eq!(pixel_imgs.len(), 1);
+        let disk_pixel = std::fs::read(dir.path().join("pixel.png")).unwrap();
+        assert_eq!(
+            image::load_from_memory(&disk_pixel)
+                .unwrap()
+                .to_rgba8()
+                .dimensions(),
+            (4 * 32, 4 * 32),
+            "4x4 disk pixel PNG scales dynamically to 32x"
+        );
+        assert_eq!(
+            image::load_from_memory(&pixel_imgs[0])
+                .unwrap()
+                .to_rgba8()
+                .dimensions(),
+            (4 * 32, 4 * 32),
+            "return_preview=all returns the exported dynamic-scale PNG"
+        );
+
+        let pixel_light_preview = server
+            .save_image(Parameters(save(
+                Some("pixel-light"),
+                ExportOutput::Pixel,
+                ReturnPreview::Pixel,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            image::load_from_memory(&std::fs::read(dir.path().join("pixel-light.png")).unwrap())
+                .unwrap()
+                .to_rgba8()
+                .dimensions(),
+            (4 * 32, 4 * 32)
+        );
+        assert_eq!(
+            image::load_from_memory(&images(&pixel_light_preview)[0])
+                .unwrap()
+                .to_rgba8()
+                .dimensions(),
+            (4 * 8, 4 * 8),
+            "return_preview=pixel stays lightweight 8x even when disk export is upscaled"
+        );
 
         let pattern = server
             .save_image(Parameters(save(
@@ -2600,6 +2652,29 @@ mod tests {
             message.matches(".png").count(),
             1,
             "deduped extensions: {message}"
+        );
+
+        // At 128×128 (`export_scale() == SCALE == 8`), disk export and the
+        // lightweight `return_preview=pixel` preview share identical 1024×1024 PNGs.
+        create(&server, 128, 128).await;
+        let max_canvas = server
+            .save_image(Parameters(save(
+                Some("max-128"),
+                ExportOutput::Pixel,
+                ReturnPreview::Pixel,
+            )))
+            .await
+            .unwrap();
+        let max_disk = std::fs::read(dir.path().join("max-128.png")).unwrap();
+        let max_preview = images(&max_canvas);
+        assert_eq!(max_preview.len(), 1);
+        assert_eq!(max_disk, max_preview[0]);
+        assert_eq!(
+            image::load_from_memory(&max_disk)
+                .unwrap()
+                .to_rgba8()
+                .dimensions(),
+            (1024, 1024)
         );
     }
 
@@ -2867,11 +2942,27 @@ mod tests {
         let drawn = drawn.unwrap();
         let saved = saved.unwrap();
         assert_ok(&saved);
+        let expected_export = server
+            .lock_session()
+            .as_ref()
+            .unwrap()
+            .canvas
+            .frame()
+            .encode_png_export()
+            .unwrap();
+        let exported_bytes = fs::read(dir.path().join("after.png")).unwrap();
         assert_eq!(
-            fs::read(dir.path().join("after.png")).unwrap(),
-            images(&drawn)[0],
+            exported_bytes, expected_export,
             "the export snapshotted after the draw painted"
         );
+        let exported_img = image::load_from_memory(&exported_bytes).unwrap().to_rgba8();
+        assert_eq!(exported_img.dimensions(), (128, 128));
+        assert_eq!(exported_img.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        let preview_img = image::load_from_memory(&images(&drawn)[0])
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(preview_img.dimensions(), (32, 32));
+        assert_eq!(preview_img.get_pixel(0, 0).0, [0, 0, 0, 255]);
 
         let (_, drawn_again) = tokio::join!(
             server.save_image(Parameters(save(

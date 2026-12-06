@@ -9,18 +9,16 @@
 //! Cell labels come strictly from stored canonical MARD codes.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Cursor;
-use std::sync::OnceLock;
 
-use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+use image::{Rgb, RgbImage};
 
 use crate::canvas::CanvasFrame;
-use crate::palette::Color;
+use crate::export::encode_rgb_png;
+use crate::palette::{Color, PalettePack};
 use crate::pixel_font::{
-    HEADER_FONT_H, PixelFace, RectBox, draw_ascii_centered, draw_header_text, measure_header,
+    HEADER_FONT_H, PixelFace, RectBox, draw_ascii_centered, draw_header_text, draw_xhs_badge,
+    measure_header, xhs_badge_size,
 };
-
-const LOGO_PNG_BYTES: &[u8] = include_bytes!("../assets/xiaohongshu-logo.png");
 
 const PAGE_RGB: [u8; 3] = [0xFF, 0xFF, 0xFF];
 const INDEX_RGB: [u8; 3] = [0x6E, 0xB5, 0xE0];
@@ -31,6 +29,13 @@ const MAJOR_LINE_W: u32 = 2;
 /// Hard cap for the exported sheet (both sides). Xiaohongshu auto-compresses
 /// anything larger and small bead codes lose sharpness after downscale.
 const MAX_SHEET_SIDE: u32 = 2048;
+/// Upper bound on one bead cell edge in pixels when the sheet still fits inside
+/// [`MAX_SHEET_SIDE`]. At 38–40 px, all 3-character MARD codes fit horizontally
+/// in `Regular5x7 @ 2×` at the same height as 2-character codes.
+const MAX_CELL_PX: u32 = 40;
+/// Upper bound on page margin padding so larger cells (`cell > 32`) spend the
+/// remaining vertical budget on bead cells instead of oversized blank margins.
+const MAX_PAGE_PAD: u32 = 32;
 const LUMINANCE_THRESHOLD: f32 = 140.0;
 const BRAND_NAME: &str = "豆图工坊";
 /// Swatch inner width fraction (integer percentage) leaving clean breathing
@@ -57,7 +62,7 @@ pub fn counts(frame: &CanvasFrame) -> BTreeMap<&'static str, usize> {
     counts
 }
 
-pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
+pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, png::EncodingError> {
     let counts = counts(frame);
     let SheetPlan { cell, layout } = plan_sheet(frame, &counts);
     let grid_w = frame.width();
@@ -69,9 +74,10 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
         .filter(|color| counts.contains_key(color.code))
         .collect();
 
+    let code_extents = PackCodeExtents::from_pack(frame.pack());
     let code_renders: HashMap<&'static str, CodeRender> = used
         .iter()
-        .map(|color| (color.code, CodeRender::new(color, cell)))
+        .map(|color| (color.code, CodeRender::new(color, cell, &code_extents)))
         .collect();
     // Fit one uniform pixel font & scale for every 1-based outer ring number
     // on the sheet so single-, two-, and three-digit indices share one height
@@ -230,15 +236,13 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
     }
 
     let image = downscale_to_fit(image);
-    let mut bytes = Cursor::new(Vec::new());
-    DynamicImage::ImageRgb8(image).write_to(&mut bytes, ImageFormat::Png)?;
-    Ok(bytes.into_inner())
+    encode_rgb_png(&image)
 }
 
 /// Render the read-only grid preview of one whole canvas: one cell block per
 /// grid cell in its bead RGB, 1px grid lines on every cell boundary and 0-based
 /// absolute coordinate labels outside the grid.
-pub fn encode_grid_preview(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
+pub fn encode_grid_preview(frame: &CanvasFrame) -> Result<Vec<u8>, png::EncodingError> {
     let span_x = frame.width();
     let span_y = frame.height();
     let pitch = GRID_CELL_PX + 1;
@@ -326,9 +330,7 @@ pub fn encode_grid_preview(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageE
         let ty = by as i32 + (GRID_CELL_PX as i32 - th as i32) / 2;
         face.draw(&mut image, &text, tx, ty, scale, INK_RGB);
     }
-    let mut buf = Vec::new();
-    DynamicImage::ImageRgb8(image).write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)?;
-    Ok(buf)
+    encode_rgb_png(&image)
 }
 
 /// Text segments that make up the pattern-sheet header.
@@ -394,13 +396,12 @@ struct HeaderLayout {
 
 impl HeaderLayout {
     fn row_metrics(scale: u32) -> (u32, u32, u32, u32, u32, u32, u32) {
-        let logo = sheet_logo();
-        let (logo_h, brand_gap, inline_gap, row_gap, stats_gap) = if scale >= 2 {
-            (26u32, 8u32, 24u32, 8u32, 6u32)
+        let (brand_gap, inline_gap, row_gap, stats_gap) = if scale >= 2 {
+            (8u32, 24u32, 8u32, 6u32)
         } else {
-            (15u32, 5u32, 14u32, 5u32, 4u32)
+            (5u32, 14u32, 5u32, 4u32)
         };
-        let (logo_w, logo_h) = logo_dest_size(logo, logo_h);
+        let (logo_w, logo_h) = xhs_badge_size(scale);
         let text_row_h = HEADER_FONT_H * scale;
         (
             logo_w, logo_h, brand_gap, inline_gap, row_gap, stats_gap, text_row_h,
@@ -601,7 +602,7 @@ fn resolve_cell_size(
     header_spec: &HeaderSpec,
 ) -> u32 {
     let fits = |c: u32| layout_fits(&plan_layout(grid_w, grid_h, c, legend_count, header_spec));
-    let mut c = 32;
+    let mut c = MAX_CELL_PX;
     while c > 1 && !fits(c) {
         c -= 1;
     }
@@ -651,7 +652,7 @@ fn plan_layout(
     let cell = cell.max(1);
     let grid_px_w = grid_w.saturating_add(2).saturating_mul(cell);
     let grid_px_h = grid_h.saturating_add(2).saturating_mul(cell);
-    let pad = cell.max(16);
+    let pad = cell.clamp(16, MAX_PAGE_PAD);
     let gap = (cell / 4).max(6);
     let swatch = (cell * 2).clamp(36, 64);
     let header_gap = pad / 2;
@@ -751,15 +752,94 @@ fn fit_single_line(text: &str, max_w: u32, max_h: u32, max_scale: u32) -> Option
     None
 }
 
+/// Worst-case native (`scale = 1`) glyph widths across every canonical code in
+/// one palette pack, indexed in [`PixelFace::ALL_DESC`] order.
+///
+/// Sizing against the pack's real codes keeps all 2-char codes uniform and all
+/// 3-char codes uniform without penalizing `mard-221` for hypothetical codes it
+/// does not contain (its M series ends at `M15`, not `M28`).
+#[derive(Clone, Copy)]
+struct PackCodeExtents {
+    three_single: [u32; 3],
+    three_top: [u32; 3],
+    three_bottom: [u32; 3],
+    two_single: [u32; 3],
+}
+
+impl PackCodeExtents {
+    fn from_pack(pack: &PalettePack) -> Self {
+        let mut out = Self {
+            three_single: [0; 3],
+            three_top: [0; 3],
+            three_bottom: [0; 3],
+            two_single: [0; 3],
+        };
+        for color in pack.colors() {
+            let code = color.code;
+            for (idx, face) in PixelFace::ALL_DESC.into_iter().enumerate() {
+                if code.len() == 3 && code.is_ascii() {
+                    if let Some(w) = face.measure(code, 1) {
+                        out.three_single[idx] = out.three_single[idx].max(w);
+                    }
+                    let (top, bottom) = code.split_at(1);
+                    if let Some(wt) = face.measure(top, 1) {
+                        out.three_top[idx] = out.three_top[idx].max(wt);
+                    }
+                    if let Some(wb) = face.measure(bottom, 1) {
+                        out.three_bottom[idx] = out.three_bottom[idx].max(wb);
+                    }
+                } else if let Some(w) = face.measure(code, 1) {
+                    out.two_single[idx] = out.two_single[idx].max(w);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Largest `(face, scale)` among `faces` whose pack worst-case width and `code`
+/// width both fit inside `max_w × max_h` at exact integer `scale`.
+fn fit_single_uniform(
+    code: &str,
+    pack_widths: &[u32; 3],
+    face_indices: &[usize],
+    max_w: u32,
+    max_h: u32,
+    scale: u32,
+) -> Option<(PixelFace, u32)> {
+    if code.is_empty() || max_w == 0 || max_h == 0 || scale == 0 {
+        return None;
+    }
+    for &idx in face_indices {
+        let face = PixelFace::ALL_DESC[idx];
+        if face.height() * scale > max_h {
+            continue;
+        }
+        let worst_w = pack_widths[idx].saturating_mul(scale);
+        if worst_w > max_w {
+            continue;
+        }
+        if let Some(w) = face.measure(code, scale)
+            && w <= max_w
+        {
+            return Some((face, scale));
+        }
+    }
+    None
+}
+
 /// Largest `(face, scale, row_gap)` for a two-row stacked label (`top` over
 /// `bottom`, e.g. `M` over `15`) at `scale` fitting inside `max_w × max_h`.
 ///
-/// Only widens `row_gap` to `2` at `scale == 1` when `max_h` has at least 2 px
-/// to spare so the gap between neighboring cells stays larger than the gap
-/// between the two stacked rows of the same cell.
-fn fit_stacked_pair(
+/// At `scale == 2`, requires `cell - total_h >= row_gap + 1` so both top and
+/// bottom borders stay at least 1 px clear of counting lines and the vertical
+/// gap between adjacent cells remains strictly larger than the intra-cell gap.
+/// At `scale == 1`, widens `row_gap` to `2` only when `max_h` has at least 2 px
+/// to spare for the same grouping reason.
+fn fit_stacked_uniform(
     top: &str,
     bottom: &str,
+    extents: &PackCodeExtents,
     max_w: u32,
     max_h: u32,
     scale: u32,
@@ -768,15 +848,28 @@ fn fit_stacked_pair(
         return None;
     }
     let min_gap = scale;
-    for face in PixelFace::ALL_DESC {
+    for (idx, face) in PixelFace::ALL_DESC.into_iter().enumerate() {
         let base_h = face.height() * scale * 2;
-        let gap = if scale == 1 && face == PixelFace::Regular5x7 && base_h + 4 <= max_h {
+        let gap = if scale >= 2 {
+            // `max_h` here is the full cell height so we enforce strict
+            // `inter_cell_gap > row_gap` (`top_pad >= 1`, `bot_pad >= 2` at 2×).
+            if base_h + min_gap * 2 < max_h {
+                min_gap
+            } else {
+                continue;
+            }
+        } else if face == PixelFace::Regular5x7 && base_h + 4 <= max_h {
             2
         } else if base_h + min_gap <= max_h {
             min_gap
         } else {
             continue;
         };
+        let worst_t = extents.three_top[idx].saturating_mul(scale);
+        let worst_b = extents.three_bottom[idx].saturating_mul(scale);
+        if worst_t > max_w || worst_b > max_w {
+            continue;
+        }
         if let (Some(wt), Some(wb)) = (face.measure(top, scale), face.measure(bottom, scale))
             && wt <= max_w
             && wb <= max_w
@@ -808,29 +901,31 @@ enum CodeLayout {
 ///
 /// Reserves at least a 1 px border on every side (`safe = cell - 2`) whenever
 /// possible so labels stay clear of 2 px black 10-bead major counting lines,
-/// and extra horizontal/vertical breathing room at `scale = 2` so repeated
-/// codes in adjacent same-color cells stay visually separated.
-fn fit_code_layout(code: &str, cell: u32) -> Option<CodeLayout> {
+/// and 2 px per side at `scale = 2` (`safe_2x_h = cell - 4`, giving >= 4 px
+/// between adjacent cells — double the 2 px intra-code character gap).
+fn fit_code_layout(code: &str, cell: u32, extents: &PackCodeExtents) -> Option<CodeLayout> {
     if code.is_empty() || cell == 0 {
         return None;
     }
     let safe = cell.saturating_sub(2);
-    let safe_2x_h = cell.saturating_sub(6);
-    let safe_2x_stack = cell.saturating_sub(4);
+    let safe_2x_h = cell.saturating_sub(4);
     let is_three_char_mard = code.len() == 3 && code.is_ascii();
     if is_three_char_mard {
-        // Full-size cells (`cell >= 32`): fit all 3-char codes horizontally at
-        // 2× pixel strokes while keeping >= 3 px horizontal margin per side
-        // (>= 6 px between adjacent cells).
-        if let Some((face, scale)) = fit_single_line("M28", safe_2x_h, safe, 2)
-            && scale >= 2
+        // Horizontal 2× only when at least `Medium4x6` (12 px tall) fits every
+        // 3-char code in the pack: for `mard-221`, `cell >= 38` uses
+        // `Regular5x7 @ 2×` (14 px, same height as 2-char codes) and
+        // `cell = 32..=37` uses `Medium4x6 @ 2×` (12 px). Smaller cells skip
+        // down to stacked 2× rather than shrinking horizontally to `Tiny3x5`.
+        if let Some((face, scale)) =
+            fit_single_uniform(code, &extents.three_single, &[0, 1], safe_2x_h, safe, 2)
         {
             return Some(CodeLayout::Single { face, scale });
         }
-        // Medium & small cells (`cell < 32`, e.g. 64×64..128×128): stack `M`
-        // over `28` so glyphs stay large with clear per-cell grouping.
+        let (top, bottom) = code.split_at(1);
+        // Medium cells (e.g. `cell = 25..=31` for `mard-221`): stack `M` over
+        // `15` at 2× strokes (`Medium4x6` at 29..=31, `Tiny3x5` at 25..=28).
         if let Some((face, scale, row_gap)) =
-            fit_stacked_pair("M", "28", safe_2x_stack, safe_2x_stack, 2)
+            fit_stacked_uniform(top, bottom, extents, safe_2x_h, cell, 2)
         {
             return Some(CodeLayout::Stacked {
                 face,
@@ -838,14 +933,18 @@ fn fit_code_layout(code: &str, cell: u32) -> Option<CodeLayout> {
                 row_gap,
             });
         }
-        if let Some((face, scale, row_gap)) = fit_stacked_pair("M", "28", safe, safe, 1) {
+        if let Some((face, scale, row_gap)) =
+            fit_stacked_uniform(top, bottom, extents, safe, safe, 1)
+        {
             return Some(CodeLayout::Stacked {
                 face,
                 scale,
                 row_gap,
             });
         }
-        if let Some((face, scale, row_gap)) = fit_stacked_pair("M", "28", cell, cell, 1) {
+        if let Some((face, scale, row_gap)) =
+            fit_stacked_uniform(top, bottom, extents, cell, cell, 1)
+        {
             return Some(CodeLayout::Stacked {
                 face,
                 scale,
@@ -859,13 +958,15 @@ fn fit_code_layout(code: &str, cell: u32) -> Option<CodeLayout> {
     }
 
     // 2-character codes (e.g. `H2`, `F5`, `M8`): uniform scale across all
-    // 2-char codes based on worst-case width `"M8"`.
-    if let Some((face, scale)) = fit_single_line("M8", safe_2x_h, safe, 2)
-        && scale >= 2
+    // 2-char codes based on the pack's real worst-case width.
+    if let Some((face, scale)) =
+        fit_single_uniform(code, &extents.two_single, &[0, 1, 2], safe_2x_h, safe, 2)
     {
         return Some(CodeLayout::Single { face, scale });
     }
-    if let Some((face, scale)) = fit_single_line("M8", safe, safe, 1) {
+    if let Some((face, scale)) =
+        fit_single_uniform(code, &extents.two_single, &[0, 1, 2], safe, safe, 1)
+    {
         return Some(CodeLayout::Single { face, scale });
     }
     fit_single_line(code, cell, cell, 1).map(|(face, scale)| CodeLayout::Single { face, scale })
@@ -949,11 +1050,11 @@ struct CodeRender {
 }
 
 impl CodeRender {
-    fn new(color: &Color, cell: u32) -> Self {
+    fn new(color: &Color, cell: u32, extents: &PackCodeExtents) -> Self {
         Self {
             rgb: color.rgb,
             ink: contrast_text_rgb(color.rgb),
-            label: fit_code_layout(color.code, cell),
+            label: fit_code_layout(color.code, cell, extents),
         }
     }
 }
@@ -991,72 +1092,10 @@ fn contrast_text_rgb(bg: [u8; 3]) -> [u8; 3] {
     }
 }
 
-struct LogoRgba {
-    width: u32,
-    height: u32,
-    data: Vec<u8>,
-}
-
-fn sheet_logo() -> &'static LogoRgba {
-    static LOGO: OnceLock<LogoRgba> = OnceLock::new();
-    LOGO.get_or_init(|| {
-        let img = image::load_from_memory(LOGO_PNG_BYTES)
-            .expect("embedded xiaohongshu logo")
-            .to_rgba8();
-        LogoRgba {
-            width: img.width(),
-            height: img.height(),
-            data: img.into_raw(),
-        }
-    })
-}
-
-fn logo_dest_size(logo: &LogoRgba, logo_h: u32) -> (u32, u32) {
-    let logo_w = if logo.height == 0 {
-        logo_h
-    } else {
-        ((logo.width as f32) * (logo_h as f32 / logo.height as f32))
-            .round()
-            .max(1.0) as u32
-    };
-    (logo_w, logo_h)
-}
-
-fn blit_logo(image: &mut RgbImage, logo: &LogoRgba, dest_x: u32, dest_y: u32, dest_h: u32) -> u32 {
-    if logo.width == 0 || logo.height == 0 || dest_h == 0 {
-        return 0;
-    }
-    let scale = dest_h as f32 / logo.height as f32;
-    let dest_w = ((logo.width as f32) * scale).round().max(1.0) as u32;
-    for dy in 0..dest_h {
-        for dx in 0..dest_w {
-            let sx = ((dx as f32 + 0.5) / scale).floor() as u32;
-            let sy = ((dy as f32 + 0.5) / scale).floor() as u32;
-            if sx >= logo.width || sy >= logo.height {
-                continue;
-            }
-            let si = ((sy * logo.width + sx) * 4) as usize;
-            blend_rgba(
-                image,
-                dest_x + dx,
-                dest_y + dy,
-                [
-                    logo.data[si],
-                    logo.data[si + 1],
-                    logo.data[si + 2],
-                    logo.data[si + 3],
-                ],
-            );
-        }
-    }
-    dest_w
-}
-
 fn draw_header(image: &mut RgbImage, header: &HeaderLayout, pad: u32, content_w: u32) {
     let (brand_box, stats_boxes) = header.element_boxes(pad, content_w);
-    let logo = sheet_logo();
     let logo_y = brand_box.y + brand_box.h.saturating_sub(header.logo_h) / 2;
-    let drawn_logo_w = blit_logo(image, logo, brand_box.x, logo_y, header.logo_h);
+    let drawn_logo_w = draw_xhs_badge(image, brand_box.x, logo_y, header.scale);
     debug_assert_eq!(drawn_logo_w, header.logo_w);
     let brand_text_y = brand_box.y + brand_box.h.saturating_sub(header.text_row_h) / 2;
     draw_header_text(
@@ -1084,21 +1123,6 @@ fn draw_header(image: &mut RgbImage, header: &HeaderLayout, pad: u32, content_w:
     }
 }
 
-fn blend_rgba(image: &mut RgbImage, x: u32, y: u32, src: [u8; 4]) {
-    if x >= image.width() || y >= image.height() {
-        return;
-    }
-    let a = f32::from(src[3]) / 255.0;
-    if a <= 0.0 {
-        return;
-    }
-    let inv = 1.0 - a;
-    let pixel = image.get_pixel_mut(x, y);
-    for (i, src_c) in src.iter().take(3).enumerate() {
-        pixel.0[i] = (f32::from(*src_c) * a + f32::from(pixel.0[i]) * inv).round() as u8;
-    }
-}
-
 fn fill_rect(image: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, rgb: [u8; 3]) {
     let x1 = x1.min(image.width());
     let y1 = y1.min(image.height());
@@ -1120,6 +1144,10 @@ mod tests {
 
     fn sheet_plan(c: &Canvas) -> SheetPlan {
         plan_sheet(&c.frame(), &counts(&c.frame()))
+    }
+
+    fn mard_extents() -> PackCodeExtents {
+        PackCodeExtents::from_pack(palette::mard_221())
     }
 
     /// Cell edge, page pad and grid origin of the sheet for this canvas.
@@ -1381,37 +1409,105 @@ mod tests {
 
     #[test]
     fn three_char_codes_stack_on_small_cells_and_stay_horizontal_on_large_cells() {
-        // Full-size 32×32 sheet (cell = 32): 3-char code stays single-line at 2×
-        // with at least 3 px horizontal margin per side (`Tiny3x5 × 2`: M28 = 26 px).
+        let extents = mard_extents();
+        // Compact sheets (`<= 44×44` with a single legend row) grow up to
+        // `cell = 40` and render 3-char codes in `Regular5x7 @ 2×` (14 px tall,
+        // matching 2-char codes).
+        let c32 = Canvas::new(32, 32, palette::mard_221()).unwrap();
+        assert_eq!(sheet_plan(&c32).cell, 40);
+        for cell in 38..=40 {
+            assert_eq!(
+                fit_code_layout("M15", cell, &extents),
+                Some(CodeLayout::Single {
+                    face: PixelFace::Regular5x7,
+                    scale: 2,
+                }),
+                "cell={cell}"
+            );
+        }
+        // 52×52 sheet with one legend row grows to `cell = 34` (<= 2048 px);
+        // `cell = 32..=37` renders all `mard-221` 3-char codes horizontally in
+        // `Medium4x6 @ 2×` (12 px tall, max width 28 px, >= 2 px margin/side).
+        let c52 = Canvas::new(52, 52, palette::mard_221()).unwrap();
+        let plan52 = sheet_plan(&c52);
+        assert_eq!(plan52.cell, 34);
+        assert!(plan52.layout.sheet_w <= MAX_SHEET_SIDE);
+        assert!(plan52.layout.sheet_h <= MAX_SHEET_SIDE);
+        for cell in 32..=37 {
+            assert_eq!(
+                fit_code_layout("M15", cell, &extents),
+                Some(CodeLayout::Single {
+                    face: PixelFace::Medium4x6,
+                    scale: 2,
+                }),
+                "cell={cell}"
+            );
+        }
+        // Every real 3-char code in `mard-221` keeps >= 2 px horizontal margin
+        // per side at the tightest cell of each horizontal 2× tier.
+        for color in palette::mard_221()
+            .colors()
+            .iter()
+            .filter(|c| c.code.len() == 3)
+        {
+            assert!(
+                PixelFace::Medium4x6.measure(color.code, 2).unwrap() <= 32 - 4,
+                "{} overflowed cell=32 Medium4x6@2x",
+                color.code
+            );
+            assert!(
+                PixelFace::Regular5x7.measure(color.code, 2).unwrap() <= 38 - 4,
+                "{} overflowed cell=38 Regular5x7@2x",
+                color.code
+            );
+        }
+        // A hypothetical code wider than any real `mard-221` 3-char code still
+        // refuses to overflow `cell = 32` horizontally and falls back to stack.
         assert_eq!(
-            fit_code_layout("M15", 32),
-            Some(CodeLayout::Single {
-                face: PixelFace::Tiny3x5,
-                scale: 2,
-            })
-        );
-        // Medium/small cells (incl. 64×64 at cell=28 down to 128×128): stack `M` over `15`.
-        assert_eq!(
-            fit_code_layout("M15", 28),
+            fit_code_layout("M28", 32, &extents),
             Some(CodeLayout::Stacked {
-                face: PixelFace::Tiny3x5,
+                face: PixelFace::Medium4x6,
                 scale: 2,
                 row_gap: 2,
             })
         );
-        for cell in [11, 12, 13, 15, 16, 20, 24, 27, 28, 30, 31] {
+        // Medium/small cells (`cell < 32`): stack `M` over `15` while keeping
+        // inter-cell vertical gap strictly greater than `row_gap`.
+        for cell in 29..=31 {
+            assert_eq!(
+                fit_code_layout("M15", cell, &extents),
+                Some(CodeLayout::Stacked {
+                    face: PixelFace::Medium4x6,
+                    scale: 2,
+                    row_gap: 2,
+                }),
+                "cell={cell}"
+            );
+        }
+        for cell in 25..=28 {
+            assert_eq!(
+                fit_code_layout("M15", cell, &extents),
+                Some(CodeLayout::Stacked {
+                    face: PixelFace::Tiny3x5,
+                    scale: 2,
+                    row_gap: 2,
+                }),
+                "cell={cell}"
+            );
+        }
+        for cell in [11, 12, 13, 15, 16, 20, 24, 25, 27, 28, 29, 30, 31] {
             assert!(
                 matches!(
-                    fit_code_layout("M15", cell),
+                    fit_code_layout("M15", cell, &extents),
                     Some(CodeLayout::Stacked { .. })
                 ),
                 "expected stacked M15 at cell={cell}, got {:?}",
-                fit_code_layout("M15", cell)
+                fit_code_layout("M15", cell, &extents)
             );
         }
         // 2-char codes stay single-line.
         assert!(matches!(
-            fit_code_layout("H2", 13),
+            fit_code_layout("H2", 13, &extents),
             Some(CodeLayout::Single { .. })
         ));
         // On a 128×128 sheet with `M15`, both top (`M`) and bottom (`15`) halves carry solid ink.
@@ -1457,8 +1553,9 @@ mod tests {
 
     #[test]
     fn sheet_stays_within_xhs_cap_and_codes_fit_cells() {
-        assert!(fit_code_layout("A12", 20).is_some());
-        assert_eq!(fit_code_layout("A12", 2), None);
+        let extents = mard_extents();
+        assert!(fit_code_layout("A12", 20, &extents).is_some());
+        assert_eq!(fit_code_layout("A12", 2, &extents), None);
 
         // Typical XHS grid: 104×104 with a legend.
         let mut c = Canvas::new(104, 104, palette::mard_221()).unwrap();
@@ -1943,10 +2040,11 @@ mod tests {
         assert!(face.measure("128", scale).unwrap() <= 10);
         assert!(face.height() * scale <= 10);
         // Smaller than 10px: skipped cleanly instead of overflowing.
+        let extents = mard_extents();
         assert_eq!(fit_index_layout(128, 9), None);
         assert_eq!(fit_index_layout(128, 4), None);
-        assert_eq!(fit_code_layout("A12", 4), None);
-        assert_eq!(fit_code_layout("M15", 8), None);
+        assert_eq!(fit_code_layout("A12", 4, &extents), None);
+        assert_eq!(fit_code_layout("M15", 8, &extents), None);
     }
 
     #[test]
@@ -1976,5 +2074,67 @@ mod tests {
                 "index {gx} changed vertical span/scale vs index 1"
             );
         }
+    }
+
+    #[test]
+    fn encoded_sheets_use_lossless_indexed_png_and_binary_xhs_badge() {
+        // Low-color sheet: 5 fixed sheet colors (white, blue index, ink brown,
+        // black major line, XHS red) + 3 bead colors = 8 <= 16 -> 4-bit PNG-4.
+        let mut small = Canvas::new_empty(16, 16, palette::mard_221()).unwrap();
+        small
+            .paint(
+                &[
+                    PixelUpdate {
+                        x: 0,
+                        y: 0,
+                        color: "B23".into(),
+                    },
+                    PixelUpdate {
+                        x: 1,
+                        y: 0,
+                        color: "M15".into(),
+                    },
+                    PixelUpdate {
+                        x: 2,
+                        y: 0,
+                        color: "G20".into(),
+                    },
+                ],
+                BrushSize::One,
+            )
+            .unwrap();
+        let small_png = encode_png(&small.frame()).unwrap();
+        assert_eq!((small_png[24], small_png[25]), (4, 3), "expected PNG-4");
+
+        // Header badge uses strictly XHS_RED_RGB and pure white (no AA fringe).
+        let plan = sheet_plan(&small);
+        let (brand_box, _) = plan
+            .layout
+            .header
+            .element_boxes(plan.layout.pad, plan.layout.content_w);
+        let im = image::load_from_memory(&small_png).unwrap().to_rgb8();
+        let mut red_count = 0usize;
+        let mut white_inside = 0usize;
+        for y in brand_box.y..brand_box.y + plan.layout.header.logo_h {
+            for x in brand_box.x..brand_box.x + plan.layout.header.logo_w {
+                let p = im.get_pixel(x, y).0;
+                assert!(
+                    p == pixel_font::XHS_RED_RGB || p == PAGE_RGB,
+                    "anti-aliased fringe pixel {p:?} inside XHS badge at ({x}, {y})"
+                );
+                if p == pixel_font::XHS_RED_RGB {
+                    red_count += 1;
+                } else {
+                    white_inside += 1;
+                }
+            }
+        }
+        assert!(red_count > 0 && white_inside > 0);
+
+        // Even a full 221-color sheet stays <= 256 unique colors -> lossless PNG-8.
+        let mode = palette::mard_221();
+        let full = canvas_cycling(16, 16, mode.colors().len());
+        let full_png = encode_png(&full.frame()).unwrap();
+        assert_eq!((full_png[24], full_png[25]), (8, 3), "expected PNG-8");
     }
 }

@@ -14,9 +14,9 @@ upstream chart, names, or artwork are covered by this repository's MIT license.
 ## Pattern sheet font and mark
 
 The compact ASCII pixel bitmap tables (`Tiny3x5`, `Medium4x6`, and `Regular5x7`
-in `src/pixel_font.rs`) used for bead codes, ring index numbers, legend
-swatches, and `inspect_canvas` coordinate labels are original to PixelDraw and
-covered by this repository's MIT license.
+in `src/pixel_font.rs`) and the 2-color pixel header badge bitmap
+(`draw_xhs_badge` in `src/pixel_font.rs`) are original to PixelDraw and covered
+by this repository's MIT license.
 
 The 12 px header bitmap subset in `src/pixel_font.rs` (the Chinese phrases,
 `×`, `/`, digits, and `MARD` label on pattern sheets) is extracted from
@@ -28,9 +28,11 @@ now removed) and remains licensed under the **SIL Open Font License 1.1**
 (no Reserved Font Name); the full license text is included in
 `assets/FUSION_PIXEL_OFL.txt`.
 
-`assets/xiaohongshu-logo.png` is the Xiaohongshu mark shown beside 豆图工坊 on
-pattern sheets, copied from the same local project. It is a third-party
-trademark and is not covered by this repository's MIT license.
+The `[小红书]` header badge rendered beside 豆图工坊 on pattern sheets uses a
+built-in 2-color (`#FF2442` / `#FFFFFF`) pixel-font bitmap (replacing the
+earlier raster `assets/xiaohongshu-logo.png`, now removed). The "小红书"
+name and mark remain a third-party trademark and are not covered by this
+repository's MIT license.
 
 ## Dependencies and images
 
@@ -51,6 +53,10 @@ The data-export work of 0.3.0 introduces three crates worth naming explicitly:
 - **serde_json** (1.0.x), promoted from a dev-dependency in 0.3.0, serializes
   the session log and manifest JSON. Copyright (c) 2017 Serde Contributors,
   dual-licensed under **MIT OR Apache-2.0**.
+- **png** (0.18.x), already present transitively via `image`, writes lossless
+  1/2/4/8-bit indexed PNGs (`PLTE` / trimmed `tRNS`, `Compression::High`,
+  `Filter::Up`) with automatic 24/32-bit fallback. Dual-licensed under
+  **MIT OR Apache-2.0**.
 
 Selected existing output images are included in docs/images at the maintainer's
 request for README galleries. Their original paths and export dimensions are

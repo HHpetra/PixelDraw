@@ -1,13 +1,218 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use image::{RgbImage, RgbaImage};
 use tempfile::NamedTempFile;
 
 pub(crate) use crate::schema::ExportOutput;
 
 const MAX_SAVE_SUFFIX: usize = 100;
+
+/// Smallest PNG-legal indexed bit depth that can address `color_count` entries
+/// (`1..=256`).
+fn indexed_bit_depth(color_count: usize) -> png::BitDepth {
+    match color_count {
+        0..=2 => png::BitDepth::One,
+        3..=4 => png::BitDepth::Two,
+        5..=16 => png::BitDepth::Four,
+        _ => png::BitDepth::Eight,
+    }
+}
+
+/// Pack row-major palette indices into byte-aligned PNG scanlines (MSB-first,
+/// trailing bits zero-padded on each row).
+fn pack_indexed_rows(
+    indices: &[u8],
+    width: usize,
+    height: usize,
+    depth: png::BitDepth,
+) -> Cow<'_, [u8]> {
+    let bpp = depth as usize;
+    if bpp == 8 {
+        return Cow::Borrowed(indices);
+    }
+    let px_per_byte = 8 / bpp;
+    let row_bytes = width.div_ceil(px_per_byte);
+    let mut out = vec![0u8; row_bytes * height];
+    for y in 0..height {
+        let src_row = &indices[y * width..(y + 1) * width];
+        let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        for (x, &idx) in src_row.iter().enumerate() {
+            let shift = 8 - bpp - (x % px_per_byte) * bpp;
+            dst_row[x / px_per_byte] |= idx << shift;
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn write_png(
+    width: u32,
+    height: u32,
+    color: png::ColorType,
+    depth: png::BitDepth,
+    palette: Option<&[u8]>,
+    trns: Option<&[u8]>,
+    data: &[u8],
+) -> Result<Vec<u8>, png::EncodingError> {
+    let mut buf = Vec::new();
+    let mut encoder = png::Encoder::new(&mut buf, width, height);
+    encoder.set_color(color);
+    encoder.set_depth(depth);
+    // `set_compression` also resets the row filter, so `set_filter(Filter::Up)`
+    // must follow it. Bead sheets and nearest-neighbor pixel art repeat many
+    // consecutive scanlines verbatim, so `Up` turns those runs into zero bytes.
+    encoder.set_compression(png::Compression::High);
+    encoder.set_filter(png::Filter::Up);
+    if let Some(plte) = palette {
+        encoder.set_palette(plte);
+    }
+    if let Some(alpha) = trns {
+        encoder.set_trns(alpha);
+    }
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(data)?;
+    writer.finish()?;
+    Ok(buf)
+}
+
+/// Losslessly encode an `RgbImage` as a compact PNG.
+///
+/// Uses an indexed palette (`PLTE`) at the smallest PNG-legal bit depth
+/// (1 / 2 / 4 / 8-bit) whenever the image has at most 256 unique colors, and
+/// falls back transparently to 24-bit RGB8 otherwise. Output is deterministic
+/// because palette entries keep first-seen scan order.
+pub(crate) fn encode_rgb_png(image: &RgbImage) -> Result<Vec<u8>, png::EncodingError> {
+    let (w, h) = image.dimensions();
+    let raw = image.as_raw();
+    let px_count = (w as usize) * (h as usize);
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut lookup: HashMap<[u8; 3], u8> = HashMap::new();
+    let mut indices = Vec::with_capacity(px_count);
+    let mut overflow = false;
+    for &rgb in raw.as_chunks::<3>().0 {
+        if let Some(&idx) = lookup.get(&rgb) {
+            indices.push(idx);
+        } else if palette.len() < 256 {
+            let idx = palette.len() as u8;
+            palette.push(rgb);
+            lookup.insert(rgb, idx);
+            indices.push(idx);
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if overflow {
+        return write_png(
+            w,
+            h,
+            png::ColorType::Rgb,
+            png::BitDepth::Eight,
+            None,
+            None,
+            raw,
+        );
+    }
+    if palette.is_empty() {
+        palette.push([0, 0, 0]);
+    }
+    let depth = indexed_bit_depth(palette.len());
+    let plte: Vec<u8> = palette.into_iter().flatten().collect();
+    let packed = pack_indexed_rows(&indices, w as usize, h as usize, depth);
+    write_png(
+        w,
+        h,
+        png::ColorType::Indexed,
+        depth,
+        Some(&plte),
+        None,
+        &packed,
+    )
+}
+
+/// Losslessly encode an `RgbaImage` as a compact PNG.
+///
+/// Uses an indexed palette (`PLTE`, plus a minimal trimmed `tRNS` chunk only
+/// when non-opaque pixels are present) at 1 / 2 / 4 / 8-bit whenever the image
+/// has at most 256 unique RGBA entries, falling back to 32-bit RGBA8 otherwise.
+pub(crate) fn encode_rgba_png(image: &RgbaImage) -> Result<Vec<u8>, png::EncodingError> {
+    let (w, h) = image.dimensions();
+    let raw = image.as_raw();
+    let px_count = (w as usize) * (h as usize);
+    let mut palette: Vec<[u8; 4]> = Vec::new();
+    let mut lookup: HashMap<[u8; 4], u8> = HashMap::new();
+    let mut indices = Vec::with_capacity(px_count);
+    let mut overflow = false;
+    for &rgba in raw.as_chunks::<4>().0 {
+        if let Some(&idx) = lookup.get(&rgba) {
+            indices.push(idx);
+        } else if palette.len() < 256 {
+            let idx = palette.len() as u8;
+            palette.push(rgba);
+            lookup.insert(rgba, idx);
+            indices.push(idx);
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if overflow {
+        return write_png(
+            w,
+            h,
+            png::ColorType::Rgba,
+            png::BitDepth::Eight,
+            None,
+            None,
+            raw,
+        );
+    }
+    if palette.is_empty() {
+        palette.push([0, 0, 0, 255]);
+    }
+    // Move translucent entries to the front so trailing opaque `0xFF` bytes can
+    // be omitted from `tRNS` (for empty-cell pixel art, `tRNS` is a single 0).
+    let has_alpha = palette.iter().any(|c| c[3] < 255);
+    let (ordered_palette, trns) = if has_alpha {
+        let mut order: Vec<usize> = (0..palette.len())
+            .filter(|&i| palette[i][3] < 255)
+            .collect();
+        let non_opaque = order.len();
+        order.extend((0..palette.len()).filter(|&i| palette[i][3] == 255));
+        let mut remap = [0u8; 256];
+        let mut sorted = Vec::with_capacity(palette.len());
+        for (new_idx, old_idx) in order.into_iter().enumerate() {
+            remap[old_idx] = new_idx as u8;
+            sorted.push(palette[old_idx]);
+        }
+        for slot in &mut indices {
+            *slot = remap[usize::from(*slot)];
+        }
+        let alpha: Vec<u8> = sorted[..non_opaque].iter().map(|c| c[3]).collect();
+        (sorted, Some(alpha))
+    } else {
+        (palette, None)
+    };
+    let depth = indexed_bit_depth(ordered_palette.len());
+    let plte: Vec<u8> = ordered_palette
+        .into_iter()
+        .flat_map(|[r, g, b, _]| [r, g, b])
+        .collect();
+    let packed = pack_indexed_rows(&indices, w as usize, h as usize, depth);
+    write_png(
+        w,
+        h,
+        png::ColorType::Indexed,
+        depth,
+        Some(&plte),
+        trns.as_deref(),
+        &packed,
+    )
+}
 
 /// Static name rules every save target must pass — the user's `filename` and
 /// every derived file name of a set: ASCII letters / digits / `.` / `_` / `-`
@@ -576,6 +781,105 @@ mod tests {
         assert!(
             err.contains(".bfp") && err.contains(".bflog.jsonl.zst"),
             "{err}"
+        );
+    }
+
+    fn png_ihdr(bytes: &[u8]) -> (u8, u8) {
+        // IHDR: bytes 24 = bit depth, 25 = color type (2=RGB, 3=Indexed, 6=RGBA).
+        (bytes[24], bytes[25])
+    }
+
+    #[test]
+    fn encode_rgb_png_picks_minimal_indexed_depth_and_falls_back_losslessly() {
+        for (color_count, expected_depth, expected_color_type) in [
+            (1usize, 1u8, 3u8),
+            (2, 1, 3),
+            (3, 2, 3),
+            (4, 2, 3),
+            (5, 4, 3),
+            (16, 4, 3),
+            (17, 8, 3),
+            (256, 8, 3),
+            (257, 8, 2),
+        ] {
+            // Prime width exercises non-byte-aligned row padding for 1/2/4-bit depths.
+            let w = 13u32;
+            let h = (color_count as u32).div_ceil(w).max(2);
+            let src = RgbImage::from_fn(w, h, |x, y| {
+                let i = ((y * w + x) as usize) % color_count;
+                image::Rgb([(i & 0xFF) as u8, ((i >> 8) * 97) as u8, (i * 31) as u8])
+            });
+            let encoded = encode_rgb_png(&src).unwrap();
+            assert_eq!(
+                png_ihdr(&encoded),
+                (expected_depth, expected_color_type),
+                "color_count={color_count}"
+            );
+            assert_eq!(
+                encode_rgb_png(&src).unwrap(),
+                encoded,
+                "deterministic bytes"
+            );
+            let decoded = image::load_from_memory(&encoded).unwrap().to_rgb8();
+            assert_eq!(decoded.as_raw(), src.as_raw(), "lossless {color_count}");
+        }
+    }
+
+    #[test]
+    fn encode_rgba_png_trims_trns_and_falls_back_above_256() {
+        let opaque = RgbaImage::from_fn(7, 3, |x, _| image::Rgba([(x * 30) as u8, 100, 200, 255]));
+        let opaque_png = encode_rgba_png(&opaque).unwrap();
+        assert_eq!(png_ihdr(&opaque_png), (4, 3));
+        assert!(
+            !opaque_png.windows(4).any(|w| w == b"tRNS"),
+            "fully opaque indexed PNG omits tRNS"
+        );
+        assert_eq!(
+            image::load_from_memory(&opaque_png)
+                .unwrap()
+                .to_rgba8()
+                .as_raw(),
+            opaque.as_raw()
+        );
+
+        let translucent = RgbaImage::from_fn(5, 3, |x, y| {
+            if (x + y) % 2 == 0 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([0xFC, 0x3D, 0x46, 255])
+            }
+        });
+        let trans_png = encode_rgba_png(&translucent).unwrap();
+        assert_eq!(png_ihdr(&trans_png), (1, 3));
+        let trns_pos = trans_png
+            .windows(4)
+            .position(|w| w == b"tRNS")
+            .expect("tRNS chunk present");
+        let trns_len = u32::from_be_bytes(trans_png[trns_pos - 4..trns_pos].try_into().unwrap());
+        assert_eq!(
+            trns_len, 1,
+            "trailing opaque entries trimmed from tRNS chunk"
+        );
+        assert_eq!(
+            image::load_from_memory(&trans_png)
+                .unwrap()
+                .to_rgba8()
+                .as_raw(),
+            translucent.as_raw()
+        );
+
+        let wide = RgbaImage::from_fn(17, 16, |x, y| {
+            let i = y * 17 + x;
+            image::Rgba([(i & 0xFF) as u8, (i >> 8) as u8, 50, 255])
+        });
+        let wide_png = encode_rgba_png(&wide).unwrap();
+        assert_eq!(png_ihdr(&wide_png), (8, 6));
+        assert_eq!(
+            image::load_from_memory(&wide_png)
+                .unwrap()
+                .to_rgba8()
+                .as_raw(),
+            wide.as_raw()
         );
     }
 }
