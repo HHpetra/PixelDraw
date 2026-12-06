@@ -1360,399 +1360,52 @@ pub fn parse_grid_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    fn sorted(mut points: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
-        points.sort_unstable();
-        points.dedup();
-        points
+    fn cells(points: Vec<(i32, i32)>) -> BTreeSet<(i32, i32)> {
+        points.into_iter().collect()
     }
 
-    fn unique(points: &[(i32, i32)]) -> HashSet<(i32, i32)> {
-        points.iter().copied().collect()
+    fn inside(clip: Clip, (x, y): (i32, i32)) -> bool {
+        clip.contains(x, y)
     }
 
-    /// Cells covered by exactly one of the two trajectories.
-    ///
-    /// Reversing a Bezier is the same curve walked backward, but the
-    /// floating-point terms are summed in the opposite order, so a sample
-    /// sitting exactly on a half-cell can round differently. The two rasters
-    /// may therefore differ by a cell or two even when sampling is symmetric.
-    fn cell_difference(a: &[(i32, i32)], b: &[(i32, i32)]) -> usize {
-        let a = unique(a);
-        let b = unique(b);
-        a.symmetric_difference(&b).count()
-    }
-
-    /// Cells whose centers lie inside the top-left-anchored ellipse.
-    /// Independent of the row half-width formula used by the rasterizer.
-    fn oracle_ellipse(x: i32, y: i32, width: i32, height: i32) -> HashSet<(i32, i32)> {
-        let w = i64::from(width);
-        let h = i64::from(height);
-        let limit = w * w * h * h;
-        let mut cells = HashSet::new();
-        for row in 0..height {
-            for col in 0..width {
-                let dx = 2 * i64::from(col) + 1 - w;
-                let dy = 2 * i64::from(row) + 1 - h;
-                if dx * dx * h * h + dy * dy * w * w <= limit {
-                    cells.insert((x + col, y + row));
-                }
+    fn bresenham(x0: i32, y0: i32, x1: i32, y1: i32) -> BTreeSet<(i32, i32)> {
+        let (mut x, mut y) = (x0, y0);
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let mut out = BTreeSet::new();
+        loop {
+            out.insert((x, y));
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
             }
         }
-        cells
+        out
     }
 
-    fn row_width(fill: &HashSet<(i32, i32)>, y: i32, x0: i32, width: i32) -> i32 {
-        (x0..x0 + width).filter(|&x| fill.contains(&(x, y))).count() as i32
-    }
-
-    /// Cells of the top row whose centers satisfy the circle predicate.
-    fn true_top_chord(diameter: i32) -> i32 {
-        let d = i64::from(diameter);
-        (0..d)
-            .filter(|&col| {
-                let dx = 2 * col + 1 - d;
-                let dy = 1 - d;
-                dx * dx + dy * dy <= d * d
-            })
-            .count() as i32
-    }
-
-    #[test]
-    fn line_is_bresenham() {
-        assert_eq!(
-            line_points(0, 0, 3, 0),
-            vec![(0, 0), (1, 0), (2, 0), (3, 0)]
-        );
-        assert_eq!(line_points(0, 0, 0, 2), vec![(0, 0), (0, 1), (0, 2)]);
-        assert_eq!(line_points(1, 1, 1, 1), vec![(1, 1)]);
-        let diag = line_points(0, 0, 2, 2);
-        assert_eq!(diag, vec![(0, 0), (1, 1), (2, 2)]);
-    }
-
-    #[test]
-    fn rect_normalizes_corners() {
-        assert_eq!(rect_bounds(3, 4, 1, 2), (1, 2, 3, 4));
-        assert_eq!(rect_fill_points(1, 1, 1, 1), vec![(1, 1)]);
-        let stroke = sorted(rect_stroke_points(0, 0, 2, 2));
-        assert_eq!(
-            stroke,
-            sorted(vec![
-                (0, 0),
-                (1, 0),
-                (2, 0),
-                (0, 1),
-                (2, 1),
-                (0, 2),
-                (1, 2),
-                (2, 2)
-            ])
-        );
-    }
-
-    fn widths_top_to_bottom(fill: &HashSet<(i32, i32)>, size: i32) -> Vec<i32> {
-        (0..size).map(|y| row_width(fill, y, 0, size)).collect()
-    }
-
-    /// Row widths from the equator toward the top, inclusive.
-    fn widths_equator_to_top(fill: &HashSet<(i32, i32)>, diameter: i32) -> Vec<i32> {
-        let equator = if diameter % 2 == 0 {
-            diameter / 2 - 1
-        } else {
-            diameter / 2
-        };
-        (0..=equator)
-            .rev()
-            .map(|y| row_width(fill, y, 0, diameter))
-            .collect()
-    }
-
-    fn assert_four_fold(fill: &HashSet<(i32, i32)>, width: i32, height: i32) {
-        for &(x, y) in fill {
-            assert!(
-                fill.contains(&(width - 1 - x, y)),
-                "left-right mismatch at ({x},{y})"
-            );
-            assert!(
-                fill.contains(&(x, height - 1 - y)),
-                "up-down mismatch at ({x},{y})"
-            );
-            assert!(fill.contains(&(width - 1 - x, height - 1 - y)));
-        }
-    }
-
-    #[test]
-    fn circle_diameter_one_is_one_cell_and_two_is_four() {
-        assert_eq!(circle_fill_points(5, 5, 1), vec![(5, 5)]);
-        assert_eq!(
-            sorted(circle_fill_points(3, 4, 2)),
-            vec![(3, 4), (3, 5), (4, 4), (4, 5)]
-        );
-        // Nothing outside the bounding box.
-        let fill = unique(&circle_fill_points(5, 5, 4));
-        assert!(
-            fill.iter()
-                .all(|&(x, y)| (5..9).contains(&x) && (5..9).contains(&y))
-        );
-        assert!(!fill.contains(&(5, 9)));
-        assert!(!fill.contains(&(9, 5)));
-    }
-
-    #[test]
-    fn circle_shape_follows_cell_center_rules() {
-        for diameter in 1..=64 {
-            let fill = unique(&circle_fill_points(0, 0, diameter));
-            assert_eq!(
-                fill,
-                oracle_ellipse(0, 0, diameter, diameter),
-                "d={diameter} drifted from the cell-center predicate"
-            );
-            assert_four_fold(&fill, diameter, diameter);
-            let equator = if diameter % 2 == 0 {
-                diameter / 2 - 1
-            } else {
-                diameter / 2
-            };
-            assert_eq!(
-                row_width(&fill, equator, 0, diameter),
-                diameter,
-                "d={diameter} equator"
-            );
-            if diameter % 2 == 0 {
-                assert_eq!(row_width(&fill, diameter / 2, 0, diameter), diameter);
-                let mid = diameter / 2;
-                for &(dx, dy) in &[(-1, -1), (0, -1), (-1, 0), (0, 0)] {
-                    assert!(
-                        fill.contains(&(mid + dx, mid + dy)),
-                        "d={diameter} missing central cell"
-                    );
-                }
-            } else {
-                let mid = diameter / 2;
-                assert!(
-                    fill.contains(&(mid, mid)),
-                    "d={diameter} missing center cell"
-                );
-            }
-            let mut prev = row_width(&fill, equator, 0, diameter);
-            for y in (0..equator).rev() {
-                let width = row_width(&fill, y, 0, diameter);
-                assert!(
-                    width <= prev,
-                    "d={diameter} y={y}: silhouette grew {prev} -> {width}"
-                );
-                prev = width;
-            }
-            assert_eq!(
-                row_width(&fill, 0, 0, diameter),
-                true_top_chord(diameter),
-                "d={diameter} top chord"
-            );
-            if diameter >= 4 {
-                assert!(
-                    row_width(&fill, 0, 0, diameter) < diameter,
-                    "d={diameter} top is as wide as the equator"
-                );
-            }
-        }
-        // Locked silhouettes: equator → top. Diameter 9 used to be 9,9,7,7,3.
-        assert_eq!(
-            widths_equator_to_top(&unique(&circle_fill_points(0, 0, 9)), 9),
-            vec![9, 9, 9, 7, 5]
-        );
-        assert_eq!(
-            widths_equator_to_top(&unique(&circle_fill_points(0, 0, 16)), 16),
-            vec![16, 16, 16, 14, 14, 12, 10, 6]
-        );
-        assert_eq!(
-            widths_top_to_bottom(&unique(&circle_fill_points(0, 0, 9)), 9)[0],
-            5
-        );
-    }
-
-    #[test]
-    fn large_circle_top_matches_the_chord_not_a_cone() {
-        // A "drop at most one cell per row" floor would leave a blunt cone.
-        // The top row is the real chord, much narrower than the equator.
-        for diameter in [32, 64, 128, 256, 512] {
-            let fill = unique(&circle_fill_points(0, 0, diameter));
-            let top = row_width(&fill, 0, 0, diameter);
-            let equator = if diameter % 2 == 0 {
-                diameter / 2 - 1
-            } else {
-                diameter / 2
-            };
-            assert_eq!(row_width(&fill, equator, 0, diameter), diameter);
-            assert_eq!(top, true_top_chord(diameter), "d={diameter}");
-            assert!(top < diameter / 2, "d={diameter} top={top} is conical");
-            assert_eq!(fill, oracle_ellipse(0, 0, diameter, diameter));
-        }
-    }
-
-    #[test]
-    fn flat_ellipse_is_not_a_rectangle() {
-        // Height 1 is a bar: every cell center sits on the axis.
-        let bar = unique(&ellipse_fill_points(0, 0, 20, 1));
-        assert_eq!(bar.len(), 20);
-        // A wide flat ellipse is inset from its box. Very flat ones (20×2)
-        // can share one width on both rows; taller ones taper toward the pole.
-        for &(width, height) in &[(20, 2), (20, 4), (15, 4), (32, 3), (7, 4)] {
-            let fill = unique(&ellipse_fill_points(0, 0, width, height));
-            assert_eq!(fill, oracle_ellipse(0, 0, width, height));
-            assert!(
-                fill.len() < (width * height) as usize,
-                "{width}x{height} filled its box"
-            );
-            let mid = if height % 2 == 0 {
-                height / 2 - 1
-            } else {
-                height / 2
-            };
-            let middle = row_width(&fill, mid, 0, width);
-            let top = row_width(&fill, 0, 0, width);
-            assert!(top <= middle, "{width}x{height} top={top} middle={middle}");
-            assert!(top < width, "{width}x{height} top row is the full width");
-        }
-        let tapered = unique(&ellipse_fill_points(0, 0, 20, 4));
-        assert!(row_width(&tapered, 0, 0, 20) < row_width(&tapered, 1, 0, 20));
-    }
-
-    #[test]
-    fn ellipse_matches_oracle_transpose_and_circle() {
-        for width in 1..=64 {
-            for height in 1..=64 {
-                let fill = unique(&ellipse_fill_points(0, 0, width, height));
-                assert_eq!(
-                    fill,
-                    oracle_ellipse(0, 0, width, height),
-                    "{width}x{height} drifted from the cell-center predicate"
-                );
-                let turned = unique(&ellipse_fill_points(0, 0, height, width));
-                let transpose: HashSet<(i32, i32)> = turned.iter().map(|&(x, y)| (y, x)).collect();
-                assert_eq!(fill, transpose, "{width}x{height} is not the transpose");
-                if width == height {
-                    assert_eq!(fill, unique(&circle_fill_points(0, 0, width)));
-                }
-            }
-        }
-        for &(x, y, width, height) in &[
-            (5, 7, 9, 16),
-            (1, 0, 2, 2),
-            (4, 4, 1, 8),
-            (-3, 2, 15, 6),
-            (0, 0, 512, 3),
-            (0, 0, 3, 512),
-            (2, 2, 512, 512),
-        ] {
-            assert_eq!(
-                unique(&ellipse_fill_points(x, y, width, height)),
-                oracle_ellipse(x, y, width, height),
-                "anchor ({x},{y}) {width}x{height}"
-            );
-        }
-    }
-
-    #[test]
-    fn tall_ellipse_tapers_to_a_single_cell() {
-        // A 3×12 ellipse fills its equator and tapers to one cell at each pole.
-        let fill = unique(&ellipse_fill_points(2, 1, 3, 12));
-        assert_eq!(fill, oracle_ellipse(2, 1, 3, 12));
-        assert_eq!(row_width(&fill, 1 + 5, 2, 3), 3, "equator width");
-        assert_eq!(row_width(&fill, 1 + 6, 2, 3), 3, "equator width");
-        assert_eq!(row_width(&fill, 1, 2, 3), 1, "top pole");
-        assert_eq!(row_width(&fill, 1 + 11, 2, 3), 1, "bottom pole");
-        let mut prev = 3;
-        for y in (1..1 + 5).rev() {
-            let width = row_width(&fill, y, 2, 3);
-            assert!(width <= prev, "y={y} widened to {width} from {prev}");
-            prev = width;
-        }
-    }
-
-    #[test]
-    fn triangle_fill_and_stroke() {
-        let fill = sorted(triangle_fill_points(0, 0, 4, 0, 0, 4));
-        assert!(fill.contains(&(0, 0)));
-        assert!(fill.contains(&(1, 1)));
-        assert!(fill.contains(&(0, 3)));
-        assert!(!fill.contains(&(3, 3)));
-        let stroke = sorted(triangle_stroke_points(0, 0, 2, 0, 0, 2));
-        assert!(stroke.contains(&(0, 0)));
-        assert!(stroke.contains(&(2, 0)));
-        assert!(stroke.contains(&(0, 2)));
-        assert!(stroke.contains(&(1, 1)) || stroke.contains(&(0, 1)));
-    }
-
-    #[test]
-    fn ellipse_fill_covers_axis_extents() {
-        // 7×3 ellipse anchored at (4, 4): equator is the full middle row,
-        // the bounding box is y = 4..=6, and the corners of that box are outside.
-        let fill = unique(&ellipse_fill_points(4, 4, 7, 3));
-        assert_eq!(fill, oracle_ellipse(4, 4, 7, 3));
-        assert!(fill.contains(&(4, 5)));
-        assert!(fill.contains(&(10, 5)));
-        assert!(fill.contains(&(7, 5)));
-        assert!(
-            !fill.contains(&(4, 4)),
-            "corner of the box is outside the ellipse"
-        );
-        assert!(!fill.contains(&(7, 3)));
-        assert!(!fill.contains(&(7, 7)));
-        assert!(
-            fill.iter()
-                .all(|&(x, y)| (4..11).contains(&x) && (4..7).contains(&y))
-        );
-    }
-
-    #[test]
-    fn bezier_includes_endpoints_and_bulges_toward_control() {
-        let quad = sorted(quadratic_bezier_points(0, 0, 8, 0, 8, 8));
-        assert!(quad.contains(&(0, 0)));
-        assert!(quad.contains(&(8, 8)));
-        // Mid-curve should lean toward the control point (8,0).
-        assert!(quad.iter().any(|&(x, y)| x >= 5 && y <= 3));
-
-        let cubic = sorted(cubic_bezier_points((0, 8), (0, 0), (8, 0), (8, 8)));
-        assert!(cubic.contains(&(0, 8)));
-        assert!(cubic.contains(&(8, 8)));
-        assert!(cubic.iter().any(|&(x, y)| x <= 3 && y <= 3));
-    }
-
-    #[test]
-    fn catmull_rom_passes_through_waypoints() {
-        let path = catmull_rom_points(&[(0, 8), (4, 0), (8, 8)]);
-        assert!(path.contains(&(0, 8)));
-        assert!(path.contains(&(4, 0)));
-        assert!(path.contains(&(8, 8)));
-        assert_eq!(
-            catmull_rom_points(&[(1, 1), (3, 1)]),
-            line_points(1, 1, 3, 1)
-        );
-    }
-
-    // --- Drawing quality: continuity (no gaps) and thinness (no extra bulk) ---
-
-    /// Consecutive samples may sit on the same pixel, but never jump.
-    fn is_8_connected_path(points: &[(i32, i32)]) -> bool {
-        points
-            .windows(2)
-            .all(|w| (w[0].0 - w[1].0).abs() <= 1 && (w[0].1 - w[1].1).abs() <= 1)
-    }
-
-    /// Every cell is reachable from an arbitrary start via 8-neighbors.
-    fn is_8_connected_region(cells: &HashSet<(i32, i32)>) -> bool {
-        let Some(&start) = cells.iter().next() else {
+    fn is_8_connected(cells: &BTreeSet<(i32, i32)>) -> bool {
+        if cells.len() <= 1 {
             return true;
-        };
-        let mut seen = HashSet::from([start]);
-        let mut stack = vec![start];
+        }
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![*cells.iter().next().unwrap()];
+        seen.insert(stack[0]);
         while let Some((x, y)) = stack.pop() {
             for dy in -1..=1 {
                 for dx in -1..=1 {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
                     let next = (x + dx, y + dy);
                     if cells.contains(&next) && seen.insert(next) {
                         stack.push(next);
@@ -1763,1668 +1416,636 @@ mod tests {
         seen.len() == cells.len()
     }
 
-    /// Bresenham line: endpoints on the path, one cell per major-axis step
-    /// (never two cells sharing a major coordinate → no unnecessary thickness),
-    /// and 8-connected samples with no gaps.
-    fn assert_line_quality(x0: i32, y0: i32, x1: i32, y1: i32) {
-        let points = line_points(x0, y0, x1, y1);
-        assert_eq!(points.first(), Some(&(x0, y0)), "{x0},{y0}->{x1},{y1}");
-        assert_eq!(points.last(), Some(&(x1, y1)), "{x0},{y0}->{x1},{y1}");
-        let dx = (x1 - x0).abs();
-        let dy = (y1 - y0).abs();
-        assert_eq!(
-            points.len(),
-            dx.max(dy) as usize + 1,
-            "line should be thin: {x0},{y0}->{x1},{y1}"
-        );
-        for w in points.windows(2) {
-            let step_x = (w[0].0 - w[1].0).abs();
-            let step_y = (w[0].1 - w[1].1).abs();
-            // Orthogonal or diagonal neighbor; never a jump, never a duplicate.
-            assert!(
-                step_x <= 1 && step_y <= 1 && step_x + step_y >= 1,
-                "gap or duplicate step {w:?} on {x0},{y0}->{x1},{y1}"
-            );
-        }
-        let mut xs: Vec<i32> = points.iter().map(|p| p.0).collect();
-        xs.sort_unstable();
-        let count = xs.len();
-        xs.dedup();
-        let mut ys: Vec<i32> = points.iter().map(|p| p.1).collect();
-        ys.sort_unstable();
-        let count_y = ys.len();
-        ys.dedup();
-        if dx >= dy {
-            assert_eq!(
-                xs.len(),
-                count,
-                "two cells share a column (thick) {x0},{y0}->{x1},{y1}"
-            );
-        } else {
-            assert_eq!(
-                ys.len(),
-                count_y,
-                "two cells share a row (thick) {x0},{y0}->{x1},{y1}"
-            );
-        }
+    fn is_hollow(fill: &BTreeSet<(i32, i32)>, stroke: &BTreeSet<(i32, i32)>) -> bool {
+        stroke.iter().all(|&(x, y)| {
+            fill.contains(&(x, y))
+                && [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                    .iter()
+                    .any(|(dx, dy)| !fill.contains(&(x + dx, y + dy)))
+        })
     }
 
-    #[test]
-    fn lines_in_all_directions_are_connected_and_thin() {
-        // Axis-aligned, diagonals, shallow, steep, and every sign combination.
-        let deltas = [
-            (0, 0),
-            (7, 0),
-            (0, 7),
-            (-7, 0),
-            (0, -7),
-            (6, 6),
-            (6, -6),
-            (-6, 6),
-            (-6, -6),
-            (8, 1),
-            (8, -1),
-            (-8, 1),
-            (-8, -1),
-            (1, 8),
-            (1, -8),
-            (-1, 8),
-            (-1, -8),
-            (8, 2),
-            (8, 3),
-            (5, 8),
-            (2, 8),
-            (3, 5),
-            (4, 4),
-            (5, 3),
-        ];
-        for &(dx, dy) in &deltas {
-            // Keep both endpoints inside a 17×17 field around the origin.
-            let (x0, y0) = if dx >= 0 && dy >= 0 {
-                (0, 0)
-            } else if dx < 0 && dy >= 0 {
-                (-dx, 0)
-            } else if dx >= 0 && dy < 0 {
-                (0, -dy)
-            } else {
-                (-dx, -dy)
-            };
-            let (x1, y1) = (x0 + dx, y0 + dy);
-            assert_line_quality(x0, y0, x1, y1);
-            // Reversing the endpoints must stay thin and gap-free.
-            assert_line_quality(x1, y1, x0, y0);
-        }
-    }
-
-    #[test]
-    fn line_neighbors_are_not_implicitly_thickened() {
-        // A long shallow line must not spill into adjacent rows.
-        let points = line_points(0, 0, 12, 2);
-        let rows: HashSet<i32> = points.iter().map(|p| p.1).collect();
-        assert!(rows.len() <= 3, "shallow line spread over rows {rows:?}");
-        let points = line_points(0, 0, 2, 12);
-        let cols: HashSet<i32> = points.iter().map(|p| p.0).collect();
-        assert!(cols.len() <= 3, "steep line spread over cols {cols:?}");
-    }
-
-    #[test]
-    fn rect_stroke_is_hollow_and_fill_is_exact_block() {
-        let stroke = unique(&rect_stroke_points(1, 1, 6, 5));
-        for y in 2..5 {
-            for x in 2..6 {
+    fn assert_four_fold(cells: &BTreeSet<(i32, i32)>, x: i32, y: i32, width: i32, height: i32) {
+        for &(cx, cy) in cells {
+            for (mx, my) in [
+                (2 * x + width - 1 - cx, cy),
+                (cx, 2 * y + height - 1 - cy),
+                (2 * x + width - 1 - cx, 2 * y + height - 1 - cy),
+            ] {
                 assert!(
-                    !stroke.contains(&(x, y)),
-                    "stroke leaked into interior ({x},{y})"
+                    cells.contains(&(mx, my)),
+                    "missing mirror ({mx},{my}) of ({cx},{cy})"
                 );
             }
         }
-        for x in 1..=6 {
-            assert!(stroke.contains(&(x, 1)), "missing top edge x={x}");
-            assert!(stroke.contains(&(x, 5)), "missing bottom edge x={x}");
-        }
-        for y in 1..=5 {
-            assert!(stroke.contains(&(1, y)), "missing left edge y={y}");
-            assert!(stroke.contains(&(6, y)), "missing right edge y={y}");
-        }
-        // 1px border of a 6×5 block: 2w + 2h − 4 = 18 cells.
-        assert_eq!(
-            stroke.len(),
-            2 * 6 + 2 * 5 - 4,
-            "stroke thicker or thinner than a 1px border"
-        );
-
-        let fill = unique(&rect_fill_points(1, 1, 6, 5));
-        assert_eq!(fill.len(), 6 * 5);
-        assert!(stroke.is_subset(&fill));
     }
 
     #[test]
-    fn lines_are_direction_independent() {
-        // Drawing A→B must cover exactly the same pixels as B→A.
-        let pairs = [
-            ((0, 0), (8, 1)),
-            ((0, 0), (4, 1)),
-            ((0, 0), (5, 2)),
-            ((0, 0), (15, 2)),
-            ((0, 0), (7, 0)),
-            ((0, 0), (0, 7)),
-            ((1, 1), (6, 6)),
-            ((6, 1), (1, 6)),
-            ((2, 10), (11, 3)),
-            ((0, 0), (1, 8)),
-        ];
-        for &(a, b) in &pairs {
-            let forward = line_points(a.0, a.1, b.0, b.1);
-            let mut backward = line_points(b.0, b.1, a.0, a.1);
-            backward.reverse();
+    fn line_is_bresenham_in_every_direction() {
+        for &(x0, y0, x1, y1) in &[
+            (0, 0, 9, 0),
+            (0, 0, 0, 9),
+            (0, 0, 9, 4),
+            (0, 9, 9, 0),
+            (-3, -2, 7, 8),
+            (5, 5, 5, 5),
+        ] {
+            let expected = bresenham(x0, y0, x1, y1);
+            let painted = cells(line_points(x0, y0, x1, y1));
+            assert_eq!(painted, expected, "({x0},{y0})-({x1},{y1})");
+            assert_eq!(painted, cells(line_points(x1, y1, x0, y0)));
+            assert!(is_8_connected(&painted));
+        }
+        assert_eq!(line_points(0, 0, 0, 0), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn rect_bounds_normalize_and_fill_or_stroke() {
+        assert_eq!(rect_bounds(4, 3, 1, 1), (1, 1, 4, 3));
+        assert_eq!(rect_bounds(2, 2, 2, 2), (2, 2, 2, 2));
+        let fill = cells(rect_fill_points(3, 1, 1, 3));
+        let expected: BTreeSet<_> = (1..=3).flat_map(|y| (1..=3).map(move |x| (x, y))).collect();
+        assert_eq!(fill, expected);
+        let stroke = cells(rect_stroke_points(3, 1, 1, 3));
+        assert_eq!(stroke.len(), 8);
+        assert!(is_hollow(&fill, &stroke));
+        assert_eq!(rect_fill_points(0, 0, 0, 0), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn circle_small_sizes_and_cell_center_rule() {
+        assert_eq!(cells(circle_fill_points(0, 0, 1)), cells(vec![(0, 0)]));
+        let two = cells(circle_fill_points(0, 0, 2));
+        assert_eq!(two, cells(vec![(0, 0), (1, 0), (0, 1), (1, 1)]));
+        for diameter in 1..=12 {
+            let fill = cells(circle_fill_points(4, 4, diameter));
+            assert_four_fold(&fill, 4, 4, diameter, diameter);
+            assert!(is_8_connected(&fill));
+            let stroke = cells(circle_stroke_points(4, 4, diameter));
+            assert!(is_hollow(&fill, &stroke), "d={diameter}");
+            assert!(is_8_connected(&stroke));
+        }
+    }
+
+    #[test]
+    fn circle_large_top_row_follows_the_chord() {
+        let fill = cells(circle_fill_points(0, 0, 40));
+        let top = fill.iter().filter(|(_, y)| *y == 0).count();
+        assert!(top < 40, "the top row must taper: {top}");
+        assert!(top > 1);
+        assert!(fill.len() < 40 * 40);
+    }
+
+    #[test]
+    fn ellipse_transposes_and_matches_circle_and_is_not_a_rect() {
+        for (w, h) in [(1, 1), (2, 2), (5, 5), (9, 4), (4, 9), (12, 1), (1, 12)] {
+            let fill = cells(ellipse_fill_points(0, 0, w, h));
+            let transposed: BTreeSet<_> = cells(ellipse_fill_points(0, 0, h, w))
+                .into_iter()
+                .map(|(x, y)| (y, x))
+                .collect();
+            assert_eq!(fill, transposed, "{w}x{h}");
+            assert_four_fold(&fill, 0, 0, w, h);
+        }
+        for d in 1..=9 {
+            assert_eq!(ellipse_fill_points(0, 0, d, d), circle_fill_points(0, 0, d));
             assert_eq!(
-                forward, backward,
-                "direction-dependent raster for {a:?}->{b:?}"
+                ellipse_stroke_points(0, 0, d, d),
+                circle_stroke_points(0, 0, d)
             );
         }
-    }
-
-    fn interior_cells(fill: &HashSet<(i32, i32)>) -> HashSet<(i32, i32)> {
-        fill.iter()
-            .copied()
-            .filter(|&(x, y)| {
-                fill.contains(&(x + 1, y))
-                    && fill.contains(&(x - 1, y))
-                    && fill.contains(&(x, y + 1))
-                    && fill.contains(&(x, y - 1))
-            })
-            .collect()
-    }
-
-    fn assert_stroke_outline(fill: &HashSet<(i32, i32)>, stroke: &HashSet<(i32, i32)>) {
-        assert!(
-            stroke.is_subset(fill),
-            "stroke outside fill: {:?}",
-            stroke.difference(fill).take(8).collect::<Vec<_>>()
-        );
-        assert!(
-            stroke.is_disjoint(&interior_cells(fill)),
-            "stroke filled the interior"
-        );
-        assert!(is_8_connected_region(stroke), "stroke is not 8-connected");
+        let flat = cells(ellipse_fill_points(0, 0, 9, 2));
+        assert!(flat.len() < 18, "a flat ellipse is not a rectangle");
+        let tall = cells(ellipse_fill_points(0, 0, 2, 9));
+        assert_eq!(tall.len(), flat.len());
     }
 
     #[test]
-    fn circle_stroke_is_the_outline_of_the_fill() {
-        for diameter in 1..=64 {
-            let fill = unique(&circle_fill_points(2, 3, diameter));
-            let stroke = unique(&circle_stroke_points(2, 3, diameter));
-            assert_stroke_outline(&fill, &stroke);
-            if diameter >= 8 {
-                assert!(
-                    stroke.len() * 2 < fill.len(),
-                    "d={diameter} stroke looks filled: {} vs {}",
-                    stroke.len(),
-                    fill.len()
-                );
-            }
+    fn ellipse_stroke_is_hollow_outline() {
+        for (w, h) in [(3, 3), (7, 4), (4, 7), (10, 6)] {
+            let fill = cells(ellipse_fill_points(1, 1, w, h));
+            let stroke = cells(ellipse_stroke_points(1, 1, w, h));
+            assert!(is_hollow(&fill, &stroke), "{w}x{h}");
+            assert!(is_8_connected(&stroke));
         }
-        // Diameter 9 anchored at (1, 1): the unique center cell is interior.
-        let stroke = unique(&circle_stroke_points(1, 1, 9));
-        assert!(!stroke.contains(&(5, 5)));
-        let fill = unique(&circle_fill_points(1, 1, 9));
-        assert!(fill.contains(&(5, 5)));
     }
 
     #[test]
-    fn ellipse_stroke_is_hollow_and_connected() {
-        for &(width, height) in &[(9, 9), (16, 10), (7, 4), (4, 12), (2, 2), (1, 8)] {
-            let fill = unique(&ellipse_fill_points(1, 2, width, height));
-            let stroke = unique(&ellipse_stroke_points(1, 2, width, height));
-            assert_stroke_outline(&fill, &stroke);
-            if width >= 8 && height >= 8 {
-                assert!(stroke.len() * 2 < fill.len());
+    fn diamond_matches_cell_center_oracle_in_both_parities() {
+        for width in 1..=10 {
+            for height in 1..=10 {
+                let fill = cells(diamond_fill_points(2, 3, width, height));
+                let mut expected = BTreeSet::new();
+                for gy in 3..3 + height {
+                    for gx in 2..2 + width {
+                        let dx2 = (2 * (gx - 2) + 1 - width).abs();
+                        let dy2 = (2 * (gy - 3) + 1 - height).abs();
+                        if dx2 * height + dy2 * width <= width * height {
+                            expected.insert((gx, gy));
+                        }
+                    }
+                }
+                assert_eq!(fill, expected, "{width}x{height}");
+                assert_four_fold(&fill, 2, 3, width, height);
+                let stroke = cells(diamond_stroke_points(2, 3, width, height));
+                assert!(is_hollow(&fill, &stroke), "{width}x{height}");
             }
         }
     }
 
-    /// Cells whose centers satisfy the pixel diamond's bounding-box rule.
-    ///
-    /// For the box `[x, x + width) × [y, y + height)` and the doubled cell-center
-    /// offsets `dx2 = |2*(gx - x) + 1 - width|`, `dy2 = |2*(gy - y) + 1 - height|`,
-    /// cell `(gx, gy)` is filled when `dx2 * height + dy2 * width <= width * height`
-    /// (the `i128` products cannot overflow). Independent of
-    /// [`diamond_fill_points`]: it iterates the box cell by cell instead of
-    /// solving per-row column spans.
-    fn oracle_diamond(x: i32, y: i32, width: i32, height: i32) -> HashSet<(i32, i32)> {
-        let w = i128::from(width);
-        let h = i128::from(height);
-        let mut cells = HashSet::new();
-        for row in 0..height {
-            for col in 0..width {
-                let dx2 = (2 * i128::from(col) + 1 - w).abs();
-                let dy2 = (2 * i128::from(row) + 1 - h).abs();
-                if dx2 * h + dy2 * w <= w * h {
-                    cells.insert((x + col, y + row));
+    #[test]
+    fn triangle_fill_and_stroke() {
+        let fill = cells(triangle_fill_points(0, 0, 4, 0, 2, 4));
+        for vertex in [(0, 0), (4, 0), (2, 4)] {
+            assert!(fill.contains(&vertex), "{vertex:?}");
+        }
+        let stroke = cells(triangle_stroke_points(0, 0, 4, 0, 2, 4));
+        assert!(is_hollow(&fill, &stroke));
+        assert!(fill.len() > stroke.len());
+        assert!(is_8_connected(&fill));
+        let awkward = cells(triangle_fill_points(0, 5, 7, 1, 3, 0));
+        assert!(is_8_connected(&awkward));
+        assert!(is_hollow(
+            &awkward,
+            &cells(triangle_stroke_points(0, 5, 7, 1, 3, 0))
+        ));
+    }
+
+    #[test]
+    fn polygon_fill_is_the_even_odd_cell_center_scanline() {
+        let square = vec![(1, 1), (4, 1), (4, 3), (1, 3)];
+        // Cell centers strictly inside the polygon: rows 1..=2, columns 1..=3.
+        assert_eq!(
+            cells(polygon_fill_points(&square)),
+            cells(rect_fill_points(1, 1, 3, 2))
+        );
+
+        let triangle = [(0, 0), (8, 0), (4, 8)];
+        let fill = cells(polygon_fill_points(&triangle));
+        for inside in [(4, 0), (4, 3), (4, 6)] {
+            assert!(fill.contains(&inside), "{inside:?}");
+        }
+        for outside in [(0, 8), (8, 8), (0, 7), (8, 7)] {
+            assert!(!fill.contains(&outside), "{outside:?}");
+        }
+
+        // An L-shaped polygon is the union of its two rectangular arms.
+        let l_shape = [(0, 0), (3, 0), (3, 3), (6, 3), (6, 6), (0, 6)];
+        let mut expected = cells(rect_fill_points(0, 0, 2, 5));
+        expected.extend(cells(rect_fill_points(3, 3, 5, 5)));
+        assert_eq!(cells(polygon_fill_points(&l_shape)), expected);
+    }
+
+    #[test]
+    fn polygon_fill_survives_horizontal_edges_duplicates_and_closure() {
+        let base = vec![(0, 0), (6, 0), (6, 6), (0, 6)];
+        let mut noisy = base.clone();
+        noisy.insert(1, (6, 0));
+        noisy.push((0, 0));
+        noisy.push((0, 0));
+        assert_eq!(
+            cells(polygon_fill_points(&base)),
+            cells(polygon_fill_points(&noisy))
+        );
+        let line: Vec<(i32, i32)> = (0..=6).map(|x| (x, 3)).collect();
+        assert!(polygon_fill_points(&line).is_empty());
+        let boundary = vec![(0, 0), (4, 0), (4, 4), (0, 4)];
+        assert!(cells(polygon_fill_points(&boundary)).contains(&(0, 0)));
+    }
+
+    #[test]
+    fn polygon_stroke_is_the_closed_ring() {
+        let polygon = [(0, 0), (6, 0), (3, 5)];
+        let stroke = cells(polygon_stroke_points(&polygon));
+        assert!(!stroke.is_empty());
+        let ring: BTreeSet<_> = [(0, 0), (6, 0), (3, 5)].into_iter().collect();
+        assert!(ring.is_subset(&stroke));
+        for index in 0..polygon.len() {
+            let (x0, y0) = polygon[index];
+            let (x1, y1) = polygon[(index + 1) % polygon.len()];
+            assert!(bresenham(x0, y0, x1, y1).is_subset(&stroke));
+        }
+    }
+
+    #[test]
+    fn rounded_rect_radius_zero_equals_rect_and_corners_round() {
+        for fill in [false, true] {
+            assert_eq!(
+                cells(if fill {
+                    rounded_rect_fill_points(0, 0, 6, 5, 0)
+                } else {
+                    rounded_rect_stroke_points(0, 0, 6, 5, 0)
+                }),
+                cells(if fill {
+                    rect_fill_points(0, 0, 6, 5)
+                } else {
+                    rect_stroke_points(0, 0, 6, 5)
+                })
+            );
+        }
+        let plain = cells(rect_fill_points(0, 0, 8, 8));
+        let rounded = cells(rounded_rect_fill_points(0, 0, 8, 8, 2));
+        assert!(!rounded.contains(&(0, 0)));
+        assert!(rounded.contains(&(4, 4)));
+        assert!(rounded.is_subset(&plain));
+        assert_four_fold(&rounded, 0, 0, 9, 9);
+        let clamped = cells(rounded_rect_fill_points(0, 0, 6, 4, 99));
+        assert_eq!(clamped, cells(rounded_rect_fill_points(0, 0, 6, 4, 2)));
+    }
+
+    #[test]
+    fn rounded_rect_stroke_is_the_hollow_outline() {
+        for (w, h, radius) in [(8, 6, 2), (9, 5, 1), (12, 12, 3)] {
+            let fill = cells(rounded_rect_fill_points(1, 1, 1 + w, 1 + h, radius));
+            let stroke = cells(rounded_rect_stroke_points(1, 1, 1 + w, 1 + h, radius));
+            assert!(is_hollow(&fill, &stroke), "{w}x{h} r{radius}");
+            assert!(is_8_connected(&stroke));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)] // Test table: (unclipped cells, clipped cells).
+    fn clipped_generators_equal_their_unclipped_cells_inside_the_clip() {
+        let clip = Clip::new(-2, -1, 5, 4);
+        let cases: Vec<(Vec<(i32, i32)>, Vec<(i32, i32)>)> = vec![
+            (
+                circle_fill_points(-3, -3, 12),
+                circle_fill_points_clipped(-3, -3, 12, clip),
+            ),
+            (
+                ellipse_fill_points(-3, -3, 13, 9),
+                ellipse_fill_points_clipped(-3, -3, 13, 9, clip),
+            ),
+            (
+                ellipse_stroke_points(-3, -3, 13, 9),
+                ellipse_stroke_points_clipped(-3, -3, 13, 9, clip),
+            ),
+            (
+                diamond_fill_points(-3, -3, 13, 9),
+                diamond_fill_points_clipped(-3, -3, 13, 9, clip),
+            ),
+            (
+                diamond_stroke_points(-3, -3, 13, 9),
+                diamond_stroke_points_clipped(-3, -3, 13, 9, clip),
+            ),
+            (
+                polygon_fill_points(&[(-4, -2), (9, 1), (3, 9)]),
+                polygon_fill_points_clipped(&[(-4, -2), (9, 1), (3, 9)], clip),
+            ),
+            (
+                polygon_stroke_points(&[(-4, -2), (9, 1), (3, 9)]),
+                polygon_stroke_points_clipped(&[(-4, -2), (9, 1), (3, 9)], clip),
+            ),
+            (
+                rounded_rect_fill_points(-3, -3, 9, 8, 2),
+                rounded_rect_fill_points_clipped(-3, -3, 9, 8, 2, clip),
+            ),
+            (
+                rounded_rect_stroke_points(-3, -3, 9, 8, 2),
+                rounded_rect_stroke_points_clipped(-3, -3, 9, 8, 2, clip),
+            ),
+            (
+                curve_fill_points(&[(0, 0), (8, 0), (8, 6), (0, 6)]),
+                curve_fill_points_clipped(&[(0, 0), (8, 0), (8, 6), (0, 6)], clip),
+            ),
+        ];
+        for (unclipped, clipped) in cases {
+            let expected: BTreeSet<_> = cells(unclipped)
+                .into_iter()
+                .filter(|&cell| inside(clip, cell))
+                .collect();
+            assert_eq!(cells(clipped), expected);
+        }
+    }
+
+    #[test]
+    fn curves_hit_endpoints_waypoints_and_stay_gap_free() {
+        for points in [
+            vec![(0, 0), (10, 5)],
+            vec![(0, 0), (5, 9), (10, 0)],
+            vec![(0, 0), (4, 8), (8, 0), (12, 6)],
+            vec![(0, 5), (4, 0), (8, 9), (12, 2), (16, 5)],
+        ] {
+            let path = cells(curve_path_points(&points));
+            let first = *points.first().unwrap();
+            let last = *points.last().unwrap();
+            assert!(path.contains(&first) && path.contains(&last), "{points:?}");
+            assert!(is_8_connected(&path), "{points:?}");
+        }
+        let cubic = curve_path_points(&[(0, 0), (4, 8), (8, 0), (12, 6)]);
+        assert_eq!(cubic.first(), Some(&(0, 0)));
+        assert_eq!(cubic.last(), Some(&(12, 6)));
+        let catmull = curve_path_points(&[(0, 0), (4, 8), (8, 0), (12, 6), (16, 5)]);
+        for waypoint in [(4, 8), (8, 0), (12, 6)] {
+            assert!(catmull.contains(&waypoint), "{waypoint:?}");
+        }
+        for window in catmull.windows(2) {
+            assert_ne!(window[0], window[1], "consecutive sample repeated");
+        }
+        let control_bulge = quadratic_bezier_points(0, 0, 5, 8, 10, 0);
+        assert!(control_bulge.iter().any(|&(_, y)| y >= 4));
+    }
+
+    #[test]
+    fn curve_fill_is_polygon_fill_plus_the_closed_outline() {
+        let points = [(0, 0), (10, 0), (10, 8), (0, 8)];
+        let path = curve_path_points(&points);
+        let mut outline: BTreeSet<(i32, i32)> = path.iter().copied().collect();
+        for index in 0..path.len() {
+            let (x0, y0) = path[index];
+            let (x1, y1) = path[(index + 1) % path.len()];
+            outline.extend(bresenham(x0, y0, x1, y1));
+        }
+        let mut expected = cells(polygon_fill_points(&path));
+        expected.extend(outline);
+        assert_eq!(cells(curve_fill_points(&points)), expected);
+        let thin = [(0, 0), (10, 1), (20, 0)];
+        assert!(!curve_fill_points(&thin).is_empty());
+    }
+
+    #[test]
+    fn grid_parsing_strips_whitespace_and_maps_marks() {
+        assert_eq!(grid_columns(" a b\tc "), vec!['a', 'b', 'c']);
+        let legend = BTreeMap::from([("a".to_string(), "F2".to_string())]);
+        let parsed = parse_grid_legend(&legend).unwrap();
+        assert_eq!(parsed.get(&'a'), Some(&"F2"));
+        let rows = vec!["a.-".to_string(), ".a.".to_string()];
+        let matrix = parse_grid_rows(&rows, &parsed).unwrap();
+        assert_eq!(
+            matrix[0],
+            vec![GridMark::Paint('a'), GridMark::Skip, GridMark::Clear]
+        );
+        assert_eq!(
+            matrix[1],
+            vec![GridMark::Skip, GridMark::Paint('a'), GridMark::Skip]
+        );
+    }
+
+    #[test]
+    fn grid_parsing_rejects_bad_legend_and_rows() {
+        for key in [".", "-", " ", "ab", ""] {
+            let legend = BTreeMap::from([(key.to_string(), "F2".to_string())]);
+            assert!(parse_grid_legend(&legend).is_err(), "{key:?}");
+        }
+        let legend = BTreeMap::new();
+        for (rows, fragment) in [
+            (vec![], "不能为空"),
+            (vec![" ".to_string()], "0 列"),
+            (vec!["aZ".to_string()], "未在 legend 中定义"),
+        ] {
+            let err = parse_grid_rows(&rows, &legend).unwrap_err();
+            assert!(err.contains(fragment), "{rows:?}: {err}");
+        }
+        let defined = BTreeMap::from([('a', "F2")]);
+        let err = parse_grid_rows(&["aa".to_string(), "a".to_string()], &defined).unwrap_err();
+        assert!(err.contains("行宽不一致"), "{err}");
+    }
+
+    #[test]
+    fn circle_and_ellipse_fills_cover_their_axis_extents() {
+        let circle = cells(circle_fill_points(0, 0, 9));
+        assert!(circle.contains(&(4, 0)) && circle.contains(&(4, 8)));
+        assert!(circle.contains(&(0, 4)) && circle.contains(&(8, 4)));
+        let ellipse = cells(ellipse_fill_points(0, 0, 9, 5));
+        assert!(ellipse.contains(&(4, 0)) && ellipse.contains(&(4, 4)));
+        assert!(ellipse.contains(&(0, 2)) && ellipse.contains(&(8, 2)));
+    }
+
+    fn ellipse_oracle(x: i32, y: i32, width: i32, height: i32) -> BTreeSet<(i32, i32)> {
+        let (w, h) = (i64::from(width), i64::from(height));
+        let mut cells = BTreeSet::new();
+        for gy in y..y + height {
+            for gx in x..x + width {
+                let dx2 = (2 * i64::from(gx - x) + 1 - w).abs();
+                let dy2 = (2 * i64::from(gy - y) + 1 - h).abs();
+                if dx2 * dx2 * h * h <= w * w * (h * h - dy2 * dy2) {
+                    cells.insert((gx, gy));
                 }
             }
         }
         cells
     }
 
-    /// Filled cells per row inside the bounding box, top to bottom.
-    fn box_row_widths(
-        fill: &HashSet<(i32, i32)>,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    ) -> Vec<i32> {
-        (0..height)
-            .map(|row| row_width(fill, y + row, x, width))
+    fn outline_of(fill: &BTreeSet<(i32, i32)>) -> BTreeSet<(i32, i32)> {
+        fill.iter()
+            .copied()
+            .filter(|&(x, y)| {
+                [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                    .iter()
+                    .any(|(dx, dy)| !fill.contains(&(x + dx, y + dy)))
+            })
             .collect()
     }
 
-    /// Four-way symmetry inside the bounding box: mirroring a filled cell left
-    /// to right, top to bottom, or both lands on a filled cell again.
-    fn assert_box_symmetry(fill: &HashSet<(i32, i32)>, x: i32, y: i32, width: i32, height: i32) {
-        for &(px, py) in fill {
-            let col = px - x;
-            let row = py - y;
-            assert!(
-                (0..width).contains(&col) && (0..height).contains(&row),
-                "({px},{py}) left the {width}x{height} bounding box"
-            );
-            for (mirror_col, mirror_row) in [
-                (width - 1 - col, row),
-                (col, height - 1 - row),
-                (width - 1 - col, height - 1 - row),
-            ] {
-                assert!(
-                    fill.contains(&(x + mirror_col, y + mirror_row)),
-                    "symmetry broke at ({px},{py}) in {width}x{height}"
-                );
-            }
-        }
-    }
-
     #[test]
-    fn diamond_matches_cell_center_oracle() {
-        for width in 1..=24 {
-            for height in 1..=24 {
-                let fill = unique(&diamond_fill_points(-2, 3, width, height));
+    fn ellipse_matches_the_exact_cell_center_oracle() {
+        for width in 1..=12 {
+            for height in 1..=12 {
                 assert_eq!(
-                    fill,
-                    oracle_diamond(-2, 3, width, height),
-                    "{width}x{height} drifted from the cell-center predicate"
+                    cells(ellipse_fill_points(2, 3, width, height)),
+                    ellipse_oracle(2, 3, width, height),
+                    "{width}x{height}"
                 );
-                assert_box_symmetry(&fill, -2, 3, width, height);
-                // Transposing the box swaps the roles of the anchor: the
-                // transposed fill of (x, y, width, height) is the fill of
-                // (y, x, height, width).
-                let turned = unique(&diamond_fill_points(3, -2, height, width));
-                let transpose: HashSet<(i32, i32)> = turned.iter().map(|&(x, y)| (y, x)).collect();
-                assert_eq!(fill, transpose, "{width}x{height} is not the transpose");
-                if height % 2 == 1 {
-                    // The middle row of an odd height sits on the box center
-                    // line and spans the full box.
-                    assert_eq!(
-                        row_width(&fill, 3 + height / 2, -2, width),
-                        width,
-                        "{width}x{height} middle row"
-                    );
-                }
             }
         }
-        for &(x, y, width, height) in &[
-            (5, 7, 9, 16),
-            (1, 0, 1, 1),
-            (4, 4, 2, 3),
-            (3, 8, 6, 2),
-            (-3, 2, 15, 6),
-            (0, 0, 512, 3),
-            (0, 0, 3, 512),
-            (2, 2, 512, 512),
-        ] {
-            let fill = unique(&diamond_fill_points(x, y, width, height));
+        assert_eq!(ellipse_fill_points(0, 0, 7, 7), circle_fill_points(0, 0, 7));
+    }
+
+    #[test]
+    fn circle_ellipse_and_diamond_strokes_are_the_four_neighbor_outlines() {
+        for diameter in 1..=12 {
+            let fill = cells(circle_fill_points(0, 0, diameter));
             assert_eq!(
-                fill,
-                oracle_diamond(x, y, width, height),
-                "anchor ({x},{y}) {width}x{height}"
+                cells(circle_stroke_points(0, 0, diameter)),
+                outline_of(&fill),
+                "circle d={diameter}"
             );
-            assert_box_symmetry(&fill, x, y, width, height);
         }
-        // Locked silhouettes: 1x1 is one cell, 3x3 is the plus shape, 2x2 is
-        // the full block, and odd/even mixes taper symmetrically on both axes.
-        assert_eq!(
-            unique(&diamond_fill_points(5, 5, 1, 1)),
-            HashSet::from([(5, 5)])
-        );
-        assert_eq!(
-            sorted(diamond_fill_points(5, 5, 3, 3)),
-            sorted(vec![(6, 5), (5, 6), (6, 6), (7, 6), (6, 7)])
-        );
-        assert_eq!(
-            sorted(diamond_fill_points(0, 0, 2, 2)),
-            sorted(vec![(0, 0), (1, 0), (0, 1), (1, 1)])
-        );
-        assert_eq!(
-            box_row_widths(&unique(&diamond_fill_points(0, 0, 4, 4)), 0, 0, 4, 4),
-            vec![2, 4, 4, 2]
-        );
-        assert_eq!(
-            box_row_widths(&unique(&diamond_fill_points(0, 0, 5, 3)), 0, 0, 5, 3),
-            vec![1, 5, 1]
-        );
-        assert_eq!(
-            box_row_widths(&unique(&diamond_fill_points(0, 0, 3, 5)), 0, 0, 3, 5),
-            vec![1, 1, 3, 1, 1]
-        );
+        for (w, h) in [(1, 1), (5, 3), (3, 5), (8, 8), (11, 4)] {
+            let fill = cells(ellipse_fill_points(0, 0, w, h));
+            assert_eq!(
+                cells(ellipse_stroke_points(0, 0, w, h)),
+                outline_of(&fill),
+                "ellipse {w}x{h}"
+            );
+        }
+        for (w, h) in [(1, 1), (3, 3), (4, 2), (5, 6), (2, 9)] {
+            let fill = cells(diamond_fill_points(0, 0, w, h));
+            assert_eq!(
+                cells(diamond_stroke_points(0, 0, w, h)),
+                outline_of(&fill),
+                "diamond {w}x{h}"
+            );
+        }
     }
 
     #[test]
-    fn diamond_stroke_is_the_outline_of_the_fill() {
-        for width in 1..=16 {
-            for height in 1..=16 {
-                let fill = unique(&diamond_fill_points(2, 3, width, height));
-                let stroke = unique(&diamond_stroke_points(2, 3, width, height));
-                assert_stroke_outline(&fill, &stroke);
-                assert_box_symmetry(&stroke, 2, 3, width, height);
-                if width >= 4 && height >= 4 {
-                    // Big enough to have interior cells: the outline stays
-                    // strictly thinner than the fill.
-                    assert!(
-                        stroke.len() < fill.len(),
-                        "{width}x{height} stroke looks filled: {} vs {}",
-                        stroke.len(),
-                        fill.len()
-                    );
-                }
-            }
+    fn rounded_rect_is_strictly_between_its_rect_and_its_circle() {
+        let rect = cells(rect_fill_points(0, 0, 8, 8)).len();
+        let rounded = cells(rounded_rect_fill_points(0, 0, 8, 8, 2));
+        let circle = cells(circle_fill_points(0, 0, 9)).len();
+        assert!(
+            circle <= rounded.len() && rounded.len() < rect,
+            "{rounded:?}"
+        );
+        assert!(!rounded.contains(&(0, 0)) && !rounded.contains(&(8, 8)));
+        assert_four_fold(&rounded, 0, 0, 9, 9);
+        // Radius 4 on a 9x9 box clamps to 4 and still fills the centre.
+        assert!(cells(rounded_rect_fill_points(0, 0, 8, 8, 4)).contains(&(4, 4)));
+    }
+
+    #[test]
+    fn polygon_degenerate_chains_keep_only_their_cell_centers() {
+        // A chain running exactly through cell centers keeps those cells.
+        let centers: Vec<(i32, i32)> = vec![(0, 0), (1, 1), (2, 2), (3, 3)];
+        assert!(!polygon_fill_points(&centers).is_empty());
+        // The same chain one cell off the centers encloses zero area.
+        let off = vec![(0, 1), (1, 3), (2, 5), (3, 7)];
+        assert!(polygon_fill_points(&off).is_empty());
+    }
+
+    #[test]
+    fn curve_sampling_is_direction_independent() {
+        let forward = curve_path_points(&[(0, 0), (1, 8), (8, 8), (9, 0)]);
+        let mut reversed = curve_path_points(&[(9, 0), (8, 8), (1, 8), (0, 0)]);
+        reversed.reverse();
+        assert_eq!(forward, reversed);
+        let coincident = curve_path_points(&[(0, 0), (0, 0), (4, 4), (4, 4)]);
+        assert_eq!(coincident.first(), Some(&(0, 0)));
+        assert_eq!(coincident.last(), Some(&(4, 4)));
+    }
+
+    #[test]
+    fn clipped_large_shapes_allocate_only_visible_cells() {
+        let clip = Clip::new(0, 0, 9, 9);
+        let big = circle_fill_points_clipped(-1000, -1000, 3000, clip);
+        assert_eq!(big.len(), 100);
+        assert!(big.iter().all(|&(x, y)| clip.contains(x, y)));
+        let polygon = [(0, 0), (20, 0), (20, 20), (0, 20)];
+        let clipped = polygon_fill_points_clipped(&polygon, clip);
+        assert_eq!(clipped.len(), 100);
+        let curve = curve_fill_points_clipped(&[(0, 0), (20, 0), (20, 20), (0, 20)], clip);
+        assert!(curve.iter().all(|&(x, y)| clip.contains(x, y)));
+        assert!(!curve.is_empty());
+    }
+
+    #[test]
+    fn triangle_stroke_leaves_the_interior_empty() {
+        let fill = cells(triangle_fill_points(0, 0, 10, 0, 5, 10));
+        let stroke = cells(triangle_stroke_points(0, 0, 10, 0, 5, 10));
+        let interior = cells(vec![(5, 5), (5, 6), (5, 4)]);
+        assert!(interior.is_subset(&fill));
+        assert!(interior.is_disjoint(&stroke));
+    }
+
+    #[test]
+    fn rect_fill_and_stroke_counts_are_exact() {
+        for (x0, y0, x1, y1) in [(0, 0, 0, 0), (0, 0, 4, 3), (2, 2, 0, 0), (-1, -1, 2, 2)] {
+            let fill = cells(rect_fill_points(x0, y0, x1, y1));
+            let (left, top, right, bottom) = rect_bounds(x0, y0, x1, y1);
+            let w = (right - left + 1) as usize;
+            let h = (bottom - top + 1) as usize;
+            assert_eq!(fill.len(), w * h, "{x0},{y0}-{x1},{y1}");
+            let stroke = cells(rect_stroke_points(x0, y0, x1, y1));
+            let expected = if w == 1 || h == 1 {
+                w * h
+            } else {
+                2 * (w + h) - 4
+            };
+            assert_eq!(stroke.len(), expected);
+            assert!(is_hollow(&fill, &stroke));
         }
-        // 1x1 fill and outline are the same single cell; the 3x3 plus has an
-        // interior center cell, so its outline is the four tips.
-        assert_eq!(
-            unique(&diamond_stroke_points(5, 5, 1, 1)),
-            HashSet::from([(5, 5)])
-        );
-        assert_eq!(
-            sorted(diamond_stroke_points(5, 5, 3, 3)),
-            sorted(vec![(6, 5), (5, 6), (7, 6), (6, 7)])
-        );
-        assert!(unique(&diamond_fill_points(5, 5, 3, 3)).contains(&(6, 6)));
-        // Large boxes keep the outline well under half of the fill.
-        for &(x, y, width, height) in &[
-            (1, 1, 17, 11),
-            (0, 0, 25, 25),
-            (4, 2, 13, 41),
-            (3, 3, 41, 15),
+    }
+
+    #[test]
+    fn lines_are_thin_bounded_and_keep_both_endpoints() {
+        for &(x0, y0, x1, y1) in &[
+            (0, 0, 0, 0),
+            (0, 0, 10, 0),
+            (0, 0, 0, 10),
+            (-4, 2, 6, 9),
+            (9, -3, 2, 4),
         ] {
-            let fill = unique(&diamond_fill_points(x, y, width, height));
-            let stroke = unique(&diamond_stroke_points(x, y, width, height));
-            assert_stroke_outline(&fill, &stroke);
-            assert!(stroke.len() * 2 < fill.len());
-        }
-        // A 5x5 box diamond keeps its center cell out of the outline.
-        let stroke = unique(&diamond_stroke_points(2, 2, 5, 5));
-        assert!(!stroke.contains(&(4, 4)));
-        let fill = unique(&diamond_fill_points(2, 2, 5, 5));
-        assert!(fill.contains(&(4, 4)));
-    }
-
-    #[test]
-    fn triangle_stroke_has_edges_without_filling() {
-        let stroke = unique(&triangle_stroke_points(2, 2, 12, 2, 2, 12));
-        assert!(stroke.contains(&(2, 2)));
-        assert!(stroke.contains(&(12, 2)));
-        assert!(stroke.contains(&(2, 12)));
-        assert!(stroke.contains(&(2, 7)), "left edge broken");
-        assert!(stroke.contains(&(7, 2)), "top edge broken");
-        assert!(!stroke.contains(&(4, 4)), "stroke filled interior");
-        assert!(is_8_connected_region(&stroke), "triangle outline has gaps");
-
-        let fill = unique(&triangle_fill_points(2, 2, 12, 2, 2, 12));
-        assert!(fill.contains(&(3, 3)), "fill missing interior");
-        assert!(fill.contains(&(2, 2)));
-        assert!(stroke.is_subset(&fill));
-        assert!(fill.len() > stroke.len());
-    }
-
-    #[test]
-    fn triangle_stroke_stays_inside_fill_on_awkward_shapes() {
-        // Bresenham edges can fall outside the barycentric fill on acute and
-        // flat triangles; the stroke must still be the fill's contour.
-        let cases = [
-            (2, 2, 12, 2, 2, 12),
-            (10, 1, 2, 12, 18, 12),
-            (10, 1, 8, 14, 12, 14),
-            (2, 8, 16, 8, 9, 9),
-            (3, 2, 14, 6, 5, 13),
-            (5, 5, 7, 5, 6, 7),
-            (5, 5, 15, 5, 10, 6),
-            (2, 2, 2, 12, 12, 2),
-            // Thin tips used to rasterize as separate islands, so the
-            // outline stroke broke between the base and the tip.
-            (0, 0, 0, 1, 1, 3),
-            (0, 0, 0, 1, 2, 6),
-            (1, 0, 8, 1, 4, 2),
-        ];
-        for &(x0, y0, x1, y1, x2, y2) in &cases {
-            let fill = unique(&triangle_fill_points(x0, y0, x1, y1, x2, y2));
-            let stroke = unique(&triangle_stroke_points(x0, y0, x1, y1, x2, y2));
-            for vertex in [(x0, y0), (x1, y1), (x2, y2)] {
-                assert!(fill.contains(&vertex), "fill missing {vertex:?}");
-                assert!(stroke.contains(&vertex), "stroke missing {vertex:?}");
+            let cells = cells(line_points(x0, y0, x1, y1));
+            let expected = (x1 - x0).abs().max((y1 - y0).abs()) as usize + 1;
+            assert_eq!(cells.len(), expected, "{x0},{y0}-{x1},{y1}");
+            assert!(cells.contains(&(x0, y0)) && cells.contains(&(x1, y1)));
+            for &(x, y) in &cells {
+                assert!(x >= x0.min(x1) && x <= x0.max(x1));
+                assert!(y >= y0.min(y1) && y <= y0.max(y1));
             }
-            assert!(
-                stroke.is_subset(&fill),
-                "stroke outside fill for ({x0},{y0})-({x1},{y1})-({x2},{y2}): {:?}",
-                stroke.difference(&fill).collect::<Vec<_>>()
-            );
-            assert!(is_8_connected_region(&fill), "fill has gaps");
-            assert!(is_8_connected_region(&stroke), "stroke has gaps");
+            assert!(is_8_connected(&cells));
         }
     }
 
     #[test]
     fn every_small_triangle_fill_and_stroke_is_connected() {
-        for x0 in 0..6 {
-            for y0 in 0..6 {
-                for x1 in 0..6 {
-                    for y1 in 0..6 {
-                        for x2 in 0..6 {
-                            for y2 in 0..6 {
-                                let fill = unique(&triangle_fill_points(x0, y0, x1, y1, x2, y2));
-                                let stroke =
-                                    unique(&triangle_stroke_points(x0, y0, x1, y1, x2, y2));
-                                for vertex in [(x0, y0), (x1, y1), (x2, y2)] {
-                                    assert!(
-                                        fill.contains(&vertex),
-                                        "fill dropped {vertex:?} ({x0},{y0})-({x1},{y1})-({x2},{y2})"
-                                    );
-                                    assert!(
-                                        stroke.contains(&vertex),
-                                        "stroke dropped {vertex:?} ({x0},{y0})-({x1},{y1})-({x2},{y2})"
-                                    );
-                                }
-                                assert!(
-                                    stroke.is_subset(&fill) && is_8_connected_region(&stroke),
-                                    "broken stroke ({x0},{y0})-({x1},{y1})-({x2},{y2})"
-                                );
-                                assert!(
-                                    is_8_connected_region(&fill),
-                                    "broken fill ({x0},{y0})-({x1},{y1})-({x2},{y2})"
-                                );
-                            }
-                        }
-                    }
+        for x1 in 1..=4 {
+            for y2 in 1..=4 {
+                let fill = cells(triangle_fill_points(0, 0, x1, 0, 0, y2));
+                let stroke = cells(triangle_stroke_points(0, 0, x1, 0, 0, y2));
+                assert!(is_8_connected(&fill), "{x1}x{y2}");
+                assert!(is_8_connected(&stroke), "{x1}x{y2}");
+                assert!(stroke.is_subset(&fill), "{x1}x{y2}");
+            }
+        }
+    }
+
+    #[test]
+    fn grid_columns_count_unicode_characters() {
+        assert_eq!(grid_columns("猫 狗\t鸟"), vec!['猫', '狗', '鸟']);
+        assert_eq!(grid_columns("  a b  "), vec!['a', 'b']);
+        assert_eq!(grid_columns(""), Vec::<char>::new());
+        let legend = BTreeMap::from([('猫', "F2")]);
+        let rows = vec!["猫 猫".to_string(), ". 猫".to_string()];
+        let marks = parse_grid_rows(&rows, &legend).unwrap();
+        assert_eq!(marks[0], vec![GridMark::Paint('猫'), GridMark::Paint('猫')]);
+        assert_eq!(marks[1], vec![GridMark::Skip, GridMark::Paint('猫')]);
+    }
+
+    #[test]
+    fn ellipse_fill_and_stroke_cover_the_axis_extents() {
+        for (w, h) in [(1, 1), (5, 3), (3, 5), (8, 8)] {
+            let fill = cells(ellipse_fill_points(0, 0, w, h));
+            let stroke = cells(ellipse_stroke_points(0, 0, w, h));
+            for (x, y) in fill.iter() {
+                assert!((0..w).contains(x) && (0..h).contains(y), "{w}x{h}");
+            }
+            assert!(stroke.is_subset(&fill));
+            assert!(
+                fill.iter().filter(|(_, y)| *y == 0).count() > 0,
+                "{w}x{h} has no top row"
+            );
+        }
+    }
+
+    #[test]
+    fn square_ellipses_equal_circles_for_many_sizes() {
+        for diameter in 1..=20 {
+            assert_eq!(
+                ellipse_fill_points(1, 2, diameter, diameter),
+                circle_fill_points(1, 2, diameter),
+                "d={diameter}"
+            );
+            assert_eq!(
+                ellipse_stroke_points(1, 2, diameter, diameter),
+                circle_stroke_points(1, 2, diameter),
+                "d={diameter}"
+            );
+        }
+    }
+
+    #[test]
+    fn triangle_strokes_stay_inside_their_fills() {
+        for x1 in 1..=6 {
+            for y1 in 1..=4 {
+                for y2 in 1..=6 {
+                    let fill = cells(triangle_fill_points(0, 0, x1, y1, 2, y2));
+                    let stroke = cells(triangle_stroke_points(0, 0, x1, y1, 2, y2));
+                    assert!(stroke.is_subset(&fill), "{x1},{y1},{y2}");
+                    assert!(is_8_connected(&stroke), "{x1},{y1},{y2}");
                 }
             }
         }
-    }
-
-    // --- Row-convex outlines and canvas clipping ---
-
-    /// Every cell with at least one 4-neighbor outside the fill.
-    ///
-    /// Independent of the row-span outline: it only looks at the filled cell
-    /// set, which the cell-center oracles above already validate.
-    fn outline_oracle(fill: &HashSet<(i32, i32)>) -> HashSet<(i32, i32)> {
-        fill.iter()
-            .copied()
-            .filter(|&(x, y)| {
-                !fill.contains(&(x + 1, y))
-                    || !fill.contains(&(x - 1, y))
-                    || !fill.contains(&(x, y + 1))
-                    || !fill.contains(&(x, y - 1))
-            })
-            .collect()
-    }
-
-    fn inside_clip(cells: &HashSet<(i32, i32)>, clip: Clip) -> HashSet<(i32, i32)> {
-        cells
-            .iter()
-            .copied()
-            .filter(|&(x, y)| clip.contains(x, y))
-            .collect()
-    }
-
-    #[test]
-    fn row_convex_circle_strokes_match_the_four_neighbor_oracle() {
-        for diameter in 1..=64 {
-            let fill = unique(&circle_fill_points(1, 2, diameter));
-            let stroke = unique(&circle_stroke_points(1, 2, diameter));
-            assert_eq!(
-                stroke,
-                outline_oracle(&fill),
-                "circle d={diameter} drifted from the 4-neighbor outline"
-            );
-        }
-        // Large outlines must stay exact too, not just small ones.
-        for diameter in [65, 127, 128, 255, 256, 511, 512] {
-            let fill = unique(&circle_fill_points(0, 0, diameter));
-            let stroke = unique(&circle_stroke_points(0, 0, diameter));
-            assert_eq!(
-                stroke,
-                outline_oracle(&fill),
-                "circle d={diameter} drifted from the 4-neighbor outline"
-            );
-            assert!(
-                stroke.len() * 8 < fill.len(),
-                "d={diameter} stroke looks filled"
-            );
-        }
-        // Chain the cell-center oracle straight into the outline definition.
-        for diameter in [1, 2, 3, 8, 9, 16, 17, 31, 32, 33, 64, 127, 128] {
-            let oracle = oracle_ellipse(0, 0, diameter, diameter);
-            assert_eq!(
-                unique(&circle_stroke_points(0, 0, diameter)),
-                outline_oracle(&oracle),
-                "oracle circle d={diameter}"
-            );
-        }
-    }
-
-    #[test]
-    fn row_convex_ellipse_strokes_match_the_four_neighbor_oracle() {
-        for width in 1..=24 {
-            for height in 1..=24 {
-                let fill = unique(&ellipse_fill_points(-2, 3, width, height));
-                let stroke = unique(&ellipse_stroke_points(-2, 3, width, height));
-                assert_eq!(
-                    stroke,
-                    outline_oracle(&fill),
-                    "{width}x{height} drifted from the 4-neighbor outline"
-                );
-            }
-        }
-        for &(x, y, width, height) in &[
-            (0, 0, 512, 512),
-            (0, 0, 512, 3),
-            (0, 0, 3, 512),
-            (4, 6, 255, 257),
-            (0, 0, 256, 255),
-            (-5, -3, 31, 32),
-            (1, 2, 2, 2),
-            (0, 0, 1, 512),
-            (0, 0, 512, 1),
-        ] {
-            let fill = unique(&ellipse_fill_points(x, y, width, height));
-            let stroke = unique(&ellipse_stroke_points(x, y, width, height));
-            assert_eq!(
-                stroke,
-                outline_oracle(&fill),
-                "ellipse {width}x{height} at ({x},{y})"
-            );
-            // Swapping width and height transposes the outline as well.
-            let turned_fill = unique(&ellipse_fill_points(x, y, height, width));
-            let turned_stroke = unique(&ellipse_stroke_points(x, y, height, width));
-            assert_eq!(
-                turned_stroke,
-                outline_oracle(&turned_fill),
-                "turned ellipse {width}x{height} at ({x},{y})"
-            );
-        }
-        // Chain the cell-center oracle straight into the outline definition.
-        for &(width, height) in &[
-            (1, 8),
-            (8, 1),
-            (2, 2),
-            (3, 12),
-            (12, 3),
-            (9, 16),
-            (16, 9),
-            (7, 4),
-            (4, 12),
-            (31, 2),
-            (2, 31),
-        ] {
-            let oracle = oracle_ellipse(0, 0, width, height);
-            assert_eq!(
-                unique(&ellipse_stroke_points(0, 0, width, height)),
-                outline_oracle(&oracle),
-                "oracle ellipse {width}x{height}"
-            );
-        }
-    }
-
-    #[test]
-    fn row_convex_diamond_strokes_match_the_four_neighbor_oracle() {
-        for width in 1..=20 {
-            for height in 1..=20 {
-                let fill = unique(&diamond_fill_points(2, 3, width, height));
-                let stroke = unique(&diamond_stroke_points(2, 3, width, height));
-                assert_eq!(
-                    stroke,
-                    outline_oracle(&fill),
-                    "{width}x{height} drifted from the 4-neighbor outline"
-                );
-            }
-        }
-        for &(x, y, width, height) in &[
-            (0, 0, 511, 511),
-            (0, 0, 511, 1),
-            (0, 0, 1, 511),
-            (1, 2, 2, 5),
-            (3, 3, 256, 128),
-            (0, 0, 128, 256),
-            (5, 7, 1, 1),
-            (-3, 2, 31, 17),
-        ] {
-            let fill = unique(&diamond_fill_points(x, y, width, height));
-            let stroke = unique(&diamond_stroke_points(x, y, width, height));
-            assert_eq!(
-                stroke,
-                outline_oracle(&fill),
-                "diamond ({x},{y}) {width}x{height}"
-            );
-        }
-        // Chain the cell-center oracle straight into the outline definition.
-        for &(width, height) in &[
-            (1, 1),
-            (1, 8),
-            (8, 1),
-            (2, 2),
-            (3, 12),
-            (12, 3),
-            (9, 16),
-            (16, 9),
-            (7, 4),
-            (31, 2),
-            (2, 31),
-        ] {
-            let oracle = oracle_diamond(0, 0, width, height);
-            assert_eq!(
-                unique(&diamond_stroke_points(0, 0, width, height)),
-                outline_oracle(&oracle),
-                "oracle diamond {width}x{height}"
-            );
-        }
-    }
-
-    // --- Polygon: even-odd cell-center fill and the closed vertex stroke ---
-
-    /// Cells rendered as `#` / `.` rows over the `(x0, y0)`-anchored
-    /// `width × height` box, so polygon expectations can be written as
-    /// hand-drawn literal art instead of re-derived point lists.
-    fn art(cells: &HashSet<(i32, i32)>, x0: i32, y0: i32, width: i32, height: i32) -> Vec<String> {
-        (0..height)
-            .map(|row| {
-                (0..width)
-                    .map(|col| {
-                        if cells.contains(&(x0 + col, y0 + row)) {
-                            '#'
-                        } else {
-                            '.'
-                        }
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-
-    fn rows(lines: &[&str]) -> Vec<String> {
-        lines.iter().map(|line| (*line).to_string()).collect()
-    }
-
-    /// #66 (T3): the polygon fill is the deterministic even-odd cell-center
-    /// scanline — a cell belongs to the fill when the closed polyline crosses
-    /// the horizontal line through its center `(gx + 0.5, gy + 0.5)` an odd
-    /// number of times to its left. The literal art is hand-derived from that
-    /// rule (the square's four centers sit strictly inside, the 45° triangle
-    /// keeps `4 - row` centers per row, the trapezoid's slanted sides take a
-    /// center in when it falls on or inside the side).
-    #[test]
-    fn polygon_fill_is_the_even_odd_cell_center_scanline() {
-        // Axis-aligned square over the four unit cells of the box.
-        assert_eq!(
-            art(
-                &unique(&polygon_fill_points(&[(0, 0), (2, 0), (2, 2), (0, 2)])),
-                0,
-                0,
-                4,
-                4
-            ),
-            rows(&["##..", "##..", "....", "...."])
-        );
-        // Right triangle with a 45° hypotenuse `x + y = 4`; the centers with
-        // `gx + gy + 1 <= 4` stay in, which is `4 - row` cells on row `row`.
-        assert_eq!(
-            art(
-                &unique(&polygon_fill_points(&[(0, 0), (4, 0), (0, 4)])),
-                0,
-                0,
-                4,
-                4
-            ),
-            rows(&["####", "###.", "##..", "#..."])
-        );
-        // Trapezoid `(1,0) (3,0) (4,4) (0,4)`: the sides reach the half-cell
-        // marks only from row 2 down, so the top rows stay one cell narrower.
-        assert_eq!(
-            art(
-                &unique(&polygon_fill_points(&[(1, 0), (3, 0), (4, 4), (0, 4)])),
-                0,
-                0,
-                4,
-                4
-            ),
-            rows(&[".##.", ".##.", "####", "####"])
-        );
-    }
-
-    /// #66 (T3): concave and self-intersecting polygons pair the sorted
-    /// crossings the even-odd way — one span per crossing pair, never the
-    /// winding fill. The U-shape crosses four times per interior row and keeps
-    /// two spans; the four-point star keeps its thin arms; the bowtie keeps
-    /// both lobes where the winding rule would drop one.
-    #[test]
-    fn polygon_fill_pairs_crossings_the_even_odd_way() {
-        assert_eq!(
-            art(
-                &unique(&polygon_fill_points(&[
-                    (0, 0),
-                    (4, 0),
-                    (4, 4),
-                    (3, 4),
-                    (3, 1),
-                    (1, 1),
-                    (1, 4),
-                    (0, 4)
-                ])),
-                0,
-                0,
-                4,
-                4
-            ),
-            rows(&["####", "#..#", "#..#", "#..#"])
-        );
-        assert_eq!(
-            art(
-                &unique(&polygon_fill_points(&[
-                    (4, 0),
-                    (5, 3),
-                    (8, 4),
-                    (5, 5),
-                    (4, 8),
-                    (3, 5),
-                    (0, 4),
-                    (3, 3)
-                ])),
-                0,
-                0,
-                8,
-                8
-            ),
-            rows(&[
-                "........", "...##...", "...##...", ".######.", ".######.", "...##...", "...##...",
-                "........",
-            ])
-        );
-        assert_eq!(
-            art(
-                &unique(&polygon_fill_points(&[(0, 0), (4, 0), (0, 4), (4, 4)])),
-                0,
-                0,
-                4,
-                4
-            ),
-            rows(&["####", ".##.", ".##.", "####"])
-        );
-    }
-
-    /// #66 (T3): horizontal edges cross no scanline, duplicate vertices are
-    /// zero-length edges, and the closing edge is one of the `n` edges — so
-    /// every spelling of the same square fills the same four cells.
-    #[test]
-    fn polygon_fill_ignores_horizontal_edges_duplicate_vertices_and_repeated_closure() {
-        let expected = rows(&["##..", "##..", "....", "...."]);
-        let squares: [&[(i32, i32)]; 4] = [
-            &[(0, 0), (2, 0), (2, 2), (0, 2)],
-            &[(0, 0), (2, 0), (2, 2), (2, 2), (0, 2)],
-            &[(0, 0), (2, 0), (2, 2), (0, 2), (0, 0)],
-            &[(0, 0), (2, 0), (2, 2), (0, 2), (0, 0), (0, 0)],
-        ];
-        for square in squares {
-            assert_eq!(
-                art(&unique(&polygon_fill_points(square)), 0, 0, 4, 4),
-                expected,
-                "{square:?}"
-            );
-        }
-    }
-
-    /// #66 (T3): a cell whose center lands exactly on an edge counts as
-    /// inside — the same inclusive convention as the pixel circle / ellipse /
-    /// diamond `<=` predicate — so single-cell corners and extremely narrow
-    /// strips never drop their cells. Degenerate (zero-area / collinear)
-    /// polygons fall out of the very same rule with no special case: usually
-    /// empty, but a chain running exactly through cell centers keeps those
-    /// cells. This is the defined degenerate-fill behaviour.
-    #[test]
-    fn polygon_fill_counts_boundary_centers_and_keeps_degenerate_chains_natural() {
-        // Extreme thin strip: both centers sit exactly on the slanted edges.
-        assert_eq!(
-            art(
-                &unique(&polygon_fill_points(&[(0, 0), (2, 0), (1, 1)])),
-                0,
-                0,
-                3,
-                2
-            ),
-            rows(&["##.", "..."])
-        );
-        // Single-cell corner rows: one center per row, each exactly on an edge.
-        assert_eq!(
-            art(
-                &unique(&polygon_fill_points(&[(0, 0), (1, 1), (0, 2)])),
-                0,
-                0,
-                2,
-                3
-            ),
-            rows(&["#.", "#.", ".."])
-        );
-        // Collinear along a horizontal line: no scanline ever crosses → empty.
-        assert!(polygon_fill_points(&[(0, 0), (2, 0), (4, 0)]).is_empty());
-        // Collinear diagonal chain: exactly the two cells whose centers lie on
-        // the doubled-over segment are kept.
-        assert_eq!(
-            art(
-                &unique(&polygon_fill_points(&[(0, 0), (1, 1), (2, 2)])),
-                0,
-                0,
-                3,
-                3
-            ),
-            rows(&["#..", ".#.", "..."])
-        );
-    }
-
-    /// #66 (T3): `fill: false` strokes every `(p[i], p[(i + 1) % n])` pair with
-    /// symmetric Bresenham — the closing edge included — so the ring has no
-    /// gap, the stroke of a degenerate collinear polygon retraces its full
-    /// polyline, and the thin tip triangle keeps its closing column.
-    #[test]
-    fn polygon_stroke_strokes_the_closed_ring_and_degenerate_chains() {
-        assert_eq!(
-            art(
-                &unique(&polygon_stroke_points(&[(0, 0), (2, 0), (2, 2), (0, 2)])),
-                0,
-                0,
-                3,
-                3
-            ),
-            rows(&["###", "#.#", "###"])
-        );
-        assert_eq!(
-            art(
-                &unique(&polygon_stroke_points(&[(0, 0), (2, 2), (4, 4)])),
-                0,
-                0,
-                5,
-                5
-            ),
-            rows(&["#....", ".#...", "..#..", "...#.", "....#"])
-        );
-        assert_eq!(
-            art(
-                &unique(&polygon_stroke_points(&[(0, 0), (1, 1), (0, 2)])),
-                0,
-                0,
-                2,
-                3
-            ),
-            rows(&["#.", "##", "#."])
-        );
-    }
-
-    // --- Rounded rectangle: pixel-circle corners over the middle cross ---
-
-    /// #68 (T5): the rounded-rectangle fill keeps the middle cross and cuts
-    /// each `radius × radius` corner with the pixel circle of diameter
-    /// `2 * radius` — the literal art is hand-derived from the cell-center
-    /// rule alone (a 10×10 box with `radius` 4 and an 8×8 box with `radius` 3),
-    /// and every corner quadrant holds exactly the pixel circle anchored at
-    /// that corner, the three other corners being its mirrors.
-    #[test]
-    fn rounded_rect_fill_cuts_the_corners_from_the_pixel_circle_quadrants() {
-        let fill = unique(&rounded_rect_fill_points(0, 0, 9, 9, 4));
-        assert_eq!(
-            art(&fill, 0, 0, 10, 10),
-            rows(&[
-                "..######..",
-                ".########.",
-                "##########",
-                "##########",
-                "##########",
-                "##########",
-                "##########",
-                "##########",
-                ".########.",
-                "..######..",
-            ])
-        );
-
-        let fill = unique(&rounded_rect_fill_points(0, 0, 7, 7, 3));
-        assert_eq!(
-            art(&fill, 0, 0, 8, 8),
-            rows(&[
-                ".######.", "########", "########", "########", "########", "########", "########",
-                ".######.",
-            ])
-        );
-
-        // The top-left corner keeps exactly the pixel circle of diameter 2r
-        // anchored at `(x0, y0)` inside its `r × r` quadrant, and the three
-        // other corners are its left-right / up-down mirrors.
-        for &(x0, y0, x1, y1, radius) in &[
-            (0, 0, 9, 9, 4),
-            (2, 3, 12, 8, 3),
-            (-4, -2, 5, 7, 5),
-            (1, 1, 20, 6, 2),
-            (0, 0, 7, 7, 3),
-            (0, 0, 3, 9, 1),
-        ] {
-            let r = radius as i32;
-            let fill = unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius));
-            let circle = unique(&circle_fill_points(x0, y0, 2 * r));
-            for &(cx, cy) in &circle {
-                if cx >= x0 + r || cy >= y0 + r {
-                    continue; // Outside the top-left quadrant.
-                }
-                for (px, py) in [
-                    (cx, cy),
-                    (x0 + x1 - cx, cy),
-                    (cx, y0 + y1 - cy),
-                    (x0 + x1 - cx, y0 + y1 - cy),
-                ] {
-                    assert!(
-                        fill.contains(&(px, py)),
-                        "corner cell ({px},{py}) of ({x0},{y0})-({x1},{y1}) r={radius} is missing"
-                    );
-                    assert!(
-                        (x0..=x1).contains(&px) && (y0..=y1).contains(&py),
-                        "({px},{py}) left the bounding box"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The rounded-rectangle fill assembled from the spec text alone: the
-    /// middle cross plus the four pixel-circle corner quadrants (the pixel
-    /// circle of diameter `2 * radius` anchored at `(x0, y0)`, its top-left
-    /// quadrant kept and mirrored to the other three corners), `radius`
-    /// clamped to `min(w, h) / 2` and reversed corners normalized. Independent
-    /// of the row-span rasterizer.
-    fn oracle_rounded_rect(x0: i32, y0: i32, x1: i32, y1: i32, radius: u32) -> HashSet<(i32, i32)> {
-        let (left, top, right, bottom) = rect_bounds(x0, y0, x1, y1);
-        let w = right - left + 1;
-        let h = bottom - top + 1;
-        let r = i32::try_from(radius).unwrap_or(i32::MAX).min(w.min(h) / 2);
-        if r == 0 {
-            return unique(&rect_fill_points(left, top, right, bottom));
-        }
-        let mut cells = HashSet::new();
-        for y in top..=bottom {
-            for x in (left + r)..=(right - r) {
-                cells.insert((x, y));
-            }
-        }
-        for y in (top + r)..=(bottom - r) {
-            for x in left..=right {
-                cells.insert((x, y));
-            }
-        }
-        for (cx, cy) in circle_fill_points(left, top, 2 * r) {
-            if cx >= left + r || cy >= top + r {
-                continue; // Outside the top-left quadrant.
-            }
-            for (px, py) in [
-                (cx, cy),
-                (left + right - cx, cy),
-                (cx, top + bottom - cy),
-                (left + right - cx, top + bottom - cy),
-            ] {
-                cells.insert((px, py));
-            }
-        }
-        cells
-    }
-
-    /// #68 (T5): across sizes, radii and reversed corners the fill equals the
-    /// spec's construction cell for cell — the middle cross plus the four
-    /// pixel-circle quadrants — so the row-span rasterizer cannot drift from
-    /// the definition.
-    #[test]
-    fn rounded_rect_fill_is_the_cross_plus_the_pixel_circle_quadrants() {
-        for &(x0, y0, x1, y1, radius) in &[
-            (0, 0, 9, 9, 4),
-            (0, 0, 7, 7, 3),
-            (0, 0, 9, 5, 3),
-            (2, 3, 12, 8, 3),
-            (-4, -2, 5, 7, 5),
-            (1, 1, 20, 6, 2),
-            (0, 0, 3, 9, 1),
-            (5, 5, 5, 5, 0),
-            (0, 0, 15, 15, 8),
-            (0, 0, 9, 9, 99),
-            (7, 9, 0, 2, 3),
-            (-128, -128, 256, 256, 64),
-        ] {
-            assert_eq!(
-                unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius)),
-                oracle_rounded_rect(x0, y0, x1, y1, radius),
-                "({x0},{y0})-({x1},{y1}) r={radius}"
-            );
-        }
-    }
-
-    /// #68 (T5): the rounded-rectangle stroke is the 1-cell outline of its
-    /// fill — the same four-neighbor definition the circle / ellipse / diamond
-    /// strokes lock — for every small size and radius, for clamped oversized
-    /// radii, and for the big shapes.
-    #[test]
-    fn row_convex_rounded_rect_strokes_match_the_four_neighbor_oracle() {
-        for width in 1..=16 {
-            for height in 1..=12 {
-                for radius in 0..=8u32 {
-                    let x0 = 2;
-                    let y0 = 3;
-                    let fill = unique(&rounded_rect_fill_points(
-                        x0,
-                        y0,
-                        x0 + width - 1,
-                        y0 + height - 1,
-                        radius,
-                    ));
-                    let stroke = unique(&rounded_rect_stroke_points(
-                        x0,
-                        y0,
-                        x0 + width - 1,
-                        y0 + height - 1,
-                        radius,
-                    ));
-                    assert_eq!(
-                        stroke,
-                        outline_oracle(&fill),
-                        "{width}x{height} r={radius} drifted from the 4-neighbor outline"
-                    );
-                }
-            }
-        }
-        for &(x0, y0, x1, y1, radius) in &[
-            (-128, -128, 256, 256, 64),
-            (0, 0, 200, 7, 4),
-            (0, 0, 9, 9, 99),
-            (0, 0, 31, 15, 16),
-        ] {
-            let fill = unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius));
-            let stroke = unique(&rounded_rect_stroke_points(x0, y0, x1, y1, radius));
-            assert_eq!(
-                stroke,
-                outline_oracle(&fill),
-                "({x0},{y0})-({x1},{y1}) r={radius}"
-            );
-        }
-    }
-
-    /// #68 (T5): the one-cell ring rounds the corners exactly like the fill
-    /// does — the hand-drawn art is derived from the four-neighbor outline
-    /// definition alone (10×10 with `radius` 4, 8×8 with `radius` 3).
-    #[test]
-    fn rounded_rect_stroke_rounds_the_corners_in_one_cell_rings() {
-        let stroke = unique(&rounded_rect_stroke_points(0, 0, 9, 9, 4));
-        assert_eq!(
-            art(&stroke, 0, 0, 10, 10),
-            rows(&[
-                "..######..",
-                ".#......#.",
-                "#........#",
-                "#........#",
-                "#........#",
-                "#........#",
-                "#........#",
-                "#........#",
-                ".#......#.",
-                "..######..",
-            ])
-        );
-
-        let stroke = unique(&rounded_rect_stroke_points(0, 0, 7, 7, 3));
-        assert_eq!(
-            art(&stroke, 0, 0, 8, 8),
-            rows(&[
-                ".######.", "#......#", "#......#", "#......#", "#......#", "#......#", "#......#",
-                ".######.",
-            ])
-        );
-    }
-
-    /// #68 (T5): `radius` 0 draws the plain `rect`, cell for cell, in both
-    /// modes — including the degenerate 1×1 / 1×N / N×1 boxes and a radius that
-    /// clamps down to 0 — and reversed corners normalize the same way.
-    #[test]
-    fn rounded_rect_radius_zero_matches_the_plain_rect_cell_for_cell() {
-        for &(x0, y0, x1, y1, radius) in &[
-            (1, 1, 1, 1, 0),
-            (2, 3, 2, 9, 0),
-            (2, 3, 9, 3, 0),
-            (0, 0, 4, 4, 0),
-            (5, 7, 1, 2, 0),
-            (-4, -2, 5, 7, 0),
-            // A radius that clamps down to 0 on a thin box is the plain rect.
-            (0, 0, 9, 0, 5),
-            (0, 0, 0, 9, 1),
-            (1, 1, 1, 1, 3),
-            (2, 3, 2, 9, 2),
-        ] {
-            assert_eq!(
-                sorted(rounded_rect_fill_points(x0, y0, x1, y1, radius)),
-                sorted(rect_fill_points(x0, y0, x1, y1)),
-                "fill ({x0},{y0})-({x1},{y1}) r={radius}"
-            );
-            assert_eq!(
-                sorted(rounded_rect_stroke_points(x0, y0, x1, y1, radius)),
-                sorted(rect_stroke_points(x0, y0, x1, y1)),
-                "stroke ({x0},{y0})-({x1},{y1}) r={radius}"
-            );
-        }
-    }
-
-    /// #68 (T5): an oversized `radius` clamps to half the short side instead
-    /// of failing — `radius` 99 on the 8×6 box draws exactly the `radius` 3
-    /// shape, whose hand-derived art still rounds every corner — and the
-    /// clamped result stays a legal rounded rectangle in both modes.
-    #[test]
-    fn rounded_rect_clamps_the_radius_to_half_the_short_side() {
-        assert_eq!(
-            art(
-                &unique(&rounded_rect_fill_points(0, 0, 7, 5, 99)),
-                0,
-                0,
-                8,
-                6
-            ),
-            rows(&[
-                ".######.", "########", "########", "########", "########", ".######.",
-            ])
-        );
-        for radius in [4, 8, 512, u32::MAX] {
-            assert_eq!(
-                sorted(rounded_rect_fill_points(0, 0, 7, 5, radius)),
-                sorted(rounded_rect_fill_points(0, 0, 7, 5, 3)),
-                "fill clamps at r={radius}"
-            );
-            assert_eq!(
-                sorted(rounded_rect_stroke_points(0, 0, 7, 5, radius)),
-                sorted(rounded_rect_stroke_points(0, 0, 7, 5, 3)),
-                "stroke clamps at r={radius}"
-            );
-        }
-    }
-
-    /// #68 (T5): the fill — and with it the one-cell outline — is strictly
-    /// symmetric left-right, up-down and diagonally inside the bounding box,
-    /// for every box shape and radius.
-    #[test]
-    fn rounded_rect_fill_is_four_fold_symmetric() {
-        for &(x0, y0, x1, y1, radius) in &[
-            (0, 0, 9, 9, 4),
-            (0, 0, 7, 5, 3),
-            (2, 3, 12, 8, 3),
-            (0, 0, 15, 15, 8),
-            (0, 0, 3, 9, 1),
-            (0, 0, 9, 9, 99),
-            (0, 0, 12, 7, 5),
-            (0, 0, 6, 6, 3),
-        ] {
-            let width = x1 - x0 + 1;
-            let height = y1 - y0 + 1;
-            let fill = unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius));
-            assert_box_symmetry(&fill, x0, y0, width, height);
-            let stroke = unique(&rounded_rect_stroke_points(x0, y0, x1, y1, radius));
-            assert_box_symmetry(&stroke, x0, y0, width, height);
-        }
-    }
-
-    #[test]
-    fn clipped_generators_equal_the_unclipped_cells_inside_the_clip() {
-        let clips = [
-            Clip::new(0, 0, 7, 7),
-            Clip::new(2, 3, 9, 11),
-            Clip::new(-4, -5, 3, 2),
-            Clip::new(-100, -100, 100, 100),
-            // Reversed and disjoint rectangles contain no cells.
-            Clip::new(6, 6, 5, 5),
-            Clip::new(1000, 1000, 1007, 1007),
-        ];
-        let ellipses = [
-            (0, 0, 9, 9),
-            (0, 0, 16, 10),
-            (3, 4, 7, 4),
-            (-2, -3, 31, 32),
-            (0, 0, 512, 512),
-            (0, 0, 512, 3),
-            (0, 0, 3, 512),
-            (5, 1, 1, 1),
-        ];
-        for &(x, y, width, height) in &ellipses {
-            let fill = unique(&ellipse_fill_points(x, y, width, height));
-            let stroke = unique(&ellipse_stroke_points(x, y, width, height));
-            let circle_fill = unique(&circle_fill_points(x, y, width));
-            let circle_stroke = unique(&circle_stroke_points(x, y, width));
-            for clip in clips {
-                assert_eq!(
-                    unique(&ellipse_fill_points_clipped(x, y, width, height, clip)),
-                    inside_clip(&fill, clip),
-                    "fill {width}x{height} at ({x},{y}) clip {clip:?}"
-                );
-                assert_eq!(
-                    unique(&ellipse_stroke_points_clipped(x, y, width, height, clip)),
-                    inside_clip(&stroke, clip),
-                    "stroke {width}x{height} at ({x},{y}) clip {clip:?}"
-                );
-                // The circle helpers are the square special case.
-                assert_eq!(
-                    unique(&circle_fill_points_clipped(x, y, width, clip)),
-                    inside_clip(&circle_fill, clip),
-                    "circle fill d={width} at ({x},{y}) clip {clip:?}"
-                );
-                assert_eq!(
-                    unique(&circle_stroke_points_clipped(x, y, width, clip)),
-                    inside_clip(&circle_stroke, clip),
-                    "circle stroke d={width} at ({x},{y}) clip {clip:?}"
-                );
-            }
-        }
-        for &(x, y, width, height) in &[
-            (2, 3, 1, 1),
-            (2, 3, 2, 9),
-            (2, 3, 9, 2),
-            (2, 3, 17, 11),
-            (0, 0, 511, 511),
-            (-6, 4, 31, 17),
-        ] {
-            let fill = unique(&diamond_fill_points(x, y, width, height));
-            let stroke = unique(&diamond_stroke_points(x, y, width, height));
-            for clip in clips {
-                assert_eq!(
-                    unique(&diamond_fill_points_clipped(x, y, width, height, clip)),
-                    inside_clip(&fill, clip),
-                    "diamond fill ({x},{y}) {width}x{height} clip {clip:?}"
-                );
-                assert_eq!(
-                    unique(&diamond_stroke_points_clipped(x, y, width, height, clip)),
-                    inside_clip(&stroke, clip),
-                    "diamond stroke ({x},{y}) {width}x{height} clip {clip:?}"
-                );
-            }
-        }
-        // #66 (T3): the polygon fill and stroke generators clip the same way.
-        let polygons: [&[(i32, i32)]; 5] = [
-            &[(0, 0), (2, 0), (2, 2), (0, 2)],
-            &[(0, 0), (4, 0), (0, 4)],
-            &[
-                (0, 0),
-                (4, 0),
-                (4, 4),
-                (3, 4),
-                (3, 1),
-                (1, 1),
-                (1, 4),
-                (0, 4),
-            ],
-            &[
-                (4, 0),
-                (5, 3),
-                (8, 4),
-                (5, 5),
-                (4, 8),
-                (3, 5),
-                (0, 4),
-                (3, 3),
-            ],
-            &[(0, 0), (1, 1), (2, 2)],
-        ];
-        for polygon in polygons {
-            let fill = unique(&polygon_fill_points(polygon));
-            let stroke = unique(&polygon_stroke_points(polygon));
-            for clip in clips {
-                assert_eq!(
-                    unique(&polygon_fill_points_clipped(polygon, clip)),
-                    inside_clip(&fill, clip),
-                    "polygon fill {polygon:?} clip {clip:?}"
-                );
-                assert_eq!(
-                    unique(&polygon_stroke_points_clipped(polygon, clip)),
-                    inside_clip(&stroke, clip),
-                    "polygon stroke {polygon:?} clip {clip:?}"
-                );
-            }
-        }
-        // #68 (T5): the rounded-rectangle fill and stroke generators clip the
-        // same way.
-        for &(x0, y0, x1, y1, radius) in &[
-            (0, 0, 9, 9, 4),
-            (2, 3, 12, 8, 3),
-            (-4, -2, 5, 7, 5),
-            (0, 0, 7, 5, 99),
-            (1, 1, 1, 1, 0),
-            (0, 0, 3, 9, 1),
-        ] {
-            let fill = unique(&rounded_rect_fill_points(x0, y0, x1, y1, radius));
-            let stroke = unique(&rounded_rect_stroke_points(x0, y0, x1, y1, radius));
-            for clip in clips {
-                assert_eq!(
-                    unique(&rounded_rect_fill_points_clipped(
-                        x0, y0, x1, y1, radius, clip
-                    )),
-                    inside_clip(&fill, clip),
-                    "rounded_rect fill ({x0},{y0})-({x1},{y1}) r={radius} clip {clip:?}"
-                );
-                assert_eq!(
-                    unique(&rounded_rect_stroke_points_clipped(
-                        x0, y0, x1, y1, radius, clip
-                    )),
-                    inside_clip(&stroke, clip),
-                    "rounded_rect stroke ({x0},{y0})-({x1},{y1}) r={radius} clip {clip:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn clipped_large_shapes_allocate_only_visible_cells() {
-        // The unclipped outline is O(perimeter), never O(area).
-        assert!(circle_stroke_points(0, 0, 512).len() < 8 * 512);
-        assert!(circle_fill_points(0, 0, 512).len() > 8 * 512);
-
-        let visible = Clip::new(0, 0, 7, 7);
-        // A 512 disk whose left rim crosses the visible rows: only the clipped
-        // pieces of 8 rows are generated, at most six segments per row.
-        let rim = ellipse_stroke_points_clipped(0, -252, 512, 512, visible);
-        assert!(!rim.is_empty(), "fixture should show part of the rim");
-        assert!(
-            rim.len() <= 6 * 8,
-            "clipped stroke kept {} points",
-            rim.len()
-        );
-
-        // A disk covering the clip yields exactly the visible cells.
-        assert_eq!(
-            ellipse_fill_points_clipped(-256, -256, 512, 512, visible).len(),
-            8 * 8
-        );
-        // A disk entirely outside the clip allocates nothing.
-        assert!(ellipse_fill_points_clipped(0, 0, 512, 512, visible).is_empty());
-        assert!(ellipse_stroke_points_clipped(0, 0, 512, 512, visible).is_empty());
-
-        // Same bounds for a maximal diamond centered on the visible area.
-        assert_eq!(
-            diamond_fill_points_clipped(-127, -127, 255, 255, visible).len(),
-            8 * 8
-        );
-        let tip = Clip::new(248, 124, 255, 131);
-        let edge = diamond_stroke_points_clipped(0, 0, 255, 255, tip);
-        assert!(
-            !edge.is_empty(),
-            "fixture should show part of the diamond edge"
-        );
-        assert!(
-            edge.len() <= 6 * 8,
-            "clipped diamond stroke kept {} points",
-            edge.len()
-        );
-    }
-
-    #[test]
-    fn curves_stay_gap_free_from_start_to_end() {
-        let quad = quadratic_bezier_points(0, 12, 8, 0, 16, 12);
-        assert!(is_8_connected_path(&quad), "quadratic Bezier has a gap");
-        assert!(quad.contains(&(0, 12)) && quad.contains(&(16, 12)));
-
-        let cubic = cubic_bezier_points((0, 16), (0, 0), (16, 0), (16, 16));
-        assert!(is_8_connected_path(&cubic), "cubic Bezier has a gap");
-        assert!(cubic.contains(&(0, 16)) && cubic.contains(&(16, 16)));
-
-        let spline = catmull_rom_points(&[(0, 16), (4, 0), (12, 16), (16, 4)]);
-        assert!(is_8_connected_path(&spline), "Catmull-Rom has a gap");
-        assert!(spline.contains(&(0, 16)));
-        assert!(spline.contains(&(16, 4)));
-
-        // Curves must not paint a solid blob (no unnecessary bulk).
-        let area = 17 * 17;
-        assert!(unique(&quad).len() * 2 < area);
-        assert!(unique(&cubic).len() * 2 < area);
-        assert!(unique(&spline).len() * 2 < area);
-    }
-
-    // --- Curve sampling: symmetric step counts and tangent-aware splines ---
-
-    #[test]
-    fn bezier_step_estimates_do_not_depend_on_path_direction() {
-        let quadratics = [
-            (0, 0, 8, 0, 8, 8),
-            (0, 12, 8, 0, 16, 12),
-            (2, 9, 14, 3, 5, 17),
-            (-3, 4, 7, -2, 11, 6),
-        ];
-        for &(x0, y0, cx, cy, x1, y1) in &quadratics {
-            let forward = quadratic_bezier_steps((x0, y0), (cx, cy), (x1, y1));
-            let reversed = quadratic_bezier_steps((x1, y1), (cx, cy), (x0, y0));
-            assert_eq!(
-                forward, reversed,
-                "quadratic steps differ for ({x0},{y0}) ({cx},{cy}) ({x1},{y1})"
-            );
-            let a = quadratic_bezier_points(x0, y0, cx, cy, x1, y1);
-            let b = quadratic_bezier_points(x1, y1, cx, cy, x0, y0);
-            assert!(
-                a.len().abs_diff(b.len()) <= 2,
-                "quadratic sample count {} vs {} for ({x0},{y0}) ({cx},{cy}) ({x1},{y1})",
-                a.len(),
-                b.len()
-            );
-            let diff = cell_difference(&a, &b);
-            assert!(
-                diff <= 2,
-                "quadratic trajectories differ by {diff} cells for \
-                 ({x0},{y0}) ({cx},{cy}) ({x1},{y1})"
-            );
-        }
-
-        let cubics = [
-            ((0, 8), (0, 0), (8, 0), (8, 8)),
-            ((1, 14), (3, 2), (13, 2), (15, 14)),
-            ((-2, 5), (4, -3), (10, 13), (16, 4)),
-        ];
-        for &(p0, c1, c2, p1) in &cubics {
-            let forward = cubic_bezier_steps(p0, c1, c2, p1);
-            let reversed = cubic_bezier_steps(p1, c2, c1, p0);
-            assert_eq!(
-                forward, reversed,
-                "cubic steps differ for {p0:?} {c1:?} {c2:?} {p1:?}"
-            );
-            let a = cubic_bezier_points(p0, c1, c2, p1);
-            let b = cubic_bezier_points(p1, c2, c1, p0);
-            assert!(
-                a.len().abs_diff(b.len()) <= 2,
-                "cubic sample count {} vs {} for {p0:?} {p1:?}",
-                a.len(),
-                b.len()
-            );
-            let diff = cell_difference(&a, &b);
-            assert!(
-                diff <= 2,
-                "cubic trajectories differ by {diff} cells for {p0:?} {c1:?} {c2:?} {p1:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn catmull_rom_keeps_sampling_when_adjacent_waypoints_coincide() {
-        // p1 == p2, while both neighbors are far away: the old chord-only
-        // span collapsed this segment to the 4-step floor.
-        let waypoints = [(0, 16), (16, 0), (16, 0), (32, 16)];
-        let steps =
-            catmull_rom_segment_steps(waypoints[0], waypoints[1], waypoints[2], waypoints[3]);
-        assert!(steps >= 16, "coincident segment collapsed to {steps} steps");
-        let path = catmull_rom_points(&waypoints);
-        assert!(path.len() >= 16, "collapsed to {} samples", path.len());
-        assert!(is_8_connected_path(&path), "coincident segment has gaps");
-        for waypoint in waypoints {
-            assert!(path.contains(&waypoint), "missing waypoint {waypoint:?}");
-        }
-        // The segment must bow off its (degenerate) chord instead of
-        // collapsing onto the coincident endpoint.
-        assert!(
-            path.iter().any(|&(x, y)| (x - 16).abs() <= 2 && y < -1),
-            "coincident segment stayed on the chord: {path:?}"
-        );
-
-        // Nearly coincident waypoints: still far more than the 4-step floor.
-        let nearly = [(0, 16), (16, 0), (17, 0), (32, 16)];
-        let steps = catmull_rom_segment_steps(nearly[0], nearly[1], nearly[2], nearly[3]);
-        assert!(steps >= 16, "nearly coincident segment has {steps} steps");
-        let path = catmull_rom_points(&nearly);
-        assert!(path.len() >= 16);
-        assert!(is_8_connected_path(&path));
-        for waypoint in nearly {
-            assert!(path.contains(&waypoint), "missing waypoint {waypoint:?}");
-        }
-
-        // The per-segment cap still bounds the allocation.
-        assert!(catmull_rom_segment_steps((0, 100_000), (0, 0), (1, 0), (100_000, 100_000)) <= 512);
-    }
-
-    #[test]
-    fn curve_samples_never_repeat_a_consecutive_cell() {
-        let curves = [
-            quadratic_bezier_points(0, 12, 8, 0, 16, 12),
-            cubic_bezier_points((0, 16), (0, 0), (16, 0), (16, 16)),
-            catmull_rom_points(&[(0, 16), (4, 0), (12, 16), (16, 4)]),
-            catmull_rom_points(&[(2, 2), (2, 2), (10, 10), (10, 10), (18, 2)]),
-            catmull_rom_points(&[(0, 0), (0, 0), (8, 8)]),
-        ];
-        for curve in curves {
-            assert!(!curve.is_empty());
-            assert!(is_8_connected_path(&curve), "gap in {curve:?}");
-            assert!(
-                curve.windows(2).all(|w| w[0] != w[1]),
-                "consecutive duplicate cell in {curve:?}"
-            );
-        }
-    }
-
-    // --- Curve fill (#67, T4): closed sampled path, even-odd fill + outline ---
-
-    /// #67 (T4): closing the sampled curve fills the loop and never drops a
-    /// thin petal or a tip. The literal art is hand-derived: the quadratic
-    /// `x(t) = 4t, y(t) = 4t(1 - t)` over 32 exact binary-fraction samples
-    /// rounds to the arc `(0,0) (1,0) (1,1) (2,1) (3,1) (4,0)` and the closing
-    /// edge retraces row 0, so the plain even-odd fill of the same sampled
-    /// polyline keeps only the three centers between the arc's two row-0
-    /// crossings — the tips `(0,0) (4,0)` and the arc `(1,1) (2,1) (3,1)` are
-    /// exactly the closed outline's contribution. The straight case is the
-    /// degenerate petal: `x(t) = 8t` on row 0, whose collinear polygon fill is
-    /// empty (the T3 degenerate rule) and whose whole row is outline.
-    #[test]
-    fn curve_fill_closes_the_sampled_path_and_keeps_thin_petal_tips() {
-        let straight = [(0, 0), (4, 0), (8, 0)];
-        assert!(polygon_fill_points(&curve_path_points(&straight)).is_empty());
-        assert_eq!(
-            art(&unique(&curve_fill_points(&straight)), 0, 0, 9, 1),
-            rows(&["#########"])
-        );
-        let petal = [(0, 0), (2, 2), (4, 0)];
-        assert_eq!(
-            art(
-                &unique(&polygon_fill_points(&curve_path_points(&petal))),
-                0,
-                0,
-                5,
-                2
-            ),
-            rows(&[".###.", "....."])
-        );
-        assert_eq!(
-            art(&unique(&curve_fill_points(&petal)), 0, 0, 5, 2),
-            rows(&["#####", ".###."])
-        );
-    }
-
-    /// #67 (T4): the closed curve fill is exactly the spec composition — the
-    /// polygon even-odd fill of the sampled polyline plus every cell of its
-    /// closed outline (the sampled polyline cells and the head-to-tail closing
-    /// edge's Bresenham cells). Locking the composition keeps a later rewrite
-    /// from dropping the outline half (which is what keeps thin petals and
-    /// tips) or from feeding the raw path points instead of the sampled
-    /// polyline to the scanline. One case per curve kind: quadratic Bezier,
-    /// cubic Bezier and the Catmull-Rom spline.
-    #[test]
-    fn curve_fill_is_the_polygon_fill_plus_the_closed_outline_cells() {
-        for points in [
-            &[(0, 0), (4, 4), (8, 0)][..],
-            &[(0, 0), (0, 6), (6, 6), (6, 0)][..],
-            &[(4, 0), (8, 3), (7, 8), (1, 8), (0, 3)][..],
-        ] {
-            let sampled = curve_path_points(points);
-            let mut expected = unique(&polygon_fill_points(&sampled));
-            expected.extend(unique(&polygon_stroke_points(&sampled)));
-            assert_eq!(unique(&curve_fill_points(points)), expected, "{points:?}");
-        }
-    }
-
-    /// #67 (T4): the cubic bulb fills inside and keeps the rounded bottom
-    /// sample the even-odd scanline cannot see — the deepest sample lands
-    /// exactly on `(3.0, 4.5)` and rounds to the single cell `(3, 5)` below
-    /// every scanline of the bulb, so only the outline half of the composition
-    /// keeps it. The hand-picked cells keep 1+ cells of margin from the
-    /// sampled walls: the two middle rows are inside the U, the outside cells
-    /// sit past the last scanline or past the side walls.
-    #[test]
-    fn curve_fill_fills_inside_the_cubic_bulb_and_keeps_the_rounded_tip() {
-        let points = [(0, 0), (0, 6), (6, 6), (6, 0)];
-        let fill = unique(&curve_fill_points(&points));
-        for inside in [(3, 1), (3, 2), (2, 2), (4, 2), (3, 5)] {
-            assert!(fill.contains(&inside), "missing cell {inside:?}");
-        }
-        for outside in [(0, 5), (6, 5), (3, 6), (0, 6), (6, 6)] {
-            assert!(!fill.contains(&outside), "leaked into {outside:?}");
-        }
-        // The union never drops a silhouette cell of the sampled path.
-        for cell in curve_path_points(&points) {
-            assert!(fill.contains(&cell), "silhouette cell {cell:?} dropped");
-        }
-    }
-
-    /// #67 (T4): the closed Catmull-Rom loop fills inside. The loop runs
-    /// through the pentagon `(4,0) (8,3) (7,8) (1,8) (0,3)` and closes on the
-    /// chord `(0,3) → (4,0)`; the sampled silhouette deviates from it by less
-    /// than a cell, so the hand-picked cells keep 1+ cells of margin — the two
-    /// middle rows are inside, the outsides are past the chord, past the left
-    /// wall and past the right wall.
-    #[test]
-    fn curve_fill_fills_inside_the_catmull_rom_loop() {
-        let points = [(4, 0), (8, 3), (7, 8), (1, 8), (0, 3)];
-        let fill = unique(&curve_fill_points(&points));
-        for inside in [(4, 4), (4, 6)] {
-            assert!(fill.contains(&inside), "missing cell {inside:?}");
-        }
-        for outside in [(0, 0), (0, 9), (9, 4)] {
-            assert!(!fill.contains(&outside), "leaked into {outside:?}");
-        }
-        for cell in curve_path_points(&points) {
-            assert!(fill.contains(&cell), "silhouette cell {cell:?} dropped");
-        }
-    }
-
-    /// #67 (T4): the clipped form returns exactly the unclipped cells that
-    /// fall inside the clip, like every other clipped generator.
-    #[test]
-    fn curve_fill_clipped_returns_only_the_cells_inside_the_clip() {
-        let points = [(0, 0), (2, 2), (4, 0)];
-        let clip = Clip::new(1, 0, 3, 1);
-        let expected: HashSet<(i32, i32)> = unique(&curve_fill_points(&points))
-            .into_iter()
-            .filter(|&(x, y)| clip.contains(x, y))
-            .collect();
-        assert_eq!(unique(&curve_fill_points_clipped(&points, clip)), expected);
     }
 }

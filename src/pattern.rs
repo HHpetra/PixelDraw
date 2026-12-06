@@ -36,7 +36,7 @@ const BRAND_NAME: &str = "豆图工坊";
 /// Swatch inner width fraction (integer percentage) leaving clean breathing
 /// room on both sides so text never reaches the gap to an adjacent swatch.
 const LEGEND_INNER_PCT: u32 = 88;
-/// Read-only `inspect_canvas` grid preview: one cell block per grid cell, 1px
+/// Read-only grid preview: one cell block per grid cell, 1px
 /// lines on every cell boundary and 0-based coordinate labels outside the grid.
 const GRID_CELL_PX: u32 = 16;
 const GRID_LINE_RGB: [u8; 3] = [0x80, 0x80, 0x80];
@@ -235,17 +235,12 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
     Ok(bytes.into_inner())
 }
 
-/// Render the read-only `inspect_canvas` grid preview for `bounds`
-/// (`[x0, y0, x1, y1]`, inclusive and normalized): one cell block per grid cell
-/// in its bead RGB, 1px grid lines on every cell boundary and 0-based absolute
-/// coordinate labels outside the grid.
-pub fn encode_grid_preview(
-    frame: &CanvasFrame,
-    bounds: [u32; 4],
-) -> Result<Vec<u8>, image::ImageError> {
-    let [x0, y0, x1, y1] = bounds;
-    let span_x = x1 - x0 + 1;
-    let span_y = y1 - y0 + 1;
+/// Render the read-only grid preview of one whole canvas: one cell block per
+/// grid cell in its bead RGB, 1px grid lines on every cell boundary and 0-based
+/// absolute coordinate labels outside the grid.
+pub fn encode_grid_preview(frame: &CanvasFrame) -> Result<Vec<u8>, image::ImageError> {
+    let span_x = frame.width();
+    let span_y = frame.height();
     let pitch = GRID_CELL_PX + 1;
     let grid_w = span_x * pitch + 1;
     let grid_h = span_y * pitch + 1;
@@ -257,7 +252,7 @@ pub fn encode_grid_preview(
     let frame_w = frame.width();
     for row in 0..span_y {
         for col in 0..span_x {
-            let index = ((y0 + row) * frame_w + (x0 + col)) as usize;
+            let index = (row * frame_w + col) as usize;
             let rgb = frame.rgb_at(index).unwrap_or(PAGE_RGB);
             let bx = GRID_LEFT_MARGIN + 1 + col * pitch;
             let by = GRID_TOP_MARGIN + 1 + row * pitch;
@@ -297,7 +292,7 @@ pub fn encode_grid_preview(
     // 0-based absolute coordinates around the outside of the grid using crisp
     // binary pixel glyphs.
     for col in 0..span_x {
-        let text = (x0 + col).to_string();
+        let text = col.to_string();
         let Some((face, scale)) = fit_single_line(&text, GRID_CELL_PX, 7, 1) else {
             continue;
         };
@@ -318,7 +313,7 @@ pub fn encode_grid_preview(
     }
     let left_max_w = GRID_LEFT_MARGIN.saturating_sub(GRID_LABEL_GAP);
     for row in 0..span_y {
-        let text = (y0 + row).to_string();
+        let text = row.to_string();
         let Some((face, scale)) = fit_single_line(&text, left_max_w, 7, 1) else {
             continue;
         };

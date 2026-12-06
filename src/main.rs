@@ -1,6 +1,6 @@
-// The pure `BFP1` codec seam of #79 (T2): encode / decode / `canvas_sha256`.
-// All three entries have production callers now (#80 (T3) hashing, #81 (T4)
-// export, #82 (T5) `verify-log` decoding), so the dead-code allowance is gone.
+// The pure `BFP1` codec seam: encode / decode / `canvas_sha256`.
+// All three entries have production callers (session-log hashing, export,
+// `verify-log` decoding).
 mod bfp;
 mod canvas;
 mod export;
@@ -32,7 +32,7 @@ enum Command {
     Serve {
         output_dir: Option<PathBuf>,
     },
-    /// #82 (T5)：离线校验一份会话日志（可选交叉核对成品 `.bfp`）。
+    /// 离线校验一份会话日志（可选交叉核对成品 `.bfp`）。
     VerifyLog {
         log_path: PathBuf,
         bfp: Option<PathBuf>,
@@ -47,7 +47,7 @@ enum Action {
     Serve {
         output_dir: PathBuf,
     },
-    /// #82 (T5)：离线校验一份会话日志（可选交叉核对成品 `.bfp`）。
+    /// 离线校验一份会话日志（可选交叉核对成品 `.bfp`）。
     VerifyLog {
         log_path: PathBuf,
         bfp: Option<PathBuf>,
@@ -70,7 +70,7 @@ where
 {
     let mut args = args.into_iter();
     // `verify-log` is a subcommand: it is recognized as the first argument
-    // only, and everything after it belongs to its own parser (#82 (T5)).
+    // only, and everything after it belongs to its own parser.
     let first = args.next();
     if matches!(first.as_ref(), Some(arg) if arg.as_ref() == OsStr::new("verify-log")) {
         return parse_verify_args(args);
@@ -96,7 +96,7 @@ where
     Ok(Command::Serve { output_dir })
 }
 
-/// Parse the arguments after the `verify-log` subcommand (#82 (T5)).
+/// Parse the arguments after the `verify-log` subcommand.
 ///
 /// The log path is the one required positional argument and `--bfp` consumes
 /// the next argument verbatim — exactly like `--output-dir` does, so a later
@@ -169,7 +169,7 @@ fn resolve_action(
         Command::Serve { output_dir: None } => Action::Serve {
             output_dir: current_dir()?.join("output"),
         },
-        // #82 (T5)：`verify-log` 是纯只读校验，不碰工作目录 —— 与 `--help` /
+        // `verify-log` 是纯只读校验，不碰工作目录 —— 与 `--help` /
         // `--version` / 显式 `--output-dir` 同级，`current_dir` 一次都不调用。
         Command::VerifyLog { log_path, bfp } => Action::VerifyLog { log_path, bfp },
     })
@@ -190,7 +190,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Action::Serve { output_dir } => {
             // The built-in color-card pack is validated before the server
             // starts: a broken pack refuses startup with its clear reason
-            // instead of surfacing mid-call (#78 (T1)).
+            // instead of surfacing mid-call.
             palette::load_mard_221()?;
 
             tracing_subscriber::fmt()
@@ -203,7 +203,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let service = PixelDraw::new(output_dir).serve(stdio()).await?;
             service.waiting().await?;
         }
-        // #82 (T5)：CLI 层只做文本输出与退出码，校验逻辑全在
+        // CLI 层只做文本输出与退出码，校验逻辑全在
         // [`verify::verify_log`] 里。
         Action::VerifyLog { log_path, bfp } => {
             match verify::verify_log(&log_path, bfp.as_deref()) {
@@ -374,7 +374,7 @@ mod tests {
         );
     }
 
-    /// #82 (T5)：`verify-log` 子命令解析为独立的 [`Command::VerifyLog`] ——
+    /// `verify-log` 子命令解析为独立的 [`Command::VerifyLog`] ——
     /// 日志路径是唯一必填的位置参数，`--bfp` 可选且消耗下一个参数作为 `.bfp`
     /// 路径；两个路径都逐字保留（不规范化），`--bfp` 后给覆盖先给，`--help` /
     /// `--version` 仍然随时短路（与根解析器一致）。
@@ -428,7 +428,7 @@ mod tests {
         );
     }
 
-    /// #82 (T5)：`verify-log` 的参数错误 —— 缺日志路径、`--bfp` 缺值 / 空值、
+    /// `verify-log` 的参数错误 —— 缺日志路径、`--bfp` 缺值 / 空值、
     /// 未知选项与多余位置参数 —— 全部返回可读的中文原因加同一行用法提示；
     /// `--bfp` 的值照旧吞掉下一个参数（含 `--help`），与 `--output-dir` 的
     /// 既有怪癖一致。
@@ -465,7 +465,7 @@ mod tests {
         );
     }
 
-    /// #82 (T5)：`verify-log` 是纯只读校验，`resolve_action` 不读工作目录 ——
+    /// `verify-log` 是纯只读校验，`resolve_action` 不读工作目录 ——
     /// 与 `--help` / `--version` / 显式 `--output-dir` 同级（spy 计数为 0），
     /// 不可读 cwd 下照样能跑。
     #[test]
@@ -488,7 +488,7 @@ mod tests {
         assert_eq!(reads.get(), 0, "verify-log must not read the cwd");
     }
 
-    /// The usage text printed by `--help` is frozen verbatim. #82 (T5) adds the
+    /// The usage text printed by `--help` is frozen verbatim. adds the
     /// `verify-log` synopsis as one new line; the four existing text lines stay
     /// byte-identical (an explicit frozen-contract assertion update, nothing
     /// deleted or relaxed).

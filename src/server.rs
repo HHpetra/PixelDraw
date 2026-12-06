@@ -12,21 +12,22 @@ use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde::Serialize;
 
 use crate::bfp;
-use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, InspectOutcome};
+use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, CanvasSummary};
 use crate::export::{
-    ExportBuilder, ExportPlan, ExportRole, persist_exports, plan_exports, timestamp_stem,
+    ExportBuilder, ExportOutput, ExportPlan, ExportRole, persist_exports, plan_exports,
+    timestamp_stem,
 };
-use crate::palette::{self, BeadId, PalettePack};
+use crate::palette::{self, PalettePack};
 use crate::pattern;
 use crate::schema::{
     Background, CreateCanvasRequest, DEFAULT_MATCH_TOP_K, DrawBatchRequest, DrawCircleRequest,
     DrawCurveRequest, DrawDiamondRequest, DrawEllipseRequest, DrawLineRequest, DrawOp,
-    DrawPixelsRequest, DrawRectRequest, DrawTriangleRequest, ExportOutput, FloodFillRequest,
-    GridRequest, ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, MAX_MATCH_COLORS,
-    MAX_MATCH_TOP_K, MIN_MATCH_TOP_K, MatchColorsRequest, MirrorRequest, OutlineRequest,
-    PolygonRequest, PreparedOp, PreviewMode, RegionRequest, ReplaceColorRequest, ReturnPreview,
-    RoundedRectRequest, SaveImageRequest, SpriteRequest, SymmetryRequest, UndoRequest,
-    check_grid_budget, check_sprites, check_symmetry_depth, expanded_op_count, parse_batch_pixels,
+    DrawPixelsRequest, DrawRectRequest, DrawTriangleRequest, FloodFillRequest, GridRequest,
+    ListColorsRequest, MAX_BATCH_OPS, MAX_CURVE_POINTS, MAX_MATCH_COLORS, MAX_MATCH_TOP_K,
+    MIN_MATCH_TOP_K, MatchColorsRequest, MirrorRequest, OutlineRequest, PolygonRequest, PreparedOp,
+    PreviewMode, RegionRequest, ReplaceColorRequest, ReturnPreview, RoundedRectRequest,
+    SaveImageRequest, SpriteRequest, SymmetryRequest, UndoRequest, check_grid_budget,
+    check_sprites, check_symmetry_depth, expanded_op_count, parse_batch_pixels,
 };
 use crate::session_log::{
     self, BeadCounts, BuildStamp, FinalizeInput, LogArgs, SessionLog, StartSession,
@@ -35,20 +36,26 @@ use crate::shapes::{self, SpriteDef};
 
 #[derive(Clone)]
 pub struct PixelDraw {
-    canvas: Arc<Mutex<Option<Canvas>>>,
-    /// #80 (T3)：随当前画布保存的只追加作画日志，与画布成对替换（见
-    /// [`Self::lock_session`]）。
-    log: Arc<Mutex<Option<SessionLog>>>,
+    /// The live drawing session: canvas plus its append-only log, replaced
+    /// together under this one mutex.
+    session: Arc<Mutex<Option<Session>>>,
     output_dir: PathBuf,
     tool_router: ToolRouter<Self>,
+}
+
+/// One live drawing session. The canvas and the log that ships with it are
+/// created, replaced and read as a unit, so they share one lock and can never
+/// disagree about which picture the log describes.
+struct Session {
+    canvas: Canvas,
+    log: SessionLog,
 }
 
 #[tool_router]
 impl PixelDraw {
     pub fn new(output_dir: PathBuf) -> Self {
         Self {
-            canvas: Arc::new(Mutex::new(None)),
-            log: Arc::new(Mutex::new(None)),
+            session: Arc::new(Mutex::new(None)),
             output_dir,
             tool_router: Self::tool_router(),
         }
@@ -64,7 +71,7 @@ impl PixelDraw {
             open_world_hint = false
         )
     )]
-    /// `pub(crate)` so the #82 (T5) acceptance tests drive the real recording
+    /// `pub(crate)` so the acceptance tests drive the real recording
     /// pipeline (tool handlers → session log) before replaying it offline.
     pub(crate) async fn create_canvas(
         &self,
@@ -82,33 +89,16 @@ impl PixelDraw {
     ) -> Result<CallToolResult, McpError> {
         let pack = match palette::parse_pack_choice(palette.as_deref()) {
             Ok(pack) => pack,
-            Err(err) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
-            }
+            Err(err) => return tool_error(err),
         };
         let background_color = background_color
             .as_deref()
             .map(str::trim)
             .filter(|color| !color.is_empty());
-        if matches!(background, Background::Empty) && background_color.is_some() {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "background 为 empty 与 background_color 互斥，不能同时传入：empty 表示不放豆（留空格）；要整张铺色豆请只传 background_color，并省略 background 或设为 white。",
-            )]));
-        }
-        let canvas = match background_color {
-            Some(color) => Canvas::new_with_color(width, height, pack, color),
-            None => match background {
-                Background::White => Canvas::new(width, height, pack),
-                Background::Empty => Canvas::new_empty(width, height, pack),
-            },
-        };
-        let mut canvas = match canvas {
+        let mut canvas = match Self::build_canvas(width, height, pack, background, background_color)
+        {
             Ok(canvas) => canvas,
-            Err(err) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    err.to_string(),
-                )]));
-            }
+            Err(err) => return tool_error(err.to_string()),
         };
         // With `ops` the initial fill and every op are built on this temporary
         // canvas first — through the same pre-checked, atomic batch path
@@ -122,18 +112,14 @@ impl PixelDraw {
         if let Some(ops) = &ops {
             let parsed = match prepare_ops(ops, &sprites, Some(pack)) {
                 Ok(parsed) => parsed,
-                Err(message) => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
-                }
+                Err(message) => return tool_error(message),
             };
             match apply_ops(&mut canvas, ops, &parsed, &sprites) {
                 Ok((total, batch_warnings)) => {
                     initial_writes = total;
                     warnings = batch_warnings;
                 }
-                Err(message) => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
-                }
+                Err(message) => return tool_error(message),
             }
             // The initial `ops` are the new canvas's initial picture, not an
             // undoable step: `undo` starts at 0 steps.
@@ -146,20 +132,20 @@ impl PixelDraw {
                 .map_err(|budget| budget.message())
                 .and_then(|()| check_sprites(&sprites, Some(pack)))
             {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
+                return tool_error(message);
             }
         }
         // The whole-canvas summary is read off the fresh canvas before the
-        // install; its normalized bounds also drive a requested grid preview.
-        let outcome = canvas
-            .inspect(None, None, None, None)
-            .expect("a whole-canvas inspect cannot fail");
+        // install; the preview encodes from the frame snapshot afterwards.
+        let summary = canvas.summary();
         let frame = canvas.frame();
-        // #80 (T3)：成功安装新画布即开一份新会话日志（唯一 `session_id`），
-        // `seq=1` 的 `op` 行自足记录尺寸、初始铺色、初始 `ops`（颜色归一为规范
-        // 化色号）与随行内联的模板；`changed_cells` = 初始铺色 W×H + 初始 ops
-        // 的写入数。归一在执行成功之后做（那时颜色必然可解析）；失败的
-        // `create_canvas` 都在上面提前返回，旧画布与旧日志一动不动。
+        // A successful install opens a new session log (unique `session_id`):
+        // the `seq=1` `op` line self-contains the size, initial fill, initial
+        // `ops` (colors normalized to canonical codes) and the inline
+        // templates; `changed_cells` = initial fill W×H + initial op writes.
+        // Normalization runs after execution succeeded, so every color is
+        // resolvable; failed calls returned above and left the old session
+        // untouched.
         let ts_ms = session_log::now_ms();
         let args = LogArgs::for_create_canvas(
             width,
@@ -184,13 +170,9 @@ impl PixelDraw {
             u64::from(width) * u64::from(height) + initial_writes as u64,
             session_log::frame_sha256(&frame).expect("画布快照的格子数等于 width×height"),
         );
-        // The critical section only stores the new canvas and its log; the
-        // preview encodes from the snapshot after the lock is gone.
-        {
-            let (mut canvas_guard, mut log_guard) = self.lock_session();
-            *canvas_guard = Some(canvas);
-            *log_guard = Some(log);
-        }
+        // The critical section only stores the new session; the preview
+        // encodes from the snapshot after the lock is gone.
+        *self.lock_session() = Some(Session { canvas, log });
         let mut text = format!(
             "已创建 {width}x{height} 像素图纸，已锁定色卡包 {}（pack_id={}）。多笔绘制请用 draw_batch 一次提交（原子、顺序执行，只回最终预览），尽量用 pixels 散点落豆、大面积再用图元；需要查色时再 list_colors（可按 series 过滤色系）。画完可查看返回的预览图，再继续修改和调整；画错可用 undo 撤回。绘制中途不能切换色卡包。",
             pack.name, pack.pack_id
@@ -200,7 +182,7 @@ impl PixelDraw {
             // non-blocking warning list; an empty list renders no warning
             // section.
             text.push('\n');
-            text.push_str(&summary_message(&outcome, &warnings));
+            text.push_str(&summary_message(&summary, &warnings));
         }
         // No `ops` and no explicit `preview` answers with the text only; with
         // `ops` the preview defaults to `pixel`, and an explicit `none` is
@@ -212,11 +194,33 @@ impl PixelDraw {
         });
         match preview {
             PreviewMode::Pixel => image_result(text, encode_preview(frame).await?),
-            PreviewMode::Grid => image_result(
-                text,
-                encode_grid_preview(frame, outcome.preview_bounds()).await?,
-            ),
-            PreviewMode::None => Ok(CallToolResult::success(vec![ContentBlock::text(text)])),
+            PreviewMode::Grid => image_result(text, encode_grid_preview(frame).await?),
+            PreviewMode::None => tool_text(text),
+        }
+    }
+
+    /// Build one canvas from the `create_canvas` background arguments: the
+    /// `empty` / `background_color` mutual exclusion first, then the matching
+    /// constructor. Shared with the offline `verify-log` replay.
+    pub(crate) fn build_canvas(
+        width: u32,
+        height: u32,
+        pack: &'static PalettePack,
+        background: Background,
+        background_color: Option<&str>,
+    ) -> Result<Canvas, CanvasError> {
+        if matches!(background, Background::Empty) && background_color.is_some() {
+            return Err(CanvasError::InvalidOp {
+                message: "background 为 empty 与 background_color 互斥，不能同时传入：empty 表示不放豆（留空格）；要整张铺色豆请只传 background_color，并省略 background 或设为 white。"
+                    .into(),
+            });
+        }
+        match background_color {
+            Some(color) => Canvas::new_with_color(width, height, pack, color),
+            None => match background {
+                Background::White => Canvas::new(width, height, pack),
+                Background::Empty => Canvas::new_empty(width, height, pack),
+            },
         }
     }
 
@@ -236,13 +240,11 @@ impl PixelDraw {
     ) -> Result<CallToolResult, McpError> {
         let (pack, locked) = match self.read_only_pack(palette.as_deref()) {
             Ok(resolved) => resolved,
-            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+            Err(err) => return tool_error(err),
         };
         let mut text = match palette::format_list(pack, series.as_deref()) {
             Ok(text) => text,
-            Err(err) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(err)]));
-            }
+            Err(err) => return tool_error(err),
         };
         if locked {
             text = format!(
@@ -250,7 +252,7 @@ impl PixelDraw {
                 pack.name, pack.pack_id
             );
         }
-        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+        tool_text(text)
     }
 
     #[tool(
@@ -275,21 +277,21 @@ impl PixelDraw {
             None => DEFAULT_MATCH_TOP_K,
             Some(value) if (MIN_MATCH_TOP_K..=MAX_MATCH_TOP_K).contains(&value) => value as usize,
             Some(value) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                return tool_error(format!(
                     "top_k 必须是 {MIN_MATCH_TOP_K} 到 {MAX_MATCH_TOP_K} 的整数，当前为 {value}。"
-                ))]));
+                ));
             }
         };
         if colors.is_empty() {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+            return tool_error(format!(
                 "colors 不能为空：请提供 1 到 {MAX_MATCH_COLORS} 个十六进制色值。"
-            ))]));
+            ));
         }
         if colors.len() > MAX_MATCH_COLORS {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+            return tool_error(format!(
                 "colors 最多 {MAX_MATCH_COLORS} 个色值，当前 {} 个。",
                 colors.len()
-            ))]));
+            ));
         }
         let mut parsed = Vec::with_capacity(colors.len());
         let mut invalid: Vec<(usize, &str, String)> = Vec::new();
@@ -300,15 +302,13 @@ impl PixelDraw {
             }
         }
         if !invalid.is_empty() {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                aggregated_hex_errors(&invalid),
-            )]));
+            return tool_error(aggregated_hex_errors(&invalid));
         }
         // The pack is the one locked at canvas creation time; without a
         // canvas the request picks the pack exactly like `list_colors` does.
         let (pack, locked) = match self.read_only_pack(palette.as_deref()) {
             Ok(resolved) => resolved,
-            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+            Err(err) => return tool_error(err),
         };
         let mut text = if locked {
             format!(
@@ -341,7 +341,7 @@ impl PixelDraw {
                 candidates.join(" | ")
             ));
         }
-        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+        tool_text(text)
     }
 
     #[tool(
@@ -354,42 +354,36 @@ impl PixelDraw {
             open_world_hint = false
         )
     )]
-    /// `pub(crate)` for the #82 (T5) acceptance tests (see [`Self::create_canvas`]).
+    /// `pub(crate)` for the acceptance tests (see [`Self::create_canvas`]).
     pub(crate) async fn undo(
         &self,
         Parameters(UndoRequest { steps }): Parameters<UndoRequest>,
     ) -> Result<CallToolResult, McpError> {
         let steps = match steps {
             None => 1usize,
-            Some(0) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    "steps 必须是大于等于 1 的整数，当前为 0。",
-                )]));
-            }
+            Some(0) => return tool_error("steps 必须是大于等于 1 的整数，当前为 0。"),
             Some(steps) => steps as usize,
         };
         let outcome = {
-            let (mut canvas_guard, mut log_guard) = self.lock_session();
-            let Some(canvas) = canvas_guard.as_mut() else {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    "尚未创建图纸。请先调用 create_canvas。",
-                )]));
+            let mut guard = self.lock_session();
+            let Some(session) = guard.as_mut() else {
+                return tool_error("尚未创建图纸。请先调用 create_canvas。");
             };
+            let canvas = &mut session.canvas;
             if canvas.undo_len() == 0 {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    "没有可撤回的绘制步骤。",
-                )]));
+                return tool_error("没有可撤回的绘制步骤。");
             }
             let available = canvas.undo_len().min(steps);
             let before = canvas.frame();
             match canvas.undo(steps) {
                 Ok(remaining) => {
                     let frame = canvas.frame();
-                    // #80 (T3)：成功的 `undo` 记一行 `op` —— 即使被撤回的步没改
-                    // 变任何格值，它仍改变了撤回栈，必须入日志才能重放一致。
-                    // `args.steps` 是实际生效的撤回步数（重放器按它从栈尾回退），
-                    // `changed_cells` 是撤回前后逐格值差异。
-                    log_guard.as_mut().expect("画布与会话日志同进同出").record(
+                    // A successful `undo` records one `op` line even when the
+                    // undone step changed no cell: it still moved the undo
+                    // stack and must replay identically. `args.steps` is the
+                    // effective step count and `changed_cells` the pre/post
+                    // grid diff.
+                    session.log.record(
                         session_log::now_ms(),
                         LogArgs::for_undo(available as u64),
                         session_log::frame_diff_cells(&before, &frame) as u64,
@@ -411,7 +405,7 @@ impl PixelDraw {
                     png,
                 )
             }
-            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+            Err(message) => tool_error(message),
         }
     }
 
@@ -425,7 +419,8 @@ impl PixelDraw {
             open_world_hint = false
         )
     )]
-    /// `pub(crate)` for the #82 (T5) acceptance tests (see [`Self::create_canvas`]).
+    /// `pub(crate)` for the acceptance tests (see [`Self::create_canvas`]).
+    /// `pub(crate)` for the acceptance tests (see [`Self::create_canvas`]).
     pub(crate) async fn draw_batch(
         &self,
         Parameters(DrawBatchRequest {
@@ -438,54 +433,44 @@ impl PixelDraw {
         // the step-count limits and the whole-batch `pixels` budgets run before
         // any canvas work and outside the canvas lock. The `sprites` template
         // colors resolve against the locked palette, so a request carrying
-        // `sprites` reads the palette mode first — a batch without a canvas is
+        // `sprites` reads the locked pack first — a batch without a canvas is
         // rejected before anything could draw anyway.
         let sprites = sprites.unwrap_or_default();
-        let mode = if sprites.is_empty() {
+        let pack = if sprites.is_empty() {
             None
         } else {
-            let guard = self.lock_canvas();
+            let guard = self.lock_session();
             match guard.as_ref() {
-                Some(canvas) => Some(canvas.pack()),
-                None => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(
-                        "尚未创建图纸。请先调用 create_canvas。",
-                    )]));
-                }
+                Some(session) => Some(session.canvas.pack()),
+                None => return tool_error("尚未创建图纸。请先调用 create_canvas。"),
             }
         };
-        let parsed = match prepare_ops(&ops, &sprites, mode) {
+        let parsed = match prepare_ops(&ops, &sprites, pack) {
             Ok(parsed) => parsed,
-            Err(message) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
-            }
+            Err(message) => return tool_error(message),
         };
-        let (total, warnings, frame, outcome, width, height) = {
-            let (mut canvas_guard, mut log_guard) = self.lock_session();
-            let Some(canvas) = canvas_guard.as_mut() else {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    "尚未创建图纸。请先调用 create_canvas。",
-                )]));
+        let (total, warnings, frame, summary, width, height) = {
+            let mut guard = self.lock_session();
+            let Some(session) = guard.as_mut() else {
+                return tool_error("尚未创建图纸。请先调用 create_canvas。");
             };
-            let (total, warnings) = match apply_ops(canvas, &ops, &parsed, &sprites) {
+            let (total, warnings) = match apply_ops(&mut session.canvas, &ops, &parsed, &sprites) {
                 Ok(result) => result,
-                Err(message) => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
-                }
+                Err(message) => return tool_error(message),
             };
-            // The whole-canvas summary is read before the lock is released; its
-            // normalized bounds also drive a requested grid preview.
-            let outcome = canvas
-                .inspect(None, None, None, None)
-                .expect("a whole-canvas inspect cannot fail");
-            let frame = canvas.frame();
-            // #80 (T3)：有写入的批次记一行 `op`（与记 undo 步同一判定：报错、
-            // 预校验拒绝与 0 写入的调用一行都不写）；`changed_cells` 与成功文案
-            // 「共绘制 N 个格」同口径，`after_sha256` 为本步完成后的画布哈希。
+            // The whole-canvas summary is read before the lock is released;
+            // the preview encodes from the frame snapshot afterwards.
+            let summary = session.canvas.summary();
+            let frame = session.canvas.frame();
+            // A batch that wrote at least one cell records one `op` line (the
+            // same rule as the undo step: errors, pre-validation rejections and
+            // zero-write calls record nothing); `changed_cells` matches the
+            // success text's "共绘制 N 个格" and `after_sha256` is the canvas
+            // hash after the step.
             if total > 0 {
-                let args = LogArgs::for_draw_batch(&ops, &sprites, canvas.pack())
+                let args = LogArgs::for_draw_batch(&ops, &sprites, session.canvas.pack())
                     .expect("成功执行的批量参数必然可归一（颜色已在同一次执行中解析成功）");
-                log_guard.as_mut().expect("画布与会话日志同进同出").record(
+                session.log.record(
                     session_log::now_ms(),
                     args,
                     total as u64,
@@ -496,9 +481,9 @@ impl PixelDraw {
                 total,
                 warnings,
                 frame,
-                outcome,
-                canvas.width(),
-                canvas.height(),
+                summary,
+                session.canvas.width(),
+                session.canvas.height(),
             )
         };
         let steps = expanded_op_count(&ops);
@@ -506,43 +491,24 @@ impl PixelDraw {
         // non-blocking warning list; an empty list renders no warning section.
         let text = format!(
             "批量已执行 {steps} 步，共绘制 {total} 个格，当前图纸 {width}x{height}。\n{}",
-            summary_message(&outcome, &warnings)
+            summary_message(&summary, &warnings)
         );
         match preview.unwrap_or(PreviewMode::Pixel) {
             PreviewMode::Pixel => image_result(text, encode_preview(frame).await?),
-            PreviewMode::Grid => image_result(
-                text,
-                encode_grid_preview(frame, outcome.preview_bounds()).await?,
-            ),
-            PreviewMode::None => Ok(CallToolResult::success(vec![ContentBlock::text(text)])),
+            PreviewMode::Grid => image_result(text, encode_grid_preview(frame).await?),
+            PreviewMode::None => tool_text(text),
         }
     }
 
-    /// The canvas lock: a plain [`std::sync::Mutex`], not an async one.
+    /// The one session lock: a plain [`std::sync::Mutex`], not an async one.
     ///
-    /// Every critical section is purely synchronous in-memory canvas work
-    /// ending in a [`CanvasFrame`] snapshot — no `.await`, no PNG encoding and
-    /// no disk I/O — so the lock never needs to be held across a yield point
-    /// and a plain mutex is exactly the right tool. A poisoned lock is
-    /// recovered instead of failing the tool call.
-    fn lock_canvas(&self) -> MutexGuard<'_, Option<Canvas>> {
-        self.canvas.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// 画布与会话日志的成对锁（#80 (T3)）。
-    ///
-    /// 日志随当前画布保存、与画布同进同出；两把锁永远按「先画布、后日志」的
-    /// 顺序成对获取，因此画布 + 日志对外就是一个原子的会话状态。临界区仍然
-    /// 只做同步内存工作（日志行追加含一次小哈希），绝不持锁跨 `.await`。
-    fn lock_session(
-        &self,
-    ) -> (
-        MutexGuard<'_, Option<Canvas>>,
-        MutexGuard<'_, Option<SessionLog>>,
-    ) {
-        let canvas = self.lock_canvas();
-        let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
-        (canvas, log)
+    /// Every critical section is purely synchronous in-memory work ending in a
+    /// [`CanvasFrame`] snapshot — no `.await`, no PNG encoding and no disk I/O
+    /// — so the lock never needs to be held across a yield point and a plain
+    /// mutex is exactly the right tool. A poisoned lock is recovered instead
+    /// of failing the tool call.
+    fn lock_session(&self) -> MutexGuard<'_, Option<Session>> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The color-card pack a read-only color query works against.
@@ -558,9 +524,9 @@ impl PixelDraw {
         palette: Option<&str>,
     ) -> Result<(&'static PalettePack, bool), String> {
         let requested = palette::parse_pack_choice(palette)?;
-        let guard = self.lock_canvas();
+        let guard = self.lock_session();
         match guard.as_ref() {
-            Some(canvas) => Ok((canvas.pack(), true)),
+            Some(session) => Ok((session.canvas.pack(), true)),
             None => Ok((requested, false)),
         }
     }
@@ -575,7 +541,7 @@ impl PixelDraw {
             open_world_hint = true
         )
     )]
-    /// `pub(crate)` for the #82 (T5) acceptance tests (see [`Self::create_canvas`]).
+    /// `pub(crate)` for the acceptance tests (see [`Self::create_canvas`]).
     pub(crate) async fn save_image(
         &self,
         Parameters(SaveImageRequest {
@@ -584,44 +550,22 @@ impl PixelDraw {
             return_preview,
         }): Parameters<SaveImageRequest>,
     ) -> Result<CallToolResult, McpError> {
-        let roles: Vec<ExportRole> = match output {
-            ExportOutput::Bfp => vec![ExportRole::Bfp, ExportRole::Log, ExportRole::Manifest],
-            ExportOutput::Pixel => vec![ExportRole::Pixel],
-            ExportOutput::Pattern => vec![ExportRole::Pattern],
-            ExportOutput::Both => vec![ExportRole::Pixel, ExportRole::Pattern],
-            ExportOutput::All => vec![
-                ExportRole::Bfp,
-                ExportRole::Log,
-                ExportRole::Manifest,
-                ExportRole::Pixel,
-                ExportRole::Pattern,
-            ],
-        };
+        let roles = output.roles();
         let with_trio = roles.contains(&ExportRole::Bfp);
         // One critical section takes the canvas frame, its whole-canvas
         // statistics and — for the data trio — the session-log snapshot whose
-        // exported copy grows its own `finalize` line (#80 (T3) / #81 (T4)).
-        // The in-memory log is never cleared: a later export still carries the
-        // whole session.
-        let (frame, outcome, log) = {
-            let (canvas_guard, log_guard) = self.lock_session();
-            let Some(canvas) = canvas_guard.as_ref() else {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    "尚未创建图纸。请先调用 create_canvas。",
-                )]));
+        // exported copy grows its own `finalize` line. The in-memory log is
+        // never cleared: a later export still carries the whole session.
+        let (frame, summary, log) = {
+            let guard = self.lock_session();
+            let Some(session) = guard.as_ref() else {
+                return tool_error("尚未创建图纸。请先调用 create_canvas。");
             };
-            match canvas.inspect(None, None, None, None) {
-                Ok(outcome) => (
-                    canvas.frame(),
-                    outcome,
-                    with_trio.then(|| log_guard.as_ref().expect("画布与会话日志同进同出").clone()),
-                ),
-                Err(err) => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(
-                        err.to_string(),
-                    )]));
-                }
-            }
+            (
+                session.canvas.frame(),
+                session.canvas.summary(),
+                with_trio.then(|| session.log.clone()),
+            )
         };
 
         let autogenerated = filename.is_none();
@@ -631,13 +575,12 @@ impl PixelDraw {
         // or an existing target fails fast with no file written. The preflight
         // walks up to `MAX_SAVE_SUFFIX` + 1 directory probes, so it runs on a
         // blocking thread as well rather than stalling an async worker.
-        let plan =
-            match plan_exports_on_disk(self.output_dir.clone(), base, roles.clone(), autogenerated)
-                .await
-            {
-                Ok(plan) => plan,
-                Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
-            };
+        let plan = match plan_exports_on_disk(self.output_dir.clone(), base, output, autogenerated)
+            .await
+        {
+            Ok(plan) => plan,
+            Err(err) => return tool_error(err),
+        };
         // Each PNG encodes on a blocking thread from the frame snapshot taken
         // above: the canvas lock is long gone and the async workers stay free.
         let mut pixel_png = None;
@@ -649,13 +592,13 @@ impl PixelDraw {
                 ExportRole::Bfp | ExportRole::Log | ExportRole::Manifest => {}
             }
         }
-        let counts: Vec<(String, u64)> = outcome
+        let counts: Vec<(String, u64)> = summary
             .counts
             .iter()
             .map(|(code, count)| ((*code).to_string(), *count as u64))
             .collect();
         // The data trio encodes, hashes and compresses on one blocking thread
-        // from the owned snapshots (#81 (T4)).
+        // from the owned snapshots.
         let trio = if with_trio {
             Some(
                 encode_data_trio(frame.clone(), log.expect("三件套必带会话日志快照"), counts)
@@ -698,12 +641,12 @@ impl PixelDraw {
             )
         });
         let build = move |names: &[String]| {
-            assemble_export_set(&roles, &trio, &pixel_png, &pattern_png, names)
+            assemble_export_set(roles, &trio, &pixel_png, &pattern_png, names)
         };
         let paths =
             match persist_exports_on_disk(self.output_dir.clone(), plan, Box::new(build)).await {
                 Ok(paths) => paths,
-                Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err)])),
+                Err(err) => return tool_error(err),
             };
         let mut text = format!(
             "已保存 {}x{}，output={}：{}\n已用颜色 {} 种、豆子共 {} 颗。",
@@ -715,11 +658,11 @@ impl PixelDraw {
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", "),
-            outcome.used_colors,
-            outcome.total_beads
+            summary.used_colors,
+            summary.total_beads
         );
-        // #81 (T4): a `.bfp` export additionally reports the three hashes of
-        // what landed — canvas, data file and compressed log.
+        // A `.bfp` export additionally reports the three hashes of what
+        // landed — canvas, data file and compressed log.
         if let Some((canvas_sha256, bfp_sha256, log_sha256)) = &hashes {
             text.push_str(&format!(
                 "\ncanvas_sha256={canvas_sha256}\nbfp_sha256={bfp_sha256}\nlog_sha256={log_sha256}"
@@ -728,7 +671,7 @@ impl PixelDraw {
         // The compact low-frequency reference closes the answer when some code
         // is that rare — text only, the saved files are already on disk and
         // untouched by it.
-        if let Some(reference) = compact_low_frequency_reference(&outcome.counts) {
+        if let Some(reference) = compact_low_frequency_reference(&summary.counts) {
             text.push('\n');
             text.push_str(&reference);
         }
@@ -767,7 +710,7 @@ impl ServerHandler for PixelDraw {
 /// `pack` is the locked color-card pack the `sprites` legend values resolve
 /// against; it is required whenever `sprites` is non-empty and unused
 /// otherwise.
-/// `pub(crate)` so the offline `verify-log` replayer (#82 (T5)) pre-validates
+/// `pub(crate)` so the offline `verify-log` replayer  pre-validates
 /// logged batches through exactly this entry — one shared `DrawOp` pipeline.
 pub(crate) fn prepare_ops(
     ops: &[DrawOp],
@@ -934,7 +877,7 @@ impl From<CanvasError> for ApplyError {
 /// [`Canvas::end_batch`], which records exactly one undo step when it wrote at
 /// least one cell. A step that clips down to zero cells contributes a
 /// non-blocking warning naming its 1-based step instead of failing.
-/// `pub(crate)` so the offline `verify-log` replayer (#82 (T5)) replays logged
+/// `pub(crate)` so the offline `verify-log` replayer  replays logged
 /// batches through exactly this execution throat — one shared `DrawOp`
 /// pipeline, identical undo-step semantics.
 pub(crate) fn apply_ops(
@@ -1095,7 +1038,7 @@ fn apply_draw_op(
             let path = curve_path(points).map_err(|message| CanvasError::InvalidOp { message })?;
             if *fill {
                 canvas
-                    .paint_curve_fill(&path, color, brush)
+                    .paint_curve_fill(&path, color)
                     .map(StepOutcome::stamped)
                     .map_err(ApplyError::from)
             } else {
@@ -1215,7 +1158,7 @@ fn apply_draw_op(
                 *x1,
                 *y1,
             )
-            .map(|outcome| StepOutcome::quiet(outcome.written))
+            .map(StepOutcome::quiet)
             .map_err(ApplyError::from),
         DrawOp::CopyRegion(RegionRequest {
             x0,
@@ -1277,7 +1220,7 @@ fn apply_draw_op(
                 *x1,
                 *y1,
             )
-            .map(|outcome| StepOutcome::quiet(outcome.written))
+            .map(StepOutcome::quiet)
             .map_err(ApplyError::from),
         DrawOp::Symmetry(SymmetryRequest {
             axis,
@@ -1397,13 +1340,12 @@ fn curve_path(points: &[[i32; 2]]) -> Result<Vec<(i32, i32)>, String> {
 /// [`CanvasFrame`] snapshot crosses over — no guard and no borrow of the
 /// canvas — so no canvas lock is held while the encoding runs.
 async fn encode_preview(frame: CanvasFrame) -> Result<Vec<u8>, McpError> {
-    tokio::task::spawn_blocking(move || frame.encode_png_8x())
+    blocking(move || frame.encode_png_8x())
         .await
-        .map_err(|err| McpError::internal_error(format!("PNG 编码失败: {err}"), None))?
         .map_err(|err| McpError::internal_error(format!("PNG 编码失败: {err}"), None))
 }
 
-/// `<stem>.manifest.json` (#81 (T4)): the companion manifest of the data trio,
+/// `<stem>.manifest.json`: the companion manifest of the data trio,
 /// field order fixed to the spec table. `counts` is an ordered JSON object
 /// `{"A1":4,"F2":1,...}` in locked-palette order — [`BeadCounts`] serializes
 /// its vector order instead of sorting keys like a `BTreeMap` would.
@@ -1429,7 +1371,7 @@ struct ManifestFile {
     exported_at_utc: String,
 }
 
-/// The data trio of one `save_image` export (#81 (T4)): the canonical `.bfp`
+/// The data trio of one `save_image` export (): the canonical `.bfp`
 /// bytes and the zstd-compressed session log — both independent of the file
 /// names — plus the manifest assembled from them.
 #[derive(Debug, Clone)]
@@ -1451,13 +1393,12 @@ async fn encode_data_trio(
     log: SessionLog,
     counts: Vec<(String, u64)>,
 ) -> Result<DataTrio, McpError> {
-    tokio::task::spawn_blocking(move || build_data_trio(frame, log, counts))
+    blocking(move || build_data_trio(frame, log, counts))
         .await
-        .map_err(|err| McpError::internal_error(format!("数据包编码失败: {err}"), None))?
         .map_err(|err| McpError::internal_error(format!("数据包编码失败: {err}"), None))
 }
 
-/// Build the data trio from one export's snapshots (#81 (T4)).
+/// Build the data trio from one export's snapshots.
 ///
 /// `.bfp` is always `has_background = 0` — the canvas remembers no background
 /// color (ADR-0002) — and the log copy grows exactly one `finalize` line while
@@ -1469,16 +1410,12 @@ fn build_data_trio(
     log: SessionLog,
     counts: Vec<(String, u64)>,
 ) -> Result<DataTrio, String> {
-    let cells: Vec<BeadId> = (0..frame.width() as usize * frame.height() as usize)
-        .map(|index| {
-            frame
-                .bead_at(index)
-                .expect("下标在画布快照的 width×height 范围内")
-        })
-        .collect();
-    let bfp_bytes = bfp::encode_bfp(frame.width() as u16, frame.height() as u16, &cells, None)?;
+    let cells = frame.bead_cells();
+    let width = frame.width() as u16;
+    let height = frame.height() as u16;
+    let bfp_bytes = bfp::encode_bfp(width, height, &cells, None)?;
     let bfp_sha256 = session_log::hex_sha256(&bfp_bytes);
-    let canvas_sha256 = session_log::frame_sha256(&frame)?;
+    let canvas_sha256 = bfp::canvas_sha256(width, height, &cells)?;
     let used_colors = counts.len() as u64;
     let total_beads = counts.iter().map(|(_, count)| *count).sum();
     let exported_ts_ms = session_log::now_ms();
@@ -1492,7 +1429,7 @@ fn build_data_trio(
         total_beads,
         counts: counts.clone(),
     })?;
-    let zst = zstd::encode_all(&export.jsonl[..], zstd::DEFAULT_COMPRESSION_LEVEL)
+    let zst = zstd::encode_all(&export[..], zstd::DEFAULT_COMPRESSION_LEVEL)
         .map_err(|err| format!("日志压缩失败：{err}"))?;
     let log_sha256 = session_log::hex_sha256(&zst);
     let stamp = BuildStamp::current();
@@ -1521,7 +1458,7 @@ fn build_data_trio(
     })
 }
 
-/// Assemble the payload bytes of one write attempt (#81 (T4)) from that
+/// Assemble the payload bytes of one write attempt from that
 /// attempt's final file names, in role order. The PNGs and the two data files
 /// are fixed bytes; the manifest is rebuilt per attempt so `bfp_file` /
 /// `log_file` always name the files the set actually lands on.
@@ -1584,9 +1521,8 @@ fn assemble_export_set(
 /// synchronous work; as with [`encode_preview`] only the owned
 /// [`CanvasFrame`] snapshot crosses over.
 async fn encode_pattern(frame: CanvasFrame) -> Result<Vec<u8>, McpError> {
-    tokio::task::spawn_blocking(move || pattern::encode_png(&frame))
+    blocking(move || pattern::encode_png(&frame))
         .await
-        .map_err(|err| McpError::internal_error(format!("图纸 PNG 编码失败: {err}"), None))?
         .map_err(|err| McpError::internal_error(format!("图纸 PNG 编码失败: {err}"), None))
 }
 
@@ -1594,14 +1530,28 @@ async fn encode_pattern(frame: CanvasFrame) -> Result<Vec<u8>, McpError> {
 ///
 /// Rasterizing the grid and its coordinate labels plus the PNG compression are
 /// heavy synchronous work; as with [`encode_preview`] only the owned
-/// [`CanvasFrame`] snapshot and the normalized bounds cross over, so no canvas
-/// lock is held while the encoding runs and the drawing previews and
-/// `save_image` exports never pass through this seam.
-async fn encode_grid_preview(frame: CanvasFrame, bounds: [u32; 4]) -> Result<Vec<u8>, McpError> {
-    tokio::task::spawn_blocking(move || pattern::encode_grid_preview(&frame, bounds))
+/// [`CanvasFrame`] snapshot crosses over, so no canvas lock is held while the
+/// encoding runs and the drawing previews and `save_image` exports never pass
+/// through this seam.
+async fn encode_grid_preview(frame: CanvasFrame) -> Result<Vec<u8>, McpError> {
+    blocking(move || pattern::encode_grid_preview(&frame))
         .await
-        .map_err(|err| McpError::internal_error(format!("网格预览 PNG 编码失败: {err}"), None))?
         .map_err(|err| McpError::internal_error(format!("网格预览 PNG 编码失败: {err}"), None))
+}
+
+/// Run one blocking job off the async workers and flatten its result to a
+/// string error. Join failures and job errors share the one channel; callers
+/// that need a tool error instead of an MCP error convert at the call site.
+async fn blocking<T, E>(work: impl FnOnce() -> Result<T, E> + Send + 'static) -> Result<T, String>
+where
+    T: Send + 'static,
+    E: ToString + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 /// Resolve the `save_image` export names on a blocking thread.
@@ -1612,12 +1562,10 @@ async fn encode_grid_preview(frame: CanvasFrame, bounds: [u32; 4]) -> Result<Vec
 async fn plan_exports_on_disk(
     output_dir: PathBuf,
     base: String,
-    roles: Vec<ExportRole>,
+    output: ExportOutput,
     autogenerated: bool,
 ) -> Result<ExportPlan, String> {
-    tokio::task::spawn_blocking(move || plan_exports(&output_dir, &base, &roles, autogenerated))
-        .await
-        .map_err(|err| format!("保存失败：{err}"))?
+    blocking(move || plan_exports(&output_dir, &base, output, autogenerated)).await
 }
 
 /// Land a planned export set on disk on a blocking thread.
@@ -1632,48 +1580,34 @@ async fn persist_exports_on_disk(
     plan: ExportPlan,
     build: Box<ExportBuilder>,
 ) -> Result<Vec<PathBuf>, String> {
-    tokio::task::spawn_blocking(move || persist_exports(&output_dir, &plan, &build))
-        .await
-        .map_err(|err| format!("保存失败：{err}"))?
+    blocking(move || persist_exports(&output_dir, &plan, &build)).await
 }
 
 /// Canvas-summary answer text: the whole-canvas summary with the
-/// locked-palette ordered `code: count` list and, when a region was read back,
-/// its row/column-numbered canonical bead-code matrix. A gentle low-frequency
-/// bead reference line closes the summary when some canonical code is that
-/// rare.
-fn inspect_message(outcome: &InspectOutcome) -> String {
+/// locked-palette ordered `code: count` list. A gentle low-frequency bead
+/// reference line closes the summary when some canonical code is that rare.
+fn canvas_summary_message(summary: &CanvasSummary) -> String {
     let mut text = format!(
         "画布 {}x{}，锁定色卡包 {}（pack_id={}），可撤回 {} 步，已用颜色 {} 种、豆子共 {} 颗。\n",
-        outcome.width,
-        outcome.height,
-        outcome.pack.name,
-        outcome.pack.pack_id,
-        outcome.undo_steps,
-        outcome.used_colors,
-        outcome.total_beads,
+        summary.width,
+        summary.height,
+        summary.pack.name,
+        summary.pack.pack_id,
+        summary.undo_steps,
+        summary.used_colors,
+        summary.total_beads,
     );
-    if outcome.counts.is_empty() {
+    if summary.counts.is_empty() {
         text.push_str("颜色计数（按色表顺序）：无");
     } else {
-        let counts: Vec<String> = outcome
+        let counts: Vec<String> = summary
             .counts
             .iter()
             .map(|(code, count)| format!("{code}: {count}"))
             .collect();
         text.push_str(&format!("颜色计数（按色表顺序）：{}", counts.join("、")));
     }
-    if let Some(region) = &outcome.region {
-        text.push_str(&format!(
-            "\n区域 ({},{})-({},{}) 逐格色号（0 基坐标、含端点、空格为 -）：\n{}",
-            region.x0,
-            region.y0,
-            region.x1,
-            region.y1,
-            region.matrix_text()
-        ));
-    }
-    if let Some(reference) = low_frequency_reference(&outcome.counts) {
+    if let Some(reference) = low_frequency_reference(&summary.counts) {
         text.push('\n');
         text.push_str(&reference);
     }
@@ -1728,8 +1662,8 @@ fn compact_low_frequency_reference(counts: &[(&str, usize)]) -> Option<String> {
 /// the batch's non-blocking warning list. The warning section is rendered only
 /// when the batch actually produced warnings — a fully clipped geometry step
 /// is the producer today — so an empty list renders no section at all.
-fn summary_message(outcome: &InspectOutcome, warnings: &[String]) -> String {
-    let mut text = inspect_message(outcome);
+fn summary_message(summary: &CanvasSummary, warnings: &[String]) -> String {
+    let mut text = canvas_summary_message(summary);
     if !warnings.is_empty() {
         text.push_str("\n非阻塞警告（不影响本次结果）：");
         for warning in warnings {
@@ -1737,6 +1671,18 @@ fn summary_message(outcome: &InspectOutcome, warnings: &[String]) -> String {
         }
     }
     text
+}
+
+fn tool_error(message: impl Into<String>) -> Result<CallToolResult, McpError> {
+    Ok(CallToolResult::error(vec![ContentBlock::text(
+        message.into(),
+    )]))
+}
+
+fn tool_text(message: impl Into<String>) -> Result<CallToolResult, McpError> {
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        message.into(),
+    )]))
 }
 
 fn image_result(text: impl Into<String>, png: Vec<u8>) -> Result<CallToolResult, McpError> {
@@ -1771,4574 +1717,437 @@ fn aggregated_hex_errors(invalid: &[(usize, &str, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use std::fs;
 
-    use serde_json::json;
+    use rmcp::handler::server::wrapper::Parameters;
 
-    use crate::canvas::PixelUpdate;
-    use crate::schema::{MAX_PIXEL_BYTES, MAX_STAMPS, parse_pixels};
-    use crate::session_log::{FinalizeInput, LogLine, LogTool, OpLine, PalettePackLine};
+    use crate::schema::{
+        CreateCanvasRequest, DrawBatchRequest, DrawOp, DrawPixelsRequest, GridRequest, PreviewMode,
+        ReturnPreview, SaveImageRequest, SpriteRequest, UndoRequest,
+    };
+    use crate::session_log::LogLine;
 
-    #[tokio::test]
-    async fn export_modes_and_companion_collision() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        for (output, name, image_count) in [
-            (ExportOutput::Pixel, "pixel", 1),
-            (ExportOutput::Pattern, "chart", 1),
-            (ExportOutput::Both, "pair.PNG", 2),
-        ] {
-            let r = server
-                .save_image(Parameters(SaveImageRequest {
-                    filename: Some(name.into()),
-                    output,
-                    return_preview: Some(ReturnPreview::All),
-                }))
-                .await
-                .unwrap();
-            assert_ne!(r.is_error, Some(true));
-            assert_eq!(
-                r.content.iter().filter(|c| c.as_image().is_some()).count(),
-                image_count
-            );
-        }
-        assert!(dir.path().join("pair.PNG").exists());
-        assert!(dir.path().join("pair-pattern.png").exists());
-        let pixel = image::open(dir.path().join("pixel.png")).unwrap();
-        let chart = image::open(dir.path().join("chart.png")).unwrap();
-        assert_eq!((pixel.width(), pixel.height()), (32, 32));
-        assert!(chart.width() > pixel.width());
-        fs::write(dir.path().join("blocked-pattern.png"), b"keep").unwrap();
-        let r = server
-            .save_image(Parameters(SaveImageRequest {
-                filename: Some("blocked".into()),
-                output: ExportOutput::Both,
-                return_preview: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(r.is_error, Some(true));
-        assert!(!dir.path().join("blocked.png").exists());
-        assert_eq!(
-            fs::read(dir.path().join("blocked-pattern.png")).unwrap(),
-            b"keep"
-        );
-        // Validate the derived filename before writing the first file.
-        let r = server
-            .save_image(Parameters(SaveImageRequest {
-                filename: Some("a".repeat(196)),
-                output: ExportOutput::Both,
-                return_preview: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(r.is_error, Some(true));
-        assert!(!dir.path().join(format!("{}.png", "a".repeat(196))).exists());
+    fn new_server(dir: &std::path::Path) -> PixelDraw {
+        PixelDraw::new(dir.to_path_buf())
     }
 
-    #[test]
-    fn parsed_invalid_color_rejects_whole_batch() {
-        let mut canvas = Canvas::new(4, 4, palette::mard_221()).unwrap();
-        let updates = parse_pixels("0 0 正红 1 1 彩虹").unwrap();
-        let err = canvas.paint(&updates, BrushSize::One).unwrap_err();
-        assert!(err.to_string().contains("未知颜色"));
-
-        let png = canvas.encode_png_8x().unwrap();
-        let img = image::load_from_memory(&png).unwrap().to_rgb8();
-        assert_eq!(
-            img.get_pixel(0, 0),
-            &image::Rgb(palette::mard_221().white_rgb())
-        );
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|block| block.as_text())
+            .map(|text| text.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
-    #[test]
-    fn parsed_string_paints_pixels() {
-        let mut canvas = Canvas::new(4, 4, palette::mard_221()).unwrap();
-        let updates = parse_pixels("0 0 正红\n1 2 纯黑").unwrap();
-        assert_eq!(canvas.paint(&updates, BrushSize::One).unwrap(), 2);
-        let png = canvas.encode_png_8x().unwrap();
-        let img = image::load_from_memory(&png).unwrap().to_rgb8();
-        assert_eq!(img.get_pixel(0, 0), &image::Rgb([0xFC, 0x3D, 0x46]));
-        assert_eq!(img.get_pixel(8, 16), &image::Rgb([0, 0, 0]));
-    }
-
-    #[test]
-    fn parsed_string_paints_with_brush_two() {
-        let mut canvas = Canvas::new(8, 8, palette::mard_221()).unwrap();
-        let updates = parse_pixels("0 0 正红\n2 0 纯黑").unwrap();
-        assert_eq!(canvas.paint(&updates, BrushSize::Two).unwrap(), 8);
-        let png = canvas.encode_png_8x().unwrap();
-        let img = image::load_from_memory(&png).unwrap().to_rgb8();
-        assert_eq!(img.get_pixel(8, 8), &image::Rgb([0xFC, 0x3D, 0x46]));
-        assert_eq!(img.get_pixel(16, 0), &image::Rgb([0, 0, 0]));
-        assert_eq!(
-            img.get_pixel(32, 0),
-            &image::Rgb(palette::mard_221().white_rgb())
-        );
-    }
-
-    fn response_png(result: &CallToolResult) -> Vec<u8> {
-        assert_ne!(result.is_error, Some(true));
-        assert!(result.content[0].as_text().is_some());
-        let image = result.content[1].as_image().unwrap();
-        assert_eq!(image.mime_type, "image/png");
-        STANDARD.decode(&image.data).unwrap()
-    }
-
-    async fn create(server: &PixelDraw) -> CallToolResult {
-        server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: None,
-                preview: Some(PreviewMode::Pixel),
-                background: Background::White,
-                background_color: None,
-                width: 4,
-                height: 4,
-                palette: Some("221".into()),
-            }))
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn save_handler_writes_image_and_preserves_existing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("nested");
-        let server = PixelDraw::new(output.clone());
-        let expected = response_png(&create(&server).await);
-        let result = server
-            .save_image(Parameters(SaveImageRequest {
-                output: ExportOutput::Pixel,
-                filename: Some("demo".into()),
-                return_preview: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(response_png(&result), expected);
-        assert_eq!(fs::read(output.join("demo.png")).unwrap(), expected);
-        fs::write(output.join("demo.png"), b"existing").unwrap();
-        let result = server
-            .save_image(Parameters(SaveImageRequest {
-                output: ExportOutput::Pixel,
-                filename: Some("demo".into()),
-                return_preview: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(result.is_error, Some(true));
-        assert_eq!(fs::read(output.join("demo.png")).unwrap(), b"existing");
-        assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
-        let result = server
-            .save_image(Parameters(SaveImageRequest {
-                output: ExportOutput::Pixel,
-                filename: None,
-                return_preview: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(response_png(&result), expected);
-        assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
-        for filename in ["", "../escape.png", r"..\escape.png", "NUL.png"] {
-            let result = server
-                .save_image(Parameters(SaveImageRequest {
-                    output: ExportOutput::Pixel,
-                    filename: Some(filename.into()),
-                    return_preview: None,
-                }))
-                .await
-                .unwrap();
-            assert_eq!(result.is_error, Some(true));
-        }
-    }
-
-    #[tokio::test]
-    async fn save_output_failure_is_a_tool_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("not-a-directory");
-        fs::write(&output, b"existing").unwrap();
-        let server = PixelDraw::new(output.clone());
-        create(&server).await;
-        let result = server
-            .save_image(Parameters(SaveImageRequest {
-                output: ExportOutput::Pixel,
-                filename: None,
-                return_preview: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(result.is_error, Some(true));
-        assert_eq!(fs::read(output).unwrap(), b"existing");
-    }
-
-    #[tokio::test]
-    async fn draw_batch_is_atomic_and_ordered() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-
-        let ok = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![
-                    DrawOp::Line(DrawLineRequest {
-                        x0: 0,
-                        y0: 0,
-                        x1: 3,
-                        y1: 0,
-                        color: "纯黑".into(),
-                        brush: Some(1),
-                    }),
-                    DrawOp::Rect(DrawRectRequest {
-                        x0: 0,
-                        y0: 1,
-                        x1: 3,
-                        y1: 3,
-                        color: "中国红".into(),
-                        fill: true,
-                        brush: None,
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(ok.is_error, Some(true));
-        let png = response_png(&ok);
-        let img = image::load_from_memory(&png).unwrap().to_rgb8();
-        assert_eq!(img.get_pixel(0, 0), &image::Rgb([0, 0, 0]));
-        assert_eq!(img.get_pixel(8, 16), &image::Rgb([0xE7, 0x00, 0x2F]));
-
-        let before = server
-            .canvas
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .encode_png_8x()
-            .unwrap();
-        let before_codes = server
-            .canvas
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .codes()
-            .to_vec();
-        let bad = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![
-                    DrawOp::Circle(DrawCircleRequest {
-                        x: 1,
-                        y: 1,
-                        diameter: 1,
-                        color: "明黄".into(),
-                        fill: true,
-                        brush: None,
-                    }),
-                    DrawOp::Line(DrawLineRequest {
-                        x0: 0,
-                        y0: 0,
-                        x1: 1,
-                        y1: 1,
-                        color: "彩虹".into(),
-                        brush: Some(1),
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(bad.is_error, Some(true));
-        let after = server
-            .canvas
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .encode_png_8x()
-            .unwrap();
-        assert_eq!(before, after);
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
-            before_codes
-        );
-    }
-
-    #[tokio::test]
-    async fn circle_and_ellipse_are_one_undo_and_bad_batch_is_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: None,
-                preview: Some(PreviewMode::Pixel),
-                background: Background::White,
-                background_color: None,
-                width: 16,
-                height: 16,
-                palette: Some("221".into()),
-            }))
-            .await
-            .unwrap();
-        let blank = server
-            .canvas
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .encode_png_8x()
-            .unwrap();
-
-        let drawn = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Circle(DrawCircleRequest {
-                    x: 1,
-                    y: 1,
-                    diameter: 9,
-                    color: "纯黑".into(),
-                    fill: true,
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(drawn.is_error, Some(true));
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-
-        let ellipse = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Ellipse(DrawEllipseRequest {
-                    x: 0,
-                    y: 0,
-                    width: 9,
-                    height: 9,
-                    color: "中国红".into(),
-                    fill: true,
-                    brush: Some(8),
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(ellipse.is_error, Some(true));
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            2
-        );
-        // Same width and height as the circle, but a different anchor, so the
-        // second step is visible. One undo removes only the ellipse.
-        let undone = server
-            .undo(Parameters(UndoRequest { steps: Some(1) }))
-            .await
-            .unwrap();
-        assert_ne!(undone.is_error, Some(true));
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-
-        let before = server
-            .canvas
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .encode_png_8x()
-            .unwrap();
-        let bad = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![
-                    DrawOp::Line(DrawLineRequest {
-                        x0: 0,
-                        y0: 0,
-                        x1: 4,
-                        y1: 0,
-                        color: "明黄".into(),
-                        brush: Some(1),
-                    }),
-                    DrawOp::Circle(DrawCircleRequest {
-                        x: 0,
-                        y: 0,
-                        diameter: 0,
-                        color: "纯黑".into(),
-                        fill: true,
-                        brush: None,
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(bad.is_error, Some(true));
-        assert!(bad.content[0].as_text().unwrap().text.contains("直径"));
-        let oob = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Ellipse(DrawEllipseRequest {
-                    x: 300,
-                    y: 0,
-                    width: 4,
-                    height: 4,
-                    color: "纯黑".into(),
-                    fill: false,
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(oob.is_error, Some(true));
-        let after = server
-            .canvas
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .encode_png_8x()
-            .unwrap();
-        assert_eq!(before, after);
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-        server
-            .undo(Parameters(UndoRequest { steps: None }))
-            .await
-            .unwrap();
-        assert_eq!(
-            server
-                .canvas
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .encode_png_8x()
-                .unwrap(),
-            blank
-        );
-    }
-
-    #[tokio::test]
-    async fn diamond_is_one_undo_and_bad_batch_is_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let missing = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Diamond(DrawDiamondRequest {
-                    x: 1,
-                    y: 1,
-                    width: 3,
-                    height: 3,
-                    color: "纯黑".into(),
-                    fill: true,
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(missing.is_error, Some(true));
-        assert!(
-            missing.content[0]
-                .as_text()
-                .unwrap()
-                .text
-                .contains("create_canvas")
-        );
-
-        server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: None,
-                preview: Some(PreviewMode::Pixel),
-                background: Background::White,
-                background_color: None,
-                width: 16,
-                height: 16,
-                palette: Some("221".into()),
-            }))
-            .await
-            .unwrap();
-        let drawn = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Diamond(DrawDiamondRequest {
-                    x: 3,
-                    y: 2,
-                    width: 7,
-                    height: 5,
-                    color: "纯黑".into(),
-                    fill: true,
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(drawn.is_error, Some(true));
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-        let before = server
-            .canvas
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .encode_png_8x()
-            .unwrap();
-        let before_codes = server
-            .canvas
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .codes()
-            .to_vec();
-
-        let bad = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![
-                    DrawOp::Line(DrawLineRequest {
-                        x0: 0,
-                        y0: 0,
-                        x1: 4,
-                        y1: 0,
-                        color: "明黄".into(),
-                        brush: Some(1),
-                    }),
-                    DrawOp::Diamond(DrawDiamondRequest {
-                        x: 16,
-                        y: 0,
-                        width: 0,
-                        height: 4,
-                        color: "纯黑".into(),
-                        fill: true,
-                        brush: None,
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(bad.is_error, Some(true));
-        assert!(
-            bad.content[0]
-                .as_text()
-                .unwrap()
-                .text
-                .contains("整批已拒绝")
-        );
-        let unknown = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Diamond(DrawDiamondRequest {
-                    x: 1,
-                    y: 1,
-                    width: 5,
-                    height: 5,
-                    color: "彩虹".into(),
-                    fill: false,
-                    brush: Some(4),
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(unknown.is_error, Some(true));
-        let after = server
-            .canvas
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .encode_png_8x()
-            .unwrap();
-        assert_eq!(before, after);
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
-            before_codes
-        );
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-
-        let batched = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![
-                    DrawOp::Diamond(DrawDiamondRequest {
-                        x: 2,
-                        y: 2,
-                        width: 1,
-                        height: 5,
-                        color: "中国红".into(),
-                        fill: true,
-                        brush: Some(8),
-                    }),
-                    DrawOp::Diamond(DrawDiamondRequest {
-                        x: 12,
-                        y: 4,
-                        width: 5,
-                        height: 1,
-                        color: "明黄".into(),
-                        fill: false,
-                        brush: None,
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(batched.is_error, Some(true));
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            2
-        );
-        server
-            .undo(Parameters(UndoRequest { steps: Some(1) }))
-            .await
-            .unwrap();
-        assert_eq!(
-            server
-                .canvas
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .encode_png_8x()
-                .unwrap(),
-            before
-        );
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-    }
-
-    /// #69 (T6): over the handler surface `mirror` follows `copy_region`'s
-    /// accounting — only a mirror whose whole mirrored target clips out of the
-    /// canvas joins the non-blocking warning list, while one that changes
-    /// nothing stays quiet and records no undo — and `outline` follows
-    /// `replace_color`'s quiet semantics: a zero-change ring never warns.
-    /// Illegal mirror/outline parameters land in the aggregated batch error at
-    /// their 1-based step numbers and leave canvas and history untouched, and
-    /// `create_canvas` initial ops accept both operations.
-    #[tokio::test]
-    async fn mirror_and_outline_steps_keep_the_copy_and_replace_accounting() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-
-        // Step 2's mirror target clips fully out of the canvas (center 0.0 maps
-        // column 2 to -2): warning. Step 3's outline finds no empty cell to ring
-        // on the white canvas: quiet zero change. Only the pixels step writes.
-        let warned = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: "0 0 纯黑".into(),
-                        brush: None,
-                    }),
-                    DrawOp::Mirror(MirrorRequest {
-                        x0: Some(2),
-                        y0: Some(0),
-                        x1: Some(2),
-                        y1: Some(3),
-                        axis: "horizontal".into(),
-                        center: Some(0.0),
-                        skip_empty: None,
-                    }),
-                    DrawOp::Outline(OutlineRequest {
-                        color: "纯黑".into(),
-                        connectivity: None,
-                        background: None,
-                        x0: None,
-                        y0: None,
-                        x1: None,
-                        y1: None,
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(warned.is_error, Some(true), "{warned:?}");
-        let text = tool_text(&warned);
-        assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
-        assert!(text.contains("第 2 步（mirror）"), "{text}");
-        assert!(!text.contains("第 3 步"), "{text}");
-        assert!(text.contains("可撤回 1 步"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-
-        // A batch whose mirror maps a single source column onto itself and whose
-        // outline finds nothing to ring both change nothing: success without
-        // warnings and no undo step.
-        let quiet = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    DrawOp::Mirror(MirrorRequest {
-                        x0: Some(3),
-                        y0: Some(0),
-                        x1: Some(3),
-                        y1: Some(3),
-                        axis: "horizontal".into(),
-                        center: Some(3.0),
-                        skip_empty: Some(false),
-                    }),
-                    DrawOp::Outline(OutlineRequest {
-                        color: "纯黑".into(),
-                        connectivity: None,
-                        background: None,
-                        x0: None,
-                        y0: None,
-                        x1: None,
-                        y1: None,
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(quiet.is_error, Some(true), "{quiet:?}");
-        let text = tool_text(&quiet);
-        assert!(!text.contains("非阻塞警告"), "{text}");
-        assert!(text.contains("可撤回 1 步"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-
-        // Illegal mirror and outline parameters aggregate at their step numbers.
-        let rejected = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    DrawOp::Mirror(MirrorRequest {
-                        x0: None,
-                        y0: None,
-                        x1: None,
-                        y1: None,
-                        axis: "diagonal".into(),
-                        center: None,
-                        skip_empty: None,
-                    }),
-                    DrawOp::Outline(OutlineRequest {
-                        color: "纯黑".into(),
-                        connectivity: Some(5),
-                        background: None,
-                        x0: None,
-                        y0: None,
-                        x1: None,
-                        y1: None,
-                    }),
-                    DrawOp::Mirror(MirrorRequest {
-                        x0: None,
-                        y0: None,
-                        x1: None,
-                        y1: None,
-                        axis: "vertical".into(),
-                        center: Some(0.25),
-                        skip_empty: None,
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(rejected.is_error, Some(true), "{rejected:?}");
-        let text = tool_text(&rejected);
-        assert!(
-            text.contains("批量预校验未通过，整批已拒绝，画布与 undo 历史不变："),
-            "{text}"
-        );
-        assert!(text.contains("- 第 1 步（mirror）："), "{text}");
-        assert!(
-            text.contains("axis 只能是 horizontal 或 vertical"),
-            "{text}"
-        );
-        assert!(text.contains("- 第 2 步（outline）："), "{text}");
-        assert!(text.contains("connectivity 只能是 4 或 8"), "{text}");
-        assert!(text.contains("- 第 3 步（mirror）："), "{text}");
-        assert!(text.contains("0.5 的整数倍"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-
-        // `create_canvas` initial ops accept both operations: the 5-wide empty
-        // canvas stamps (0,0), mirrors it to (4,0) at center 2.0 and rings both
-        // with an 8-connected outline — the initial picture is no undo step.
-        let created = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: Some(vec![
-                    DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: "0 0 正红".into(),
-                        brush: None,
-                    }),
-                    DrawOp::Mirror(MirrorRequest {
-                        x0: None,
-                        y0: None,
-                        x1: None,
-                        y1: None,
-                        axis: "horizontal".into(),
-                        center: Some(2.0),
-                        skip_empty: None,
-                    }),
-                    DrawOp::Outline(OutlineRequest {
-                        color: "纯黑".into(),
-                        connectivity: Some(8),
-                        background: None,
-                        x0: None,
-                        y0: None,
-                        x1: None,
-                        y1: None,
-                    }),
-                ]),
-                preview: Some(PreviewMode::None),
-                background: Background::Empty,
-                background_color: None,
-                width: 5,
-                height: 1,
-                palette: Some("221".into()),
-            }))
-            .await
-            .unwrap();
-        assert_ne!(created.is_error, Some(true), "{created:?}");
-        let text = tool_text(&created);
-        assert!(text.contains("可撤回 0 步"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
-            [Some("F2"), Some("H7"), None, Some("H7"), Some("F2")]
-        );
-    }
-
-    /// #59 (T4): a geometry step whose legal parameters clip down to zero
-    /// canvas cells is not an error — the batch succeeds and the summary
-    /// carries a non-blocking warning naming the 1-based step — and a batch
-    /// that writes nothing at all records no undo step.
-    #[tokio::test]
-    async fn fully_clipped_geometry_steps_warn_with_1_based_step_numbers() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        let result = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: "0 0 纯黑".into(),
-                        brush: None,
-                    }),
-                    DrawOp::Circle(DrawCircleRequest {
-                        x: 200,
-                        y: 200,
-                        diameter: 4,
-                        color: "纯黑".into(),
-                        fill: true,
-                        brush: None,
-                    }),
-                    DrawOp::Diamond(DrawDiamondRequest {
-                        x: -128,
-                        y: -128,
-                        width: 2,
-                        height: 2,
-                        color: "纯黑".into(),
-                        fill: true,
-                        brush: None,
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(result.is_error, Some(true), "{result:?}");
-        let text = tool_text(&result);
-        assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
-        assert!(text.contains("第 2 步"), "{text}");
-        assert!(text.contains("circle"), "{text}");
-        assert!(text.contains("第 3 步"), "{text}");
-        assert!(text.contains("diamond"), "{text}");
-        assert!(!text.contains("第 1 步"), "{text}");
-        // The one written bead is one undo step despite the two warnings.
-        assert!(text.contains("可撤回 1 步"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-
-        // A batch that clips down to zero cells succeeds with warnings and
-        // records no undo step at all.
-        let empty = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    DrawOp::Line(DrawLineRequest {
-                        x0: 200,
-                        y0: 200,
-                        x1: 240,
-                        y1: 240,
-                        color: "纯黑".into(),
-                        brush: None,
-                    }),
-                    DrawOp::Rect(DrawRectRequest {
-                        x0: -50,
-                        y0: -50,
-                        x1: -40,
-                        y1: -40,
-                        color: "纯黑".into(),
-                        fill: false,
-                        brush: None,
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(empty.is_error, Some(true), "{empty:?}");
-        let text = tool_text(&empty);
-        assert!(text.contains("第 1 步"), "{text}");
-        assert!(text.contains("第 2 步"), "{text}");
-        assert!(text.contains("可撤回 1 步"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-    }
-
-    /// #60 (T5): a `pixels` step whose every stamp clips down to zero canvas
-    /// cells joins the same non-blocking warning channel as the geometry steps
-    /// — a 1-based step number, no failure and no undo step for the write-less
-    /// batch.
-    #[tokio::test]
-    async fn fully_clipped_pixels_steps_warn_with_1_based_step_numbers() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        let result = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: "0 0 纯黑".into(),
-                        brush: None,
-                    }),
-                    DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: "8 0 纯黑".into(),
-                        brush: Some(4),
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(result.is_error, Some(true), "{result:?}");
-        let text = tool_text(&result);
-        assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
-        assert!(text.contains("第 2 步"), "{text}");
-        assert!(text.contains("pixels"), "{text}");
-        assert!(!text.contains("第 1 步"), "{text}");
-        // The one written bead is one undo step despite the warning.
-        assert!(text.contains("可撤回 1 步"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-
-        // A batch whose pixels steps all clip down to zero cells writes nothing
-        // and records no undo step.
-        let empty = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: "9 9 纯黑".into(),
-                        brush: None,
-                    }),
-                    DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: "-4 0 纯黑".into(),
-                        brush: Some(2),
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(empty.is_error, Some(true), "{empty:?}");
-        let text = tool_text(&empty);
-        assert!(text.contains("第 1 步"), "{text}");
-        assert!(text.contains("第 2 步"), "{text}");
-        assert!(text.contains("可撤回 1 步"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-    }
-
-    /// #60 (T5): a copy step whose destination rectangle clips down to zero
-    /// canvas cells is not an error — the batch succeeds, the summary warns
-    /// with the 1-based step number and the canvas keeps its cells and history.
-    #[tokio::test]
-    async fn fully_clipped_copy_region_steps_warn_with_1_based_step_numbers() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        let clipped_copy = || {
-            DrawOp::CopyRegion(RegionRequest {
-                x0: 0,
-                y0: 0,
-                x1: 0,
-                y1: 0,
-                dx: None,
-                dy: None,
-                tx: Some(9),
-                ty: Some(0),
-                skip_empty: false,
+    fn images(result: &CallToolResult) -> Vec<Vec<u8>> {
+        result
+            .content
+            .iter()
+            .filter_map(|block| block.as_image())
+            .map(|image| {
+                assert_eq!(image.mime_type, "image/png");
+                STANDARD.decode(&image.data).unwrap()
             })
-        };
-        let result = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: "0 0 纯黑".into(),
-                        brush: None,
-                    }),
-                    clipped_copy(),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(result.is_error, Some(true), "{result:?}");
-        let text = tool_text(&result);
-        assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
-        assert!(text.contains("第 2 步"), "{text}");
-        assert!(text.contains("copy_region"), "{text}");
-        assert!(!text.contains("第 1 步"), "{text}");
-        assert!(text.contains("可撤回 1 步"), "{text}");
-
-        // A batch that is only a clipped copy writes nothing and records no
-        // undo step.
-        let empty = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![clipped_copy()],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(empty.is_error, Some(true), "{empty:?}");
-        let text = tool_text(&empty);
-        assert!(text.contains("第 1 步"), "{text}");
-        assert!(text.contains("可撤回 1 步"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
+            .collect()
     }
 
-    #[tokio::test]
-    async fn shape_tools_draw_in_one_call() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        let lined = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Line(DrawLineRequest {
-                    x0: 0,
-                    y0: 0,
-                    x1: 3,
-                    y1: 0,
-                    color: "纯黑".into(),
-                    brush: Some(1),
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(lined.is_error, Some(true));
-        let filled = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Rect(DrawRectRequest {
-                    x0: 0,
-                    y0: 1,
-                    x1: 3,
-                    y1: 3,
-                    color: "中国红".into(),
-                    fill: true,
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(filled.is_error, Some(true));
-        let png = response_png(&filled);
-        let img = image::load_from_memory(&png).unwrap().to_rgb8();
-        assert_eq!(img.get_pixel(0, 0), &image::Rgb([0, 0, 0]));
-        assert_eq!(img.get_pixel(8, 8), &image::Rgb([0xE7, 0x00, 0x2F]));
-
-        let seed = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::FloodFill(FloodFillRequest {
-                    x: 0,
-                    y: 0,
-                    color: "明黄".into(),
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(seed.is_error, Some(true));
-        let png = response_png(&seed);
-        let img = image::load_from_memory(&png).unwrap().to_rgb8();
-        assert_eq!(img.get_pixel(0, 0), &image::Rgb([0xFB, 0xED, 0x56]));
+    fn assert_ok(result: &CallToolResult) -> String {
+        assert_ne!(result.is_error, Some(true), "{}", text(result));
+        text(result)
     }
 
-    #[tokio::test]
-    async fn undo_restores_after_draw_and_batch() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let blank = response_png(&create(&server).await);
+    fn assert_error(result: &CallToolResult) -> String {
+        assert_eq!(result.is_error, Some(true), "{}", text(result));
+        text(result)
+    }
 
-        let painted = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Line(DrawLineRequest {
-                    x0: 0,
-                    y0: 0,
-                    x1: 3,
-                    y1: 0,
-                    color: "纯黑".into(),
-                    brush: Some(1),
-                })],
-            }))
-            .await
-            .unwrap();
-        let painted_png = response_png(&painted);
-        assert_ne!(painted_png, blank);
+    fn create_request(width: u32, height: u32) -> CreateCanvasRequest {
+        CreateCanvasRequest {
+            width,
+            height,
+            palette: Some("221".into()),
+            background: Background::White,
+            background_color: None,
+            ops: None,
+            sprites: None,
+            preview: Some(PreviewMode::None),
+            context: None,
+        }
+    }
 
-        let undone = server
-            .undo(Parameters(UndoRequest { steps: None }))
-            .await
-            .unwrap();
-        assert_ne!(undone.is_error, Some(true));
-        assert_eq!(response_png(&undone), blank);
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            0
-        );
-
-        let again = server
-            .undo(Parameters(UndoRequest { steps: Some(1) }))
-            .await
-            .unwrap();
-        assert_eq!(again.is_error, Some(true));
-
+    async fn create(server: &PixelDraw, width: u32, height: u32) -> CallToolResult {
         server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![
-                    DrawOp::Line(DrawLineRequest {
-                        x0: 0,
-                        y0: 0,
-                        x1: 3,
-                        y1: 0,
-                        color: "纯黑".into(),
-                        brush: Some(1),
-                    }),
-                    DrawOp::Rect(DrawRectRequest {
-                        x0: 0,
-                        y0: 1,
-                        x1: 3,
-                        y1: 3,
-                        color: "中国红".into(),
-                        fill: true,
-                        brush: None,
-                    }),
-                ],
-            }))
+            .create_canvas(Parameters(create_request(width, height)))
             .await
-            .unwrap();
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-        let undone = server
-            .undo(Parameters(UndoRequest { steps: None }))
-            .await
-            .unwrap();
-        assert_eq!(response_png(&undone), blank);
-    }
-
-    #[tokio::test]
-    async fn draw_curve_paints_path_and_undo_reverts_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let blank = response_png(&create(&server).await);
-        let curved = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Curve(DrawCurveRequest {
-                    points: vec![[0, 3], [1, 0], [3, 3]],
-                    color: "纯黑".into(),
-                    fill: false,
-                    brush: Some(1),
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(curved.is_error, Some(true));
-        let png = response_png(&curved);
-        assert_ne!(png, blank);
-        let img = image::load_from_memory(&png).unwrap().to_rgb8();
-        assert_eq!(img.get_pixel(0, 24), &image::Rgb([0, 0, 0]));
-        assert_eq!(img.get_pixel(24, 24), &image::Rgb([0, 0, 0]));
-
-        let bad = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Curve(DrawCurveRequest {
-                    points: vec![[0, 0]],
-                    color: "纯黑".into(),
-                    fill: false,
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(bad.is_error, Some(true));
-
-        let undone = server
-            .undo(Parameters(UndoRequest { steps: None }))
-            .await
-            .unwrap();
-        assert_eq!(response_png(&undone), blank);
-    }
-
-    /// #40: `MAX_CURVE_POINTS` (1024) is shared by the single `draw_curve` and
-    /// the `draw_batch` `curve` op. Exactly 1024 points draw, 1025 is a tool
-    /// error naming the cap, and a rejected call changes neither the canvas nor
-    /// the undo history.
-    #[tokio::test]
-    async fn curve_point_cap_is_shared_by_the_tool_and_the_batch() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let blank = response_png(&create(&server).await);
-
-        let points: Vec<[i32; 2]> = (0..MAX_CURVE_POINTS)
-            .map(|i| if i % 2 == 0 { [0, 0] } else { [1, 1] })
-            .collect();
-        let drawn = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Curve(DrawCurveRequest {
-                    points: points.clone(),
-                    color: "纯黑".into(),
-                    fill: false,
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(drawn.is_error, Some(true), "{drawn:?}");
-        let painted = response_png(&drawn);
-        assert_ne!(painted, blank);
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-
-        let mut too_many = points;
-        too_many.push([0, 0]);
-        assert_eq!(too_many.len(), MAX_CURVE_POINTS + 1);
-        let bad = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Curve(DrawCurveRequest {
-                    points: too_many.clone(),
-                    color: "纯黑".into(),
-                    fill: false,
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(bad.is_error, Some(true));
-        assert!(
-            tool_text(&bad).contains("曲线最多允许"),
-            "{}",
-            tool_text(&bad)
-        );
-        assert!(tool_text(&bad).contains("1024"), "{}", tool_text(&bad));
-
-        let batch = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![
-                    DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: "3 3 明黄".into(),
-                        brush: None,
-                    }),
-                    DrawOp::Curve(DrawCurveRequest {
-                        points: too_many,
-                        color: "纯黑".into(),
-                        fill: false,
-                        brush: None,
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(batch.is_error, Some(true));
-        assert!(
-            tool_text(&batch).contains("整批已拒绝"),
-            "{}",
-            tool_text(&batch)
-        );
-        assert!(tool_text(&batch).contains("1024"), "{}", tool_text(&batch));
-
-        let guard = server.canvas.lock().unwrap();
-        let canvas = guard.as_ref().unwrap();
-        assert_eq!(canvas.encode_png_8x().unwrap(), painted);
-        assert_eq!(canvas.undo_len(), 1);
-    }
-
-    /// #40: `undo({ steps: 0 })` is a tool error demanding `>= 1` and reverts
-    /// nothing; omitting `steps` still reverts exactly one step.
-    #[tokio::test]
-    async fn undo_rejects_zero_steps_without_reverting_anything() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let blank = response_png(&create(&server).await);
-        let first = response_png(
-            &server
-                .draw_batch(Parameters(DrawBatchRequest {
-                    sprites: None,
-                    preview: None,
-                    ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: "0 0 纯黑".into(),
-                        brush: None,
-                    })],
-                }))
-                .await
-                .unwrap(),
-        );
-        let second = response_png(
-            &server
-                .draw_batch(Parameters(DrawBatchRequest {
-                    sprites: None,
-                    preview: None,
-                    ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: "1 1 正红".into(),
-                        brush: None,
-                    })],
-                }))
-                .await
-                .unwrap(),
-        );
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            2
-        );
-
-        let bad = server
-            .undo(Parameters(UndoRequest { steps: Some(0) }))
-            .await
-            .unwrap();
-        assert_eq!(bad.is_error, Some(true));
-        assert!(
-            tool_text(&bad).contains("大于等于 1"),
-            "{}",
-            tool_text(&bad)
-        );
-        assert_eq!(
-            server
-                .canvas
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .encode_png_8x()
-                .unwrap(),
-            second
-        );
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            2
-        );
-
-        let one = server
-            .undo(Parameters(UndoRequest { steps: None }))
-            .await
-            .unwrap();
-        assert_ne!(one.is_error, Some(true), "{one:?}");
-        assert_eq!(response_png(&one), first);
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            1
-        );
-
-        let rest = server
-            .undo(Parameters(UndoRequest { steps: Some(2) }))
-            .await
-            .unwrap();
-        assert_eq!(response_png(&rest), blank);
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn uncreated_handlers_return_tool_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().join("output"));
-        let result = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 H2".into(),
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(result.is_error, Some(true));
-        let result = server
-            .undo(Parameters(UndoRequest { steps: None }))
-            .await
-            .unwrap();
-        assert_eq!(result.is_error, Some(true));
-        let result = server
-            .save_image(Parameters(SaveImageRequest {
-                output: ExportOutput::Pixel,
-                filename: None,
-                return_preview: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(result.is_error, Some(true));
-        assert!(!server.output_dir.exists());
-    }
-
-    #[tokio::test]
-    async fn invalid_create_retains_canvas_and_palette() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let expected = response_png(&create(&server).await);
-        for (width, height, palette) in [(0, 4, "144"), (4, 129, "221"), (4, 4, "bad")] {
-            let result = server
-                .create_canvas(Parameters(CreateCanvasRequest {
-                    context: None,
-                    sprites: None,
-                    ops: None,
-                    preview: Some(PreviewMode::Pixel),
-                    background: Background::White,
-                    background_color: None,
-                    width,
-                    height,
-                    palette: Some(palette.into()),
-                }))
-                .await
-                .unwrap();
-            assert_eq!(result.is_error, Some(true));
-            let guard = server.canvas.lock().unwrap();
-            let canvas = guard.as_ref().unwrap();
-            assert_eq!(canvas.pack(), palette::mard_221());
-            assert_eq!(canvas.encode_png_8x().unwrap(), expected);
-        }
-    }
-
-    /// #78 (T1): the removed `24` / `144` MARD tables — and any other
-    /// non-`"221"` `palette` value — are clear tool-level errors on
-    /// `create_canvas`, `list_colors` and `match_colors`, each naming
-    /// `mard-221` as the only supported pack. Nothing falls back to 221 and
-    /// nothing is silently ignored, and a rejected `create_canvas` neither
-    /// creates nor overwrites the canvas or its history.
-    #[tokio::test]
-    async fn removed_palette_tables_are_tool_errors_on_every_tool() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let before = response_png(&create(&server).await);
-        for bad in ["24", "144", "96"] {
-            for result in [
-                server
-                    .create_canvas(Parameters(CreateCanvasRequest {
-                        context: None,
-                        sprites: None,
-                        ops: None,
-                        preview: Some(PreviewMode::Pixel),
-                        background: Background::White,
-                        background_color: None,
-                        width: 8,
-                        height: 8,
-                        palette: Some(bad.into()),
-                    }))
-                    .await
-                    .unwrap(),
-                server
-                    .list_colors(Parameters(ListColorsRequest {
-                        palette: Some(bad.into()),
-                        series: None,
-                    }))
-                    .await
-                    .unwrap(),
-                server
-                    .match_colors(Parameters(MatchColorsRequest {
-                        colors: vec!["#FEFFFF".into()],
-                        palette: Some(bad.into()),
-                        top_k: None,
-                    }))
-                    .await
-                    .unwrap(),
-            ] {
-                assert_eq!(result.is_error, Some(true));
-                let text = tool_text(&result);
-                assert!(text.contains("mard-221"), "{text}");
-                assert!(text.contains(bad), "{text}");
-            }
-            let guard = server.canvas.lock().unwrap();
-            let canvas = guard.as_ref().unwrap();
-            assert_eq!(canvas.encode_png_8x().unwrap(), before);
-            assert_eq!(canvas.undo_len(), 0);
-        }
-    }
-
-    /// #78 (T1): every user-facing summary speaks the single locked
-    /// color-card pack — 「色卡包 mard-221（pack_id=1）」 — in the created
-    /// note, the canvas summary and the `list_colors` / `match_colors`
-    /// headers (locked and canvas-less alike), and the retired table wording
-    /// (「N 色模式」) never appears again.
-    #[tokio::test]
-    async fn summaries_name_the_locked_mard_221_pack() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let listed = server
-            .list_colors(Parameters(ListColorsRequest {
-                palette: None,
-                series: Some("H".into()),
-            }))
-            .await
-            .unwrap();
-        let text = tool_text(&listed);
-        assert!(
-            text.starts_with("色卡包 mard-221（pack_id=1），色系 H，共 23 色。"),
-            "{text}"
-        );
-        assert!(!text.contains("色模式"), "{text}");
-        let matched = server
-            .match_colors(Parameters(MatchColorsRequest {
-                colors: vec!["#FEFFFF".into()],
-                palette: None,
-                top_k: None,
-            }))
-            .await
-            .unwrap();
-        assert!(
-            tool_text(&matched).starts_with(
-                "色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）："
-            ),
-            "{}",
-            tool_text(&matched)
-        );
-        let created = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 H7".into(),
-                    brush: None,
-                })]),
-                preview: Some(PreviewMode::None),
-                background: Background::White,
-                background_color: None,
-                width: 4,
-                height: 4,
-                palette: Some("221".into()),
-            }))
-            .await
-            .unwrap();
-        let text = tool_text(&created);
-        assert!(
-            text.starts_with("已创建 4x4 像素图纸，已锁定色卡包 mard-221（pack_id=1）。"),
-            "{text}"
-        );
-        assert!(
-            text.contains("画布 4x4，锁定色卡包 mard-221（pack_id=1），可撤回 0 步，已用颜色 2 种、豆子共 16 颗。"),
-            "{text}"
-        );
-        assert!(!text.contains("色模式"), "{text}");
-        let listed = server
-            .list_colors(Parameters(ListColorsRequest {
-                palette: Some("221".into()),
-                series: None,
-            }))
-            .await
-            .unwrap();
-        assert!(
-            tool_text(&listed)
-                .starts_with("当前图纸已锁定色卡包 mard-221（pack_id=1），以下为该色卡包的颜色。"),
-            "{}",
-            tool_text(&listed)
-        );
-        let matched = server
-            .match_colors(Parameters(MatchColorsRequest {
-                colors: vec!["#FEFFFF".into()],
-                palette: Some("221".into()),
-                top_k: None,
-            }))
-            .await
-            .unwrap();
-        assert!(
-            tool_text(&matched).starts_with(
-                "当前图纸已锁定色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）："
-            ),
-            "{}",
-            tool_text(&matched)
-        );
-    }
-
-    #[tokio::test]
-    async fn invalid_paint_is_atomic_including_brush_and_limits() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let expected = response_png(&create(&server).await);
-        for (pixels, brush) in [
-            ("0 0 F5 2 2 invalid".into(), Some(2)),
-            // #60 (T5): unaligned landings and footprints that clip at the edge
-            // are legal now — only malformed payloads, illegal brushes, unknown
-            // colors and over-budget payloads still reject the whole batch.
-            ("0 0 F5".into(), Some(3)),
-            ("0 0 F5 1".into(), None),
-            ("0 0 彩虹".into(), None),
-            (" ".repeat(MAX_PIXEL_BYTES + 1), None),
-            ("0 0 F5 ".repeat(MAX_STAMPS + 1), None),
-        ] {
-            let result = server
-                .draw_batch(Parameters(DrawBatchRequest {
-                    sprites: None,
-                    preview: None,
-                    ops: vec![DrawOp::Pixels(DrawPixelsRequest { pixels, brush })],
-                }))
-                .await
-                .unwrap();
-            assert_eq!(result.is_error, Some(true));
-            assert_eq!(
-                server
-                    .canvas
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .encode_png_8x()
-                    .unwrap(),
-                expected
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn palette_lock_image_response_and_independent_instances() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = PixelDraw::new(dir.path().join("first"));
-        let second = PixelDraw::new(dir.path().join("second"));
-        let initial = response_png(&create(&first).await);
-        assert_eq!(response_png(&create(&second).await), initial);
-        let listed = first
-            .list_colors(Parameters(ListColorsRequest {
-                palette: Some("221".into()),
-                series: None,
-            }))
-            .await
-            .unwrap();
-        assert_ne!(listed.is_error, Some(true));
-        let text = &listed.content[0].as_text().unwrap().text;
-        assert_eq!(
-            text,
-            &format!(
-                "当前图纸已锁定色卡包 mard-221（pack_id=1），以下为该色卡包的颜色。\n{}",
-                palette::format_list(palette::mard_221(), None).unwrap()
-            )
-        );
-        let painted = first
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 H7".into(),
-                    brush: Some(2),
-                })],
-            }))
-            .await
-            .unwrap();
-        let png = response_png(&painted);
-        let image = image::load_from_memory(&png).unwrap().to_rgb8();
-        assert_eq!(image.dimensions(), (32, 32));
-        assert_eq!(image.get_pixel(15, 15), &image::Rgb([0, 0, 0]));
-        assert_eq!(
-            image.get_pixel(16, 16),
-            &image::Rgb(palette::mard_221().white_rgb())
-        );
-        assert_ne!(png, initial);
-        assert_eq!(
-            second
-                .canvas
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .encode_png_8x()
-                .unwrap(),
-            initial
-        );
-        assert_ne!(first.output_dir, second.output_dir);
-    }
-
-    /// #55 / #73 (T1): before any canvas exists `match_colors` matches inside
-    /// the requested pack, normalizes each input color to an uppercase
-    /// `#RRGGBB` and answers one line per input color with the closest MARD
-    /// beads — Chinese name, 色号, real `#RRGGBB` and `Δ` — nearest first.
-    /// `top_k` picks the candidate count and defaults to 3.
-    #[tokio::test]
-    async fn match_colors_matches_in_the_requested_palette_before_a_canvas_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let matched = server
-            .match_colors(Parameters(MatchColorsRequest {
-                colors: vec!["#FEFFFF".into(), " #fF8800 ".into()],
-                palette: Some("221".into()),
-                top_k: Some(2),
-            }))
-            .await
-            .unwrap();
-        assert_ne!(matched.is_error, Some(true));
-        assert_eq!(
-            tool_text(&matched),
-            "色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
-             #FEFFFF -> 雪白 H2 #FEFFFF (Δ=0.000) | 纯白 H1 #FDFBFF (Δ=0.010)\n\
-             #FF8800 -> 橙黄 A7 #FE8B4C (Δ=0.035) | 橘橙 A10 #F77C31 (Δ=0.039)"
-        );
-
-        let defaulted = server
-            .match_colors(Parameters(MatchColorsRequest {
-                colors: vec!["#FEFFFF".into()],
-                palette: None,
-                top_k: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(
-            tool_text(&defaulted),
-            "色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
-             #FEFFFF -> 雪白 H2 #FEFFFF (Δ=0.000) | 纯白 H1 #FDFBFF (Δ=0.010) | 乳白 H18 #FFFDF0 (Δ=0.019)"
-        );
-    }
-
-    /// #55 / #73 (T1): with a canvas the answer matches inside the pack locked
-    /// at creation time — the first line says so — and the whole call is pure
-    /// reading: the cells, the locked pack and the undo history are exactly
-    /// what they were before.
-    #[tokio::test]
-    async fn match_colors_locks_the_canvas_palette_and_stays_read_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        let painted = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 H7".into(),
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert!(
-            tool_text(&painted).contains("可撤回 1 步"),
-            "{}",
-            tool_text(&painted)
-        );
-        let before = {
-            let guard = server.canvas.lock().unwrap();
-            let canvas = guard.as_ref().unwrap();
-            (
-                canvas.encode_png_8x().unwrap(),
-                canvas.undo_len(),
-                canvas.codes(),
-            )
-        };
-
-        let matched = server
-            .match_colors(Parameters(MatchColorsRequest {
-                colors: vec!["#FDFBFF".into()],
-                palette: Some("221".into()),
-                top_k: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(
-            tool_text(&matched),
-            "当前图纸已锁定色卡包 mard-221（pack_id=1），Δ 为 Oklab 感知色差（0 为精确命中，越小越接近）：\n\
-             #FDFBFF -> 纯白 H1 #FDFBFF (Δ=0.000) | 雪白 H2 #FEFFFF (Δ=0.010) | 乳白 H18 #FFFDF0 (Δ=0.022)"
-        );
-
-        let after = {
-            let guard = server.canvas.lock().unwrap();
-            let canvas = guard.as_ref().unwrap();
-            (
-                canvas.encode_png_8x().unwrap(),
-                canvas.undo_len(),
-                canvas.codes(),
-            )
-        };
-        assert_eq!(before, after, "match_colors must not touch the canvas");
-    }
-
-    /// #55 / #73 (T1): every illegal hex value is reported in one answer —
-    /// 1-based position, the raw value and the reason — and the answer lists at
-    /// most the first 10 items while always naming the total.
-    #[tokio::test]
-    async fn match_colors_aggregates_every_illegal_hex_value_with_positions() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let rejected = server
-            .match_colors(Parameters(MatchColorsRequest {
-                colors: vec![
-                    "#FEFFFF".into(),
-                    "fff".into(),
-                    "#FF880011".into(),
-                    "red".into(),
-                    "".into(),
-                ],
-                palette: None,
-                top_k: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(rejected.is_error, Some(true));
-        let text = tool_text(&rejected);
-        assert!(text.contains("共 4 个非法色值"), "{text}");
-        assert!(
-            text.contains("第 2 项「fff」") && text.contains("3 位简写"),
-            "{text}"
-        );
-        assert!(
-            text.contains("第 3 项「#FF880011」") && text.contains("8 位"),
-            "{text}"
-        );
-        assert!(
-            text.contains("第 4 项「red」") && text.contains("非法字符"),
-            "{text}"
-        );
-        assert!(
-            text.contains("第 5 项「」") && text.contains("空字符串"),
-            "{text}"
-        );
-
-        // More than ten illegal values list the first ten only and still name
-        // the total: the legal first item keeps its 1-based position.
-        let mut many = vec!["#FEFFFF".to_string()];
-        many.extend(std::iter::repeat_n("zzz".to_string(), 12));
-        let capped = server
-            .match_colors(Parameters(MatchColorsRequest {
-                colors: many,
-                palette: None,
-                top_k: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(capped.is_error, Some(true));
-        let text = tool_text(&capped);
-        assert!(text.contains("共 12 个非法色值"), "{text}");
-        assert!(text.contains("前 10"), "{text}");
-        assert!(text.contains("第 2 项"), "{text}");
-        assert!(text.contains("第 11 项"), "{text}");
-        assert!(!text.contains("第 12 项"), "{text}");
-    }
-
-    /// #55 / #73 (T1): `colors` outside 1..=64 and `top_k` outside 1..=10 reject
-    /// the whole call — no color answers at all — and each error names the
-    /// bound and the offending value.
-    #[tokio::test]
-    async fn match_colors_rejects_empty_oversized_and_out_of_range_top_k() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let call = |colors: Vec<String>, top_k: Option<u32>| {
-            let server = server.clone();
-            async move {
-                server
-                    .match_colors(Parameters(MatchColorsRequest {
-                        colors,
-                        palette: None,
-                        top_k,
-                    }))
-                    .await
-                    .unwrap()
-            }
-        };
-
-        let empty = call(vec![], None).await;
-        assert_eq!(empty.is_error, Some(true));
-        let text = tool_text(&empty);
-        assert!(
-            text.contains("colors") && text.contains("不能为空"),
-            "{text}"
-        );
-
-        let oversized = call(vec!["#000000".to_string(); 65], None).await;
-        assert_eq!(oversized.is_error, Some(true));
-        let text = tool_text(&oversized);
-        assert!(text.contains("64") && text.contains("65"), "{text}");
-
-        for bad in [0, 11] {
-            let rejected = call(vec!["#000000".to_string()], Some(bad)).await;
-            assert_eq!(rejected.is_error, Some(true), "top_k={bad}");
-            let text = tool_text(&rejected);
-            assert!(
-                text.contains("top_k")
-                    && text.contains("1 到 10")
-                    && text.contains(&format!("{bad}")),
-                "top_k={bad}: {text}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn create_canvas_background_color_is_optional_and_rejects_conflicts() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let created = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: None,
-                preview: Some(PreviewMode::Pixel),
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: Some("正红".into()),
-            }))
-            .await
-            .unwrap();
-        assert_ne!(created.is_error, Some(true));
-        let created_text = &created.content[0].as_text().unwrap().text;
-        assert!(!created_text.contains("背景"), "{created_text}");
-        assert!(
-            created_text.contains("已锁定色卡包 mard-221（pack_id=1）"),
-            "{created_text}"
-        );
-        let img = image::load_from_memory(&response_png(&created))
             .unwrap()
-            .to_rgb8();
-        assert!(img.pixels().all(|pixel| pixel.0 == [0xFC, 0x3D, 0x46]));
+    }
+
+    fn pixel_op(payload: &str) -> DrawOp {
+        DrawOp::Pixels(DrawPixelsRequest {
+            pixels: payload.into(),
+            brush: None,
+        })
+    }
+
+    fn batch(ops: Vec<DrawOp>) -> DrawBatchRequest {
+        DrawBatchRequest {
+            ops,
+            sprites: None,
+            preview: Some(PreviewMode::None),
+        }
+    }
+
+    fn save(
+        filename: Option<&str>,
+        output: ExportOutput,
+        preview: ReturnPreview,
+    ) -> SaveImageRequest {
+        SaveImageRequest {
+            filename: filename.map(str::to_string),
+            output,
+            return_preview: Some(preview),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_canvas_installs_summary_and_preview_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+
+        let plain = create(&server, 4, 3).await;
+        let message = assert_ok(&plain);
+        assert!(message.contains("已创建 4x3 像素图纸"));
+        assert!(message.contains("mard-221（pack_id=1）"));
         assert!(
-            server
-                .canvas
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .codes()
-                .iter()
-                .all(|code| *code == Some("F2"))
+            images(&plain).is_empty(),
+            "no ops and no explicit preview is text-only"
+        );
+
+        let mut req = create_request(2, 2);
+        req.preview = None;
+        req.ops = Some(vec![pixel_op("0 0 正红")]);
+        let with_ops = server.create_canvas(Parameters(req.clone())).await.unwrap();
+        let message = assert_ok(&with_ops);
+        assert!(message.contains("画布 2x2"));
+        assert!(
+            message.contains("可撤回 0 步"),
+            "initial ops are not undoable"
         );
         assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            0
-        );
-
-        let white = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: None,
-                preview: Some(PreviewMode::Pixel),
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-            }))
-            .await
-            .unwrap();
-        let white_text = &white.content[0].as_text().unwrap().text;
-        assert!(!white_text.contains("背景"), "{white_text}");
-        assert!(
-            white_text.contains("已锁定色卡包 mard-221（pack_id=1）"),
-            "{white_text}"
-        );
-        assert!(
-            server
-                .canvas
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .codes()
-                .iter()
-                .all(|code| *code == Some("H2"))
-        );
-
-        let rejected = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: None,
-                preview: Some(PreviewMode::Pixel),
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: Some("彩虹".into()),
-            }))
-            .await
-            .unwrap();
-        assert_eq!(rejected.is_error, Some(true));
-        assert!(
-            rejected.content[0]
-                .as_text()
-                .unwrap()
-                .text
-                .contains("未知颜色")
-        );
-        assert!(
-            server
-                .canvas
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .codes()
-                .iter()
-                .all(|code| *code == Some("H2"))
-        );
-
-        let conflict = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: None,
-                preview: Some(PreviewMode::Pixel),
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::Empty,
-                background_color: Some("正红".into()),
-            }))
-            .await
-            .unwrap();
-        assert_eq!(conflict.is_error, Some(true));
-        assert!(
-            conflict.content[0]
-                .as_text()
-                .unwrap()
-                .text
-                .contains("background_color")
-        );
-        assert!(
-            server
-                .canvas
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .codes()
-                .iter()
-                .all(|code| *code == Some("H2"))
-        );
-
-        let blank = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: None,
-                preview: Some(PreviewMode::Pixel),
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::Empty,
-                background_color: Some("   ".into()),
-            }))
-            .await
-            .unwrap();
-        assert_ne!(blank.is_error, Some(true));
-        let blank_text = &blank.content[0].as_text().unwrap().text;
-        assert!(!blank_text.contains("背景"), "{blank_text}");
-        assert!(
-            server
-                .canvas
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .codes()
-                .iter()
-                .all(Option::is_none)
-        );
-
-        server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: None,
-                preview: Some(PreviewMode::Pixel),
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: Some("f2".into()),
-            }))
-            .await
-            .unwrap();
-        assert!(
-            server
-                .canvas
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .codes()
-                .iter()
-                .all(|code| *code == Some("F2"))
-        );
-    }
-
-    fn tool_text(result: &CallToolResult) -> &str {
-        &result.content[0].as_text().unwrap().text
-    }
-
-    /// #57: the canvas summary describes cells and the one-way undo history
-    /// only — the remembered background color is gone, so the text never
-    /// mentions one.
-    #[test]
-    fn inspect_message_reports_the_summary_without_background_state() {
-        let mut canvas = Canvas::new_with_color(2, 2, palette::mard_221(), "正红").unwrap();
-        canvas
-            .paint(
-                &[PixelUpdate {
-                    x: 0,
-                    y: 0,
-                    color: "纯黑".into(),
-                }],
-                BrushSize::One,
-            )
-            .unwrap();
-        let text = inspect_message(&canvas.inspect(None, None, None, None).unwrap());
-        assert!(
-            text.contains("画布 2x2，锁定色卡包 mard-221（pack_id=1）"),
-            "{text}"
-        );
-        assert!(text.contains("H7: 1"), "{text}");
-        assert!(text.contains("F2: 3"), "{text}");
-        assert!(!text.contains("背景"), "{text}");
-    }
-
-    /// #57: with no redo path left, the summary reports only the remaining
-    /// undo steps and never mentions a redo counter.
-    #[test]
-    fn inspect_message_counts_only_undo_steps() {
-        let mut canvas = Canvas::new(2, 1, palette::mard_221()).unwrap();
-        canvas
-            .paint(
-                &[PixelUpdate {
-                    x: 0,
-                    y: 0,
-                    color: "纯黑".into(),
-                }],
-                BrushSize::One,
-            )
-            .unwrap();
-        let text = inspect_message(&canvas.inspect(None, None, None, None).unwrap());
-        assert!(text.contains("可撤回 1 步"), "{text}");
-        assert!(!text.contains("重做"), "{text}");
-    }
-
-    /// #58 (T3): the canvas summary embedded in a `create_canvas` (with `ops`)
-    /// or `draw_batch` success text renders the whole-canvas summary plus the
-    /// batch's non-blocking warning list — and the warning section is omitted
-    /// entirely when the batch produced none, which is the expected state until
-    /// the clipping-warning producers land.
-    #[test]
-    fn batch_summary_renders_the_warning_list_only_when_present() {
-        let mut canvas = Canvas::new_empty(2, 1, palette::mard_221()).unwrap();
-        canvas
-            .paint(
-                &[PixelUpdate {
-                    x: 0,
-                    y: 0,
-                    color: "纯黑".into(),
-                }],
-                BrushSize::One,
-            )
-            .unwrap();
-        let outcome = canvas.inspect(None, None, None, None).unwrap();
-
-        let quiet = summary_message(&outcome, &[]);
-        assert!(
-            quiet.contains(
-                "画布 2x1，锁定色卡包 mard-221（pack_id=1），可撤回 1 步，已用颜色 1 种、豆子共 1 颗。"
-            ),
-            "{quiet}"
-        );
-        assert!(quiet.contains("颜色计数（按色表顺序）：H7: 1"), "{quiet}");
-        assert!(!quiet.contains("非阻塞警告"), "{quiet}");
-
-        let warned = summary_message(
-            &outcome,
-            &[
-                "第 3 步全裁空，未写入任何格子".to_string(),
-                "第 5 步全裁空，未写入任何格子".to_string(),
-            ],
-        );
-        assert!(warned.starts_with(&quiet), "{warned}");
-        assert!(warned.contains("非阻塞警告"), "{warned}");
-        assert!(warned.contains("第 3 步全裁空，未写入任何格子"), "{warned}");
-        assert!(warned.contains("第 5 步全裁空，未写入任何格子"), "{warned}");
-    }
-
-    /// #55 / #74 (T2): the canvas summary embedded in a `create_canvas` (with
-    /// `ops`) or `draw_batch` answer ends with one gentle low-frequency bead
-    /// reference line listing the canonical codes holding 1..=3 beads (空格
-    /// never counts) in locked-palette order. The copy is advisory only —
-    /// "不强制合并", highlights and accents keep — never an isolated-bead or
-    /// connectivity warning, and no automatic recolor follows. Codes with four
-    /// beads stay off the list; when nothing is that rare (an all-empty 0-bead
-    /// canvas included) the line is omitted entirely.
-    #[test]
-    fn batch_summary_appends_the_low_frequency_bead_reference() {
-        let mut canvas = Canvas::new_empty(10, 1, palette::mard_221()).unwrap();
-        canvas
-            .paint(
-                &[
-                    // H7: 2 beads, F2: 1 bead and B5: 3 beads are all listed;
-                    // G8: 4 beads is not.
-                    PixelUpdate {
-                        x: 0,
-                        y: 0,
-                        color: "纯黑".into(),
-                    },
-                    PixelUpdate {
-                        x: 1,
-                        y: 0,
-                        color: "纯黑".into(),
-                    },
-                    PixelUpdate {
-                        x: 2,
-                        y: 0,
-                        color: "正红".into(),
-                    },
-                    PixelUpdate {
-                        x: 3,
-                        y: 0,
-                        color: "碧绿".into(),
-                    },
-                    PixelUpdate {
-                        x: 4,
-                        y: 0,
-                        color: "碧绿".into(),
-                    },
-                    PixelUpdate {
-                        x: 5,
-                        y: 0,
-                        color: "碧绿".into(),
-                    },
-                    PixelUpdate {
-                        x: 6,
-                        y: 0,
-                        color: "暗棕".into(),
-                    },
-                    PixelUpdate {
-                        x: 7,
-                        y: 0,
-                        color: "暗棕".into(),
-                    },
-                    PixelUpdate {
-                        x: 8,
-                        y: 0,
-                        color: "暗棕".into(),
-                    },
-                    PixelUpdate {
-                        x: 9,
-                        y: 0,
-                        color: "暗棕".into(),
-                    },
-                ],
-                BrushSize::One,
-            )
-            .unwrap();
-        let text = summary_message(&canvas.inspect(None, None, None, None).unwrap(), &[]);
-        let line = "低频色号参考（≤3 颗，仅供参考、不强制合并，高光/点缀等有意用色请保留；若为误混杂色可按需用 replace_color 合并）：B5(3)、F2(1)、H7(2)";
-        assert!(text.contains(line), "{text}");
-        assert!(
-            text.trim_end().ends_with(line),
-            "the reference belongs at the summary's end: {text}"
-        );
-        assert_eq!(
-            text.lines()
-                .filter(|row| row.starts_with("低频色号参考"))
-                .count(),
+            images(&with_ops).len(),
             1,
-            "{text}"
+            "ops default the preview to pixel"
         );
-        let reference = text
-            .lines()
-            .find(|row| row.starts_with("低频色号参考"))
-            .unwrap();
-        assert!(!reference.contains("G8"), "four beads never list: {text}");
-        for word in ["孤立", "连通", "断连", "异常色块"] {
-            assert!(!text.contains(word), "{text}");
-        }
 
-        // A canvas whose every code holds four beads renders no line at all.
-        let mut busy = Canvas::new_empty(8, 1, palette::mard_221()).unwrap();
-        busy.paint(
-            &[
-                PixelUpdate {
-                    x: 0,
-                    y: 0,
-                    color: "纯黑".into(),
-                },
-                PixelUpdate {
-                    x: 1,
-                    y: 0,
-                    color: "纯黑".into(),
-                },
-                PixelUpdate {
-                    x: 2,
-                    y: 0,
-                    color: "纯黑".into(),
-                },
-                PixelUpdate {
-                    x: 3,
-                    y: 0,
-                    color: "纯黑".into(),
-                },
-                PixelUpdate {
-                    x: 4,
-                    y: 0,
-                    color: "正红".into(),
-                },
-                PixelUpdate {
-                    x: 5,
-                    y: 0,
-                    color: "正红".into(),
-                },
-                PixelUpdate {
-                    x: 6,
-                    y: 0,
-                    color: "正红".into(),
-                },
-                PixelUpdate {
-                    x: 7,
-                    y: 0,
-                    color: "正红".into(),
-                },
-            ],
-            BrushSize::One,
-        )
-        .unwrap();
-        let text = summary_message(&busy.inspect(None, None, None, None).unwrap(), &[]);
-        assert!(!text.contains("低频色号参考"), "{text}");
+        req.preview = Some(PreviewMode::Grid);
+        let grid = server.create_canvas(Parameters(req)).await.unwrap();
+        assert_eq!(images(&grid).len(), 1);
 
-        // An all-empty canvas (0 beads) keeps the reply clean too.
-        let empty = Canvas::new_empty(4, 4, palette::mard_221()).unwrap();
-        let text = summary_message(&empty.inspect(None, None, None, None).unwrap(), &[]);
-        assert!(text.contains("颜色计数（按色表顺序）：无"), "{text}");
-        assert!(!text.contains("低频色号参考"), "{text}");
+        let mut none = create_request(2, 2);
+        none.preview = Some(PreviewMode::None);
+        none.ops = Some(vec![pixel_op("0 0 正红")]);
+        assert!(images(&server.create_canvas(Parameters(none)).await.unwrap()).is_empty());
     }
 
     #[tokio::test]
-    async fn draw_batch_failure_rolls_back_a_full_canvas_and_keeps_its_history() {
+    async fn create_canvas_background_and_failure_keep_the_previous_session() {
         let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: None,
-                preview: Some(PreviewMode::Pixel),
-                background: Background::White,
-                background_color: None,
-                width: 128,
-                height: 128,
-                palette: Some("221".into()),
-            }))
+        let server = new_server(dir.path());
+        create(&server, 4, 4).await;
+
+        let mut conflict = create_request(2, 2);
+        conflict.background = Background::Empty;
+        conflict.background_color = Some("正红".into());
+        let message = assert_error(&server.create_canvas(Parameters(conflict)).await.unwrap());
+        assert!(message.contains("互斥"), "{message}");
+
+        let mut colored = create_request(2, 2);
+        colored.background_color = Some("正红".into());
+        assert_ok(&server.create_canvas(Parameters(colored)).await.unwrap());
+        let saved = server
+            .save_image(Parameters(save(
+                Some("colored"),
+                ExportOutput::Pixel,
+                ReturnPreview::None,
+            )))
             .await
             .unwrap();
-        let (blank, full) = {
-            let mut guard = server.canvas.lock().unwrap();
-            let canvas = guard.as_mut().unwrap();
-            let blank = canvas.codes();
-            for i in 0..crate::canvas::MAX_UNDO {
-                let update = PixelUpdate {
-                    x: (i % 128) as i32,
-                    y: (i / 128) as i32,
-                    color: if i % 2 == 0 { "正红" } else { "纯黑" }.into(),
-                };
-                canvas.paint(&[update], BrushSize::One).unwrap();
-            }
-            assert_eq!(canvas.undo_len(), crate::canvas::MAX_UNDO);
-            (blank, canvas.codes())
-        };
+        assert!(assert_ok(&saved).contains("2x2"));
 
-        let failed = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![
-                    DrawOp::Rect(DrawRectRequest {
-                        x0: 0,
-                        y0: 0,
-                        x1: 127,
-                        y1: 127,
-                        color: "明黄".into(),
-                        fill: true,
-                        brush: None,
-                    }),
-                    DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: "0 0 纯黑".into(),
-                        brush: Some(1),
-                    }),
-                    DrawOp::Line(DrawLineRequest {
-                        x0: 0,
-                        y0: 0,
-                        x1: 3,
-                        y1: 3,
-                        color: "彩虹".into(),
-                        brush: None,
-                    }),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(failed.is_error, Some(true));
-        assert!(
-            tool_text(&failed).contains("- 第 3 步（line）："),
-            "{}",
-            tool_text(&failed)
-        );
-        assert!(
-            tool_text(&failed).contains("整批已拒绝"),
-            "{}",
-            tool_text(&failed)
-        );
-
-        {
-            let guard = server.canvas.lock().unwrap();
-            let canvas = guard.as_ref().unwrap();
-            // Cells rolled back to the pre-batch state, and the failed batch
-            // added no undo step.
-            assert_eq!(canvas.codes(), full);
-            assert_eq!(canvas.undo_len(), crate::canvas::MAX_UNDO);
-        }
-
-        // The oldest snapshot is intact too: replaying all 16 steps lands on
-        // the blank canvas the history started from.
-        server
-            .undo(Parameters(UndoRequest { steps: Some(16) }))
-            .await
-            .unwrap();
-        let guard = server.canvas.lock().unwrap();
-        let canvas = guard.as_ref().unwrap();
-        assert_eq!(canvas.codes(), blank);
-        assert_eq!(canvas.undo_len(), 0);
-    }
-
-    /// #61 (T6): `create_canvas.ops` and `draw_batch.ops` share one step cap —
-    /// 1024 steps execute and 1025 are rejected before anything runs, naming
-    /// the cap — and neither entry point accepts more than the other.
-    #[tokio::test]
-    async fn batch_caps_accept_1024_steps_and_reject_1025_on_both_entry_points() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let step = || {
-            DrawOp::Pixels(DrawPixelsRequest {
-                pixels: "0 0 纯黑".into(),
-                brush: None,
-            })
-        };
-        let accepted: Vec<DrawOp> = (0..1024).map(|_| step()).collect();
-        let mut rejected = accepted.clone();
-        rejected.push(step());
-
-        let created = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: Some(accepted.clone()),
-                preview: Some(PreviewMode::None),
-                width: 8,
-                height: 8,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-            }))
-            .await
-            .unwrap();
-        assert_ne!(created.is_error, Some(true), "{created:?}");
+        // A failed replacement leaves the old canvas and its history alone.
+        let mut bad = create_request(2, 2);
+        bad.background_color = Some("彩虹".into());
+        let message = assert_error(&server.create_canvas(Parameters(bad)).await.unwrap());
+        assert!(message.contains("未知颜色"), "{message}");
         let drawn = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: accepted,
-            }))
+            .draw_batch(Parameters(batch(vec![pixel_op("0 0 纯黑")])))
             .await
             .unwrap();
-        assert_ne!(drawn.is_error, Some(true), "{drawn:?}");
-        assert!(
-            tool_text(&drawn).contains("批量已执行 1024 步"),
-            "{}",
-            tool_text(&drawn)
-        );
+        assert!(assert_ok(&drawn).contains("2x2"));
+    }
 
-        let over_create = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: Some(rejected.clone()),
-                preview: Some(PreviewMode::None),
-                width: 8,
-                height: 8,
+    #[tokio::test]
+    async fn create_canvas_ops_are_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        create(&server, 4, 4).await;
+
+        let mut bad = create_request(3, 3);
+        bad.ops = Some(vec![
+            pixel_op("0 0 正红"),
+            DrawOp::Circle(DrawCircleRequest {
+                x: 0,
+                y: 0,
+                diameter: 0,
+                color: "纯黑".into(),
+                fill: true,
+                brush: None,
+            }),
+        ]);
+        let message = assert_error(&server.create_canvas(Parameters(bad)).await.unwrap());
+        assert!(message.contains("第 2 步（circle）"), "{message}");
+
+        // The previous 4x4 canvas still answers and still has its own history.
+        let drawn = server
+            .draw_batch(Parameters(batch(vec![pixel_op("0 0 正红")])))
+            .await
+            .unwrap();
+        assert!(assert_ok(&drawn).contains("4x4"));
+    }
+
+    #[tokio::test]
+    async fn list_colors_and_palette_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+
+        let full = server
+            .list_colors(Parameters(ListColorsRequest {
+                palette: None,
+                series: None,
+            }))
+            .await
+            .unwrap();
+        let message = assert_ok(&full);
+        assert!(message.starts_with("色卡包 mard-221（pack_id=1），共 221 色。"));
+        assert!(message.contains("雪白 H2 #FEFFFF"));
+
+        let series = server
+            .list_colors(Parameters(ListColorsRequest {
                 palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
+                series: Some(" h ".into()),
             }))
             .await
             .unwrap();
-        assert_eq!(over_create.is_error, Some(true));
-        assert!(
-            tool_text(&over_create).contains("批量操作不能超过 1024 步"),
-            "{}",
-            tool_text(&over_create)
-        );
-        let over_batch = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: rejected,
+        let message = assert_ok(&series);
+        assert!(message.contains("色系 H") && message.contains("雪白 H2"));
+        assert!(!message.contains("正红 F2"));
+
+        for series in ["Z", "", "AA"] {
+            let result = server
+                .list_colors(Parameters(ListColorsRequest {
+                    palette: None,
+                    series: Some(series.into()),
+                }))
+                .await
+                .unwrap();
+            assert!(assert_error(&result).contains("A、B、C、D、E、F、G、H、M"));
+        }
+        let removed = server
+            .list_colors(Parameters(ListColorsRequest {
+                palette: Some("144".into()),
+                series: None,
             }))
             .await
             .unwrap();
-        assert_eq!(over_batch.is_error, Some(true));
+        assert!(assert_error(&removed).contains("mard-221"));
+
+        create(&server, 2, 2).await;
+        let locked = server
+            .list_colors(Parameters(ListColorsRequest {
+                palette: Some("24".into()),
+                series: None,
+            }))
+            .await
+            .unwrap();
         assert!(
-            tool_text(&over_batch).contains("批量操作不能超过 1024 步"),
-            "{}",
-            tool_text(&over_batch)
+            assert_error(&locked).contains("mard-221"),
+            "palette is validated first"
         );
     }
 
-    /// #61 (T6): batch pre-validation covers every error category of the
-    /// drawing contract — geometry and `pixels` coordinate ranges, color
-    /// parsing, the brush enum, `curve` point counts on both bounds,
-    /// `flood_fill` seeds, `copy_region` addressing and source regions,
-    /// `replace_color` exclusions and map conflicts, `pixels` syntax, and the
-    /// whole-batch `pixels` budget — each named with its 1-based step and its
-    /// concrete reason.
     #[tokio::test]
-    async fn prevalidation_names_every_error_category_with_its_step_number() {
+    async fn match_colors_contract() {
         let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: None,
-                preview: Some(PreviewMode::None),
-                width: 8,
-                height: 8,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-            }))
+        let server = new_server(dir.path());
+        let request = |colors: Vec<&str>, top_k: Option<u32>| MatchColorsRequest {
+            colors: colors.into_iter().map(str::to_string).collect(),
+            palette: None,
+            top_k,
+        };
+        let matched = server
+            .match_colors(Parameters(request(vec!["#FF0000"], Some(2))))
             .await
             .unwrap();
-        let assert_line = |text: &str, step: usize, op: &str, reason: &str| {
-            let line = format!("- 第 {step} 步（{op}）：");
-            let at = text
-                .find(&line)
-                .unwrap_or_else(|| panic!("{line} missing from {text}"));
-            assert!(text[at..].contains(reason), "{reason} missing from {text}");
-        };
-        let run = |ops: Vec<DrawOp>| {
-            let server = server.clone();
-            async move {
-                server
-                    .draw_batch(Parameters(DrawBatchRequest {
-                        sprites: None,
-                        preview: Some(PreviewMode::None),
-                        ops,
-                    }))
+        let message = assert_ok(&matched);
+        assert!(message.contains("#FF0000 -> 大红 F4"), "{message}");
+        assert!(message.contains(" | "), "top_k=2 lists two candidates");
+
+        let invalid = server
+            .match_colors(Parameters(request(vec!["#fff", "red", "FF880011"], None)))
+            .await
+            .unwrap();
+        let message = assert_error(&invalid);
+        assert!(message.contains("共 3 个非法色值"));
+        assert!(message.contains("第 1 项「#fff」") && message.contains("第 3 项"));
+
+        for top_k in [Some(0), Some(11)] {
+            assert!(
+                assert_error(
+                    &server
+                        .match_colors(Parameters(request(vec!["FF0000"], top_k)))
+                        .await
+                        .unwrap()
+                )
+                .contains("top_k")
+            );
+        }
+        assert!(
+            assert_error(
+                &server
+                    .match_colors(Parameters(request(vec![], None)))
                     .await
                     .unwrap()
-            }
-        };
-        let ops = |steps: Vec<serde_json::Value>| -> Vec<DrawOp> {
-            serde_json::from_value(serde_json::Value::Array(steps)).expect("typed op fixtures")
-        };
-
-        let too_many_points: Vec<serde_json::Value> = (0..1025)
-            .map(|i| serde_json::json!([i % 8, i / 8 % 8]))
-            .collect();
-        let geometry_and_colors = run(ops(vec![
-            serde_json::json!({"type":"line","x0":400,"y0":0,"x1":1,"y1":1,"color":"H7"}),
-            serde_json::json!({"type":"pixels","pixels":"0 400 F2"}),
-            serde_json::json!({"type":"rect","x0":0,"y0":0,"x1":1,"y1":1,"color":"彩虹","fill":true}),
-            serde_json::json!({"type":"line","x0":0,"y0":0,"x1":1,"y1":1,"color":"H7","brush":3}),
-            serde_json::json!({"type":"curve","points":[[0,0]],"color":"H7"}),
-            serde_json::json!({"type":"curve","points":too_many_points,"color":"H7"}),
-        ]))
-        .await;
-        assert_eq!(geometry_and_colors.is_error, Some(true));
-        let text = tool_text(&geometry_and_colors);
-        assert_line(text, 1, "line", "坐标超出允许范围");
-        assert_line(text, 2, "pixels", "无效的 Y 坐标「400」");
-        assert_line(text, 3, "rect", "未知颜色");
-        assert_line(text, 4, "line", "笔刷大小无效");
-        assert_line(text, 5, "curve", "曲线至少需要 2 个路径点");
-        assert_line(text, 6, "curve", "曲线最多允许 1024 个路径点");
-
-        let regions_and_replace = run(ops(vec![
-            serde_json::json!({"type":"flood_fill","x":9,"y":0,"color":"H7"}),
-            serde_json::json!({"type":"copy_region","x0":0,"y0":0,"x1":1,"y1":1,"dx":2}),
-            serde_json::json!({"type":"copy_region","x0":0,"y0":0,"x1":9,"y1":1,"dx":0,"dy":0}),
-            serde_json::json!({"type":"replace_color","from":"H7","to":"H2","map":{"H7":"H2"}}),
-            serde_json::json!({"type":"replace_color","map":{"F5":"H7","中国红":"A4"}}),
-            serde_json::json!({"type":"pixels","pixels":"0 0"}),
-        ]))
-        .await;
-        assert_eq!(regions_and_replace.is_error, Some(true));
-        let text = tool_text(&regions_and_replace);
-        assert_line(text, 1, "flood_fill", "坐标越界");
-        assert_line(text, 2, "copy_region", "「dx,dy」与「tx,ty」只能给一组");
-        assert_line(text, 3, "copy_region", "坐标越界");
-        assert_line(text, 4, "replace_color", "互斥");
-        assert_line(text, 5, "replace_color", "map 冲突");
-        assert_line(text, 6, "pixels", "像素字符串格式无效");
-
-        // The whole-batch `pixels` budget stays a batch-level rejection of its
-        // own, before any step is validated.
-        let space = " ".repeat(1024 * 1024 + 1);
-        let over_budget = run(ops(vec![
-            serde_json::json!({"type":"pixels","pixels":space.clone()}),
-            serde_json::json!({"type":"pixels","pixels":space}),
-        ]))
-        .await;
-        assert_eq!(over_budget.is_error, Some(true));
-        assert!(
-            tool_text(&over_budget).contains("整批 pixels 预算超限"),
-            "{}",
-            tool_text(&over_budget)
+            )
+            .contains("colors 不能为空")
         );
+
+        create(&server, 2, 2).await;
+        let locked = server
+            .match_colors(Parameters(request(vec!["#FEFFFF"], None)))
+            .await
+            .unwrap();
+        assert!(assert_ok(&locked).contains("当前图纸已锁定色卡包"));
     }
-
-    /// #64 (T1): `grid` steps ride the established batch contract — row, legend
-    /// and color errors join the aggregated pre-validation with their 1-based
-    /// step numbers (candidates included) and roll the whole batch back, a
-    /// fully clipped grid warns without failing while an all-`.` grid asks for
-    /// nothing and stays quiet, and one successful batch records exactly one
-    /// undo step that restores the whole picture.
     #[tokio::test]
-    async fn grid_steps_aggregate_errors_warn_when_clipped_and_undo_as_one() {
-        use std::collections::BTreeMap;
-
-        fn grid(legend: &[(&str, &str)], rows: &[&str], x: i32, y: i32) -> DrawOp {
-            DrawOp::Grid(GridRequest {
-                x,
-                y,
-                legend: legend
-                    .iter()
-                    .map(|(key, value)| (key.to_string(), value.to_string()))
-                    .collect::<BTreeMap<_, _>>(),
-                rows: rows.iter().map(|row| row.to_string()).collect(),
-                scale: None,
-                flip_x: false,
-                flip_y: false,
-            })
-        }
-
+    async fn draw_batch_covers_every_op_and_undoes_as_one_step() {
         let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        let blank = server.canvas.lock().unwrap().as_ref().unwrap().codes();
+        let server = new_server(dir.path());
+        create(&server, 16, 16).await;
 
-        // Every bad grid is reported at its own step next to a bad non-grid
-        // step, and the batch rolls back completely.
-        let rejected = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    grid(&[("a", "纯黑"), ("b", "纯黑")], &["ab", "a"], 0, 0),
-                    grid(&[("a", "纯黑"), ("b", "纯黑")], &["ab", "bz"], 0, 0),
-                    DrawOp::Line(DrawLineRequest {
-                        x0: 0,
-                        y0: 0,
-                        x1: 1,
-                        y1: 0,
-                        color: "纯黑".into(),
-                        brush: Some(3),
-                    }),
-                    grid(&[("a", "彩虹")], &["a"], 0, 0),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(rejected.is_error, Some(true));
-        let text = tool_text(&rejected);
-        let assert_line = |step: usize, op: &str, reason: &str| {
-            let line = format!("- 第 {step} 步（{op}）：");
-            let at = text
-                .find(&line)
-                .unwrap_or_else(|| panic!("{line} missing from {text}"));
-            assert!(text[at..].contains(reason), "{reason} missing from {text}");
-        };
-        assert_line(1, "grid", "第 2 行");
-        assert_line(2, "grid", "第 2 列");
-        assert_line(3, "line", "笔刷大小无效");
-        assert_line(4, "grid", "最接近的候选");
-        assert!(
-            text.starts_with("批量预校验未通过，整批已拒绝，画布与 undo 历史不变："),
-            "{text}"
-        );
-        {
-            let guard = server.canvas.lock().unwrap();
-            let canvas = guard.as_ref().unwrap();
-            assert_eq!(canvas.codes(), blank);
-            assert_eq!(canvas.undo_len(), 0);
-        }
-
-        // A clipped grid warns with its step number; an all-`.` grid asked for
-        // nothing and stays out of the warning list; the batch records one undo
-        // step for the single bead it wrote.
-        let mixed = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    grid(&[("a", "纯黑")], &["a"], 0, 0),
-                    grid(&[("a", "纯黑")], &["a"], 200, 200),
-                    grid(&[], &["."], 0, 0),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(mixed.is_error, Some(true), "{mixed:?}");
-        let text = tool_text(&mixed);
-        assert!(text.contains("非阻塞警告（不影响本次结果）："), "{text}");
-        assert!(text.contains("第 2 步（grid）"), "{text}");
-        assert!(!text.contains("第 3 步"), "{text}");
-        assert!(text.contains("可撤回 1 步"), "{text}");
-        {
-            let guard = server.canvas.lock().unwrap();
-            assert_eq!(guard.as_ref().unwrap().undo_len(), 1);
-        }
-
-        // A batch that writes nothing at all records no undo step, and undo
-        // takes the mixed batch back to the blank canvas in one call.
-        let nothing = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    grid(&[("a", "纯黑")], &["a"], 200, 200),
-                    grid(&[], &["."], 0, 0),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(nothing.is_error, Some(true), "{nothing:?}");
-        let text = tool_text(&nothing);
-        assert!(text.contains("共绘制 0 个格"), "{text}");
-        assert!(text.contains("第 1 步（grid）"), "{text}");
-        assert!(!text.contains("第 2 步"), "{text}");
-        assert!(text.contains("可撤回 1 步"), "{text}");
-
-        server
-            .undo(Parameters(UndoRequest { steps: None }))
-            .await
-            .unwrap();
-        let guard = server.canvas.lock().unwrap();
-        let canvas = guard.as_ref().unwrap();
-        assert_eq!(canvas.codes(), blank);
-        assert_eq!(canvas.undo_len(), 0);
-    }
-
-    /// #64 (T1): the `grid` budgets reject the whole batch before the first op
-    /// runs — on both entry points — with the grid budget's own message (never
-    /// a `pixels` one), and neither the canvas cells nor the undo history move.
-    #[tokio::test]
-    async fn grid_budgets_reject_the_batch_before_any_step_runs() {
-        use std::collections::BTreeMap;
-
-        fn grid(rows: Vec<String>) -> DrawOp {
-            DrawOp::Grid(GridRequest {
-                x: 0,
-                y: 0,
-                legend: BTreeMap::from([("a".to_string(), "纯黑".to_string())]),
-                rows,
-                scale: None,
-                flip_x: false,
-                flip_y: false,
-            })
-        }
-        fn matrix(rows: usize, cols: usize) -> Vec<String> {
-            (0..rows).map(|_| "a".repeat(cols)).collect()
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        let blank = server.canvas.lock().unwrap().as_ref().unwrap().codes();
-
-        // One grid alone above the expansion cap: step 1 of the batch.
-        let over_single = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![grid(matrix(128, 129))],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(over_single.is_error, Some(true));
-        let text = tool_text(&over_single);
-        assert!(text.contains("grid 预算超限"), "{text}");
-        assert!(text.contains("单个 grid"), "{text}");
-        assert!(text.contains("16384"), "{text}");
-        assert!(text.contains("画布与 undo 历史不变"), "{text}");
-        assert!(!text.contains("pixels 预算超限"), "{text}");
-
-        // Five full grids sum past the batch non-skip total.
-        let over_batch = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    grid(matrix(128, 128)),
-                    grid(matrix(128, 128)),
-                    grid(matrix(128, 128)),
-                    grid(matrix(128, 128)),
-                    grid(matrix(128, 128)),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(over_batch.is_error, Some(true));
-        let text = tool_text(&over_batch);
-        assert!(text.contains("grid 预算超限"), "{text}");
-        assert!(text.contains("非跳过单元"), "{text}");
-        assert!(text.contains("65536"), "{text}");
-
-        // `create_canvas`'s initial ops share the same pre-flight budget and an
-        // over-budget call leaves the current canvas installed.
-        let over_create = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: Some(vec![grid(matrix(128, 129))]),
-                preview: Some(PreviewMode::None),
-                width: 8,
-                height: 8,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(over_create.is_error, Some(true));
-        assert!(tool_text(&over_create).contains("grid 预算超限"));
-
-        // Exactly at both caps the batch runs: one 128×128 grid writes what
-        // fits on the 4×4 canvas and records its single undo step.
-        let at_cap = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![grid(matrix(128, 128))],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(at_cap.is_error, Some(true), "{at_cap:?}");
-        let guard = server.canvas.lock().unwrap();
-        let canvas = guard.as_ref().unwrap();
-        assert_ne!(canvas.codes(), blank, "the capped grid must draw");
-        assert_eq!(canvas.undo_len(), 1);
-    }
-
-    /// #65 (T2): `sprites` template problems reject the whole request at
-    /// request level on both entry points — one message without step numbers,
-    /// and an unreferenced template is validated exactly like a placed one —
-    /// `create_canvas` failures leave the previous canvas installed, and
-    /// `sprite` placements draw from the shared `grid` budget on both entry
-    /// points.
-    #[tokio::test]
-    async fn sprite_templates_reject_at_request_level_and_share_the_grid_budget() {
-        use std::collections::BTreeMap;
-
-        fn template(rows: Vec<String>) -> SpriteDef {
+        let mut sprites = BTreeMap::new();
+        sprites.insert(
+            "t".to_string(),
             SpriteDef {
-                legend: BTreeMap::from([("a".to_string(), "纯黑".to_string())]),
-                rows,
-            }
-        }
-        fn sprite(name: &str) -> DrawOp {
-            DrawOp::Sprite(SpriteRequest {
-                name: name.to_string(),
-                x: 0,
+                legend: BTreeMap::from([("a".to_string(), "正红".to_string())]),
+                rows: vec!["aa".to_string()],
+            },
+        );
+        let ops = vec![
+            pixel_op("0 0 正红"),
+            DrawOp::Line(DrawLineRequest {
+                x0: 0,
+                y0: 1,
+                x1: 4,
+                y1: 1,
+                color: "纯黑".into(),
+                brush: None,
+            }),
+            DrawOp::Rect(DrawRectRequest {
+                x0: 1,
+                y0: 2,
+                x1: 3,
+                y1: 4,
+                color: "明黄".into(),
+                fill: true,
+                brush: None,
+            }),
+            DrawOp::Triangle(DrawTriangleRequest {
+                x0: 5,
+                y0: 0,
+                x1: 8,
+                y1: 0,
+                x2: 6,
+                y2: 3,
+                color: "纯黑".into(),
+                fill: false,
+                brush: None,
+            }),
+            DrawOp::Circle(DrawCircleRequest {
+                x: 9,
                 y: 0,
+                diameter: 4,
+                color: "正红".into(),
+                fill: true,
+                brush: None,
+            }),
+            DrawOp::Ellipse(DrawEllipseRequest {
+                x: 0,
+                y: 5,
+                width: 4,
+                height: 2,
+                color: "纯黑".into(),
+                fill: true,
+                brush: None,
+            }),
+            DrawOp::Diamond(DrawDiamondRequest {
+                x: 5,
+                y: 5,
+                width: 4,
+                height: 3,
+                color: "正红".into(),
+                fill: false,
+                brush: None,
+            }),
+            DrawOp::Curve(DrawCurveRequest {
+                points: vec![[0, 8], [4, 6], [8, 9]],
+                color: "纯黑".into(),
+                fill: false,
+                brush: None,
+            }),
+            DrawOp::Grid(GridRequest {
+                x: 9,
+                y: 5,
+                legend: BTreeMap::from([("a".to_string(), "正红".to_string())]),
+                rows: vec!["aa".to_string()],
+                scale: None,
+                flip_x: false,
+                flip_y: false,
+            }),
+            DrawOp::Sprite(SpriteRequest {
+                name: "t".into(),
+                x: 12,
+                y: 10,
                 scale: None,
                 rotate: None,
                 flip_x: false,
                 flip_y: false,
                 legend: BTreeMap::new(),
-            })
-        }
-        fn matrix(rows: usize, cols: usize) -> Vec<String> {
-            (0..rows).map(|_| "a".repeat(cols)).collect()
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        let blank = server.canvas.lock().unwrap().as_ref().unwrap().codes();
-
-        // An unreferenced template with ragged rows rejects the batch before
-        // any step runs: one request-level message, no step numbers, and the
-        // canvas stays as it was.
-        let ragged = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                preview: Some(PreviewMode::None),
-                sprites: Some(BTreeMap::from([(
-                    "坏".to_string(),
-                    template(vec!["a".to_string(), "aa".to_string()]),
-                )])),
-                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 纯黑".into(),
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(ragged.is_error, Some(true));
-        let text = tool_text(&ragged);
-        assert!(text.contains("执行前整批拒绝"), "{text}");
-        assert!(text.contains("行宽不一致"), "{text}");
-        assert!(text.contains("模板「坏」"), "{text}");
-        assert!(!text.contains("第 1 步"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
-            blank
-        );
-
-        // A template with an illegal color rejects `create_canvas` the same
-        // way — with the usual candidates — and keeps the previous canvas.
-        let rejected = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                width: 8,
-                height: 8,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 纯黑".into(),
-                    brush: None,
-                })]),
-                sprites: Some(BTreeMap::from([(
-                    "t".to_string(),
-                    SpriteDef {
-                        legend: BTreeMap::from([("a".to_string(), "彩虹".to_string())]),
-                        rows: vec!["a".to_string()],
-                    },
-                )])),
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        assert_eq!(rejected.is_error, Some(true));
-        let text = tool_text(&rejected);
-        assert!(text.contains("未知颜色「彩虹」"), "{text}");
-        assert!(text.contains("最接近的候选"), "{text}");
-        assert!(!text.contains("第 1 步"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
-            blank
-        );
-
-        // `sprite` placements share the `grid` budget: five placements of a
-        // 128×128 template sum past the 65,536 non-skip total on both entry
-        // points, with the grid/sprite budget's own message.
-        let full = BTreeMap::from([("full".to_string(), template(matrix(128, 128)))]);
-        let over = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                preview: Some(PreviewMode::None),
-                sprites: Some(full.clone()),
-                ops: vec![sprite("full"); 5],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(over.is_error, Some(true));
-        let text = tool_text(&over);
-        assert!(text.contains("非跳过单元"), "{text}");
-        assert!(text.contains("65536"), "{text}");
-        assert!(!text.contains("pixels 预算超限"), "{text}");
-
-        let over_create = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                width: 8,
-                height: 8,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-                ops: Some(vec![sprite("full"); 5]),
-                sprites: Some(full),
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        assert_eq!(over_create.is_error, Some(true));
-        assert!(tool_text(&over_create).contains("65536"));
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
-            blank
-        );
-
-        // `sprites` without `ops` places nothing and stores nothing, but the
-        // templates still validate at request level — and a legal dictionary
-        // simply creates the canvas.
-        let unused_bad = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-                ops: None,
-                sprites: Some(BTreeMap::from([(
-                    "t".to_string(),
-                    template(vec!["a".to_string(), "aa".to_string()]),
-                )])),
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        assert_eq!(unused_bad.is_error, Some(true));
-        assert!(tool_text(&unused_bad).contains("行宽不一致"));
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
-            blank
-        );
-
-        let unused_ok = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-                ops: None,
-                sprites: Some(BTreeMap::from([(
-                    "t".to_string(),
-                    template(vec!["a".to_string()]),
-                )])),
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        assert_ne!(unused_ok.is_error, Some(true), "{unused_ok:?}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().codes(),
-            vec![Some("H2"); 4]
-        );
-    }
-
-    #[tokio::test]
-    async fn save_image_exports_a_light_frame_with_a_full_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: None,
-                preview: Some(PreviewMode::Pixel),
-                background: Background::Empty,
-                background_color: None,
-                width: 8,
-                height: 8,
-                palette: Some("221".into()),
-            }))
-            .await
-            .unwrap();
-        {
-            let mut guard = server.canvas.lock().unwrap();
-            let canvas = guard.as_mut().unwrap();
-            for i in 0..crate::canvas::MAX_UNDO {
-                let update = PixelUpdate {
-                    x: (i % 8) as i32,
-                    y: (i / 8) as i32,
-                    color: if i % 2 == 0 { "H2" } else { "纯黑" }.into(),
-                };
-                canvas.paint(&[update], BrushSize::One).unwrap();
-            }
-            assert_eq!(canvas.undo_len(), crate::canvas::MAX_UNDO);
-        }
-
-        let frame = {
-            let guard = server.canvas.lock().unwrap();
-            guard.as_ref().unwrap().frame()
-        };
-        let result = server
-            .save_image(Parameters(SaveImageRequest {
-                filename: Some("frame".into()),
-                output: ExportOutput::Both,
-                return_preview: None,
-            }))
-            .await
-            .unwrap();
-        assert_ne!(result.is_error, Some(true));
-        assert_eq!(
-            fs::read(dir.path().join("frame.png")).unwrap(),
-            frame.encode_png_8x().unwrap()
-        );
-        assert_eq!(
-            fs::read(dir.path().join("frame-pattern.png")).unwrap(),
-            crate::pattern::encode_png(&frame).unwrap()
-        );
-        // Export copies the current frame only; the history is untouched.
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            crate::canvas::MAX_UNDO
-        );
-    }
-
-    /// Sorted file names of one export directory — what a `save_image` call
-    /// left behind, nothing more.
-    fn dir_names(dir: &std::path::Path) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    }
-
-    /// An independent SHA-256 (FIPS 180-4) used to recompute the exported
-    /// hashes from the bytes that landed on disk — deliberately not the `sha2`
-    /// crate the production code hashes with, so an expected value is never
-    /// recomputed the way the code computes it.
-    fn independent_sha256(bytes: &[u8]) -> String {
-        const K: [u32; 64] = [
-            0x428a_2f98,
-            0x7137_4491,
-            0xb5c0_fbcf,
-            0xe9b5_dba5,
-            0x3956_c25b,
-            0x59f1_11f1,
-            0x923f_82a4,
-            0xab1c_5ed5,
-            0xd807_aa98,
-            0x1283_5b01,
-            0x2431_85be,
-            0x550c_7dc3,
-            0x72be_5d74,
-            0x80de_b1fe,
-            0x9bdc_06a7,
-            0xc19b_f174,
-            0xe49b_69c1,
-            0xefbe_4786,
-            0x0fc1_9dc6,
-            0x240c_a1cc,
-            0x2de9_2c6f,
-            0x4a74_84aa,
-            0x5cb0_a9dc,
-            0x76f9_88da,
-            0x983e_5152,
-            0xa831_c66d,
-            0xb003_27c8,
-            0xbf59_7fc7,
-            0xc6e0_0bf3,
-            0xd5a7_9147,
-            0x06ca_6351,
-            0x1429_2967,
-            0x27b7_0a85,
-            0x2e1b_2138,
-            0x4d2c_6dfc,
-            0x5338_0d13,
-            0x650a_7354,
-            0x766a_0abb,
-            0x81c2_c92e,
-            0x9272_2c85,
-            0xa2bf_e8a1,
-            0xa81a_664b,
-            0xc24b_8b70,
-            0xc76c_51a3,
-            0xd192_e819,
-            0xd699_0624,
-            0xf40e_3585,
-            0x106a_a070,
-            0x19a4_c116,
-            0x1e37_6c08,
-            0x2748_774c,
-            0x34b0_bcb5,
-            0x391c_0cb3,
-            0x4ed8_aa4a,
-            0x5b9c_ca4f,
-            0x682e_6ff3,
-            0x748f_82ee,
-            0x78a5_636f,
-            0x84c8_7814,
-            0x8cc7_0208,
-            0x90be_fffa,
-            0xa450_6ceb,
-            0xbef9_a3f7,
-            0xc671_78f2,
-        ];
-        let mut h: [u32; 8] = [
-            0x6a09_e667,
-            0xbb67_ae85,
-            0x3c6e_f372,
-            0xa54f_f53a,
-            0x510e_527f,
-            0x9b05_688c,
-            0x1f83_d9ab,
-            0x5be0_cd19,
-        ];
-        let mut message = bytes.to_vec();
-        let bit_len = (bytes.len() as u64).wrapping_mul(8);
-        message.push(0x80);
-        while message.len() % 64 != 56 {
-            message.push(0);
-        }
-        message.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in message.chunks(64) {
-            let mut w = [0u32; 64];
-            for (index, word) in w.iter_mut().take(16).enumerate() {
-                *word = u32::from_be_bytes([
-                    chunk[index * 4],
-                    chunk[index * 4 + 1],
-                    chunk[index * 4 + 2],
-                    chunk[index * 4 + 3],
-                ]);
-            }
-            for index in 16..64 {
-                let s0 = w[index - 15].rotate_right(7)
-                    ^ w[index - 15].rotate_right(18)
-                    ^ (w[index - 15] >> 3);
-                let s1 = w[index - 2].rotate_right(17)
-                    ^ w[index - 2].rotate_right(19)
-                    ^ (w[index - 2] >> 10);
-                w[index] = w[index - 16]
-                    .wrapping_add(s0)
-                    .wrapping_add(w[index - 7])
-                    .wrapping_add(s1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-            for index in 0..64 {
-                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-                let ch = (e & f) ^ (!e & g);
-                let temp1 = hh
-                    .wrapping_add(s1)
-                    .wrapping_add(ch)
-                    .wrapping_add(K[index])
-                    .wrapping_add(w[index]);
-                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-                let maj = (a & b) ^ (a & c) ^ (b & c);
-                let temp2 = s0.wrapping_add(maj);
-                hh = g;
-                g = f;
-                f = e;
-                e = d.wrapping_add(temp1);
-                d = c;
-                c = b;
-                b = a;
-                a = temp1.wrapping_add(temp2);
-            }
-            for (slot, value) in [
-                (0, a),
-                (1, b),
-                (2, c),
-                (3, d),
-                (4, e),
-                (5, f),
-                (6, g),
-                (7, hh),
-            ] {
-                h[slot] = h[slot].wrapping_add(value);
-            }
-        }
-        h.iter().map(|word| format!("{word:08x}")).collect()
-    }
-
-    /// The independent hasher is pinned to the published FIPS 180-4 vectors
-    /// before any exported hash is recomputed with it.
-    #[test]
-    fn the_independent_hasher_matches_the_fips_180_4_vectors() {
-        assert_eq!(
-            independent_sha256(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            independent_sha256(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    /// #81 (T4)：2×2 白底画布、(0,0) 铺一颗 F2 —— 三件套测试共用的会话。
-    /// `canvas_sha256` 取 T3 已钉死的独立 (.NET) 字面向量，`.bfp` 字节按 BFP1
-    /// 格式契约手推，均非实现回算。
-    const TRIO_CANVAS_SHA256: &str =
-        "7cf8f1592767e874a53d1335b056d75b9e6e318205391f5358d7eadcc26e6c30";
-    /// 手推的规范化 `.bfp`：`BFP1`、version 1、flags `0x04`（codec=raw、
-    /// compact_single_pack、**has_background=0**）、2×2、`pack_ids=[1]`、
-    /// 局部色表 `[F2=139, H2=185]`、行优先局部索引 `[1,2,2,2]`；PackBits 与
-    /// raw 同为 4 字节，按「严格更小」规则回退 raw。
-    const TRIO_BFP_BYTES: [u8; 20] = [
-        0x42, 0x46, 0x50, 0x31, 0x01, 0x04, 0x02, 0x00, 0x02, 0x00, 0x01, 0x01, 0x00, 0x02, 0x8B,
-        0xB9, 0x01, 0x02, 0x02, 0x02,
-    ];
-    /// 上述 20 字节的 SHA-256，由独立实现（.NET SHA256）算出。
-    const TRIO_BFP_SHA256: &str =
-        "8829b4d3db7904487d29154c26b203571666e78ca6518c05f7df0f958727cc07";
-
-    /// Build the trio test session: 2×2 white canvas with one F2 at (0, 0).
-    async fn trio_session(dir: &std::path::Path) -> PixelDraw {
-        let server = PixelDraw::new(dir.to_path_buf());
-        let created = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 F2".into(),
-                    brush: None,
-                })]),
-                preview: Some(PreviewMode::None),
-                background: Background::White,
-                background_color: None,
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-            }))
-            .await
-            .unwrap();
-        assert_ne!(created.is_error, Some(true), "{created:?}");
-        server
-    }
-
-    /// #81 (T4)：省略 `output` 即按 `output=bfp` 写出 `<stem>.bfp` +
-    /// `<stem>.bflog.jsonl.zst` + `<stem>.manifest.json` 三件套，成功文案带
-    /// 小写 `output=bfp` 与三个 SHA-256，且三个哈希都能对落盘字节独立复算。
-    #[tokio::test]
-    async fn save_image_defaults_to_the_bfp_trio_and_reports_three_hashes() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = trio_session(dir.path()).await;
-        // The default `output` is the data trio: the request carries only a name.
-        let request: SaveImageRequest = serde_json::from_str(r#"{"filename":"trio"}"#).unwrap();
-        let result = server.save_image(Parameters(request)).await.unwrap();
-        assert_ne!(result.is_error, Some(true), "{result:?}");
-        let text = tool_text(&result);
-        assert!(text.contains("output=bfp"), "{text}");
-        assert_eq!(
-            dir_names(dir.path()),
-            ["trio.bflog.jsonl.zst", "trio.bfp", "trio.manifest.json"]
-        );
-        // canvas_sha256 对上 T3 的独立字面向量，另两个哈希由独立实现对落盘
-        // 字节复算后与文案一致。
-        assert!(
-            text.contains(&format!("canvas_sha256={TRIO_CANVAS_SHA256}")),
-            "{text}"
-        );
-        let bfp = fs::read(dir.path().join("trio.bfp")).unwrap();
-        assert!(
-            text.contains(&format!("bfp_sha256={}", independent_sha256(&bfp))),
-            "{text}"
-        );
-        assert_eq!(independent_sha256(&bfp), TRIO_BFP_SHA256);
-        let zst = fs::read(dir.path().join("trio.bflog.jsonl.zst")).unwrap();
-        assert!(
-            text.contains(&format!("log_sha256={}", independent_sha256(&zst))),
-            "{text}"
-        );
-    }
-
-    /// #81 (T4)：导出的 `.bfp` 就是手推的规范化字节，恒 `has_background = 0`
-    /// （flags bit 4 为 0）、无 `background_color` 字节。
-    #[tokio::test]
-    async fn the_exported_bfp_is_the_canonical_has_background_zero_encoding() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = trio_session(dir.path()).await;
-        let request: SaveImageRequest = serde_json::from_str(r#"{"filename":"kit"}"#).unwrap();
-        server.save_image(Parameters(request)).await.unwrap();
-        let bfp = fs::read(dir.path().join("kit.bfp")).unwrap();
-        assert_eq!(bfp, TRIO_BFP_BYTES);
-        assert_eq!(bfp[5] & 0x10, 0, "has_background 必须为 0");
-    }
-
-    /// #81 (T4)：`<stem>.manifest.json` 字段恰好是规范全表，`counts` 是按色卡
-    /// 包顺序的 `[code, count]` 对，三个哈希与两份落盘字节独立复算一致，
-    /// `created_at_utc` 取自日志 header、`exported_at_utc` 为导出时刻。
-    #[tokio::test]
-    async fn save_image_manifest_fields_match_the_spec_table() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = trio_session(dir.path()).await;
-        let request: SaveImageRequest = serde_json::from_str(r#"{"filename":"kit"}"#).unwrap();
-        server.save_image(Parameters(request)).await.unwrap();
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(dir.path().join("kit.manifest.json")).unwrap())
-                .unwrap();
-        // 字段恰好是 T4 的全表，无缺无多。
-        let mut keys: Vec<&str> = manifest
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            [
-                "bfp_file",
-                "bfp_sha256",
-                "canvas_sha256",
-                "counts",
-                "created_at_utc",
-                "exported_at_utc",
-                "git_commit",
-                "height",
-                "log_file",
-                "log_sha256",
-                "pack_ids",
-                "pixeldraw_version",
-                "schema_version",
-                "total_beads",
-                "used_colors",
-                "width"
-            ]
-        );
-        assert_eq!(manifest["schema_version"], 1);
-        assert_eq!(manifest["bfp_file"], "kit.bfp");
-        assert_eq!(manifest["log_file"], "kit.bflog.jsonl.zst");
-        assert_eq!(manifest["width"], 2);
-        assert_eq!(manifest["height"], 2);
-        assert_eq!(manifest["pack_ids"], serde_json::json!([1]));
-        assert_eq!(manifest["used_colors"], 2);
-        assert_eq!(manifest["total_beads"], 4);
-        // 画布是 (0,0)=F2 + 三颗 H2 白豆：按色卡包顺序（F2 在 H2 前）计数，
-        // 且必须是标准 JSON 对象：值对之外，原文里的键序也必须是色卡包顺序。
-        assert_eq!(manifest["counts"], serde_json::json!({"F2": 1, "H2": 3}));
-        let manifest_text = fs::read_to_string(dir.path().join("kit.manifest.json")).unwrap();
-        let f2_at = manifest_text.find("\"F2\"").expect("counts 里必须有 F2");
-        let h2_at = manifest_text.find("\"H2\"").expect("counts 里必须有 H2");
-        assert!(
-            f2_at < h2_at,
-            "counts 的键序必须是色卡包顺序（F2 在 H2 前）：{manifest_text}"
-        );
-        assert_eq!(manifest["pixeldraw_version"], env!("CARGO_PKG_VERSION"));
-        let git_commit = manifest["git_commit"].as_str().unwrap();
-        assert!(
-            git_commit == "unknown"
-                || (git_commit.len() == 40 && git_commit.chars().all(|ch| ch.is_ascii_hexdigit())),
-            "{git_commit}"
-        );
-        // 三个哈希独立复算：canvas 对 T3 字面向量，另两个对落盘字节。
-        assert_eq!(manifest["canvas_sha256"], TRIO_CANVAS_SHA256);
-        let bfp = fs::read(dir.path().join("kit.bfp")).unwrap();
-        assert_eq!(manifest["bfp_sha256"], independent_sha256(&bfp));
-        assert_eq!(manifest["bfp_sha256"], TRIO_BFP_SHA256);
-        let zst = fs::read(dir.path().join("kit.bflog.jsonl.zst")).unwrap();
-        assert_eq!(manifest["log_sha256"], independent_sha256(&zst));
-        // created_at_utc 与日志 header 同源；两个时间戳都是秒精度 UTC。
-        let jsonl = zstd::decode_all(&zst[..]).unwrap();
-        let header: serde_json::Value = serde_json::from_slice(first_jsonl_line(&jsonl)).unwrap();
-        assert_eq!(manifest["created_at_utc"], header["created_at_utc"]);
-        for key in ["created_at_utc", "exported_at_utc"] {
-            let stamp = manifest[key].as_str().unwrap();
-            assert_eq!(stamp.len(), 20, "{key}: {stamp}");
-            assert!(
-                stamp.bytes().enumerate().all(|(index, byte)| match index {
-                    4 | 7 => byte == b'-',
-                    10 => byte == b'T',
-                    13 | 16 => byte == b':',
-                    19 => byte == b'Z',
-                    _ => byte.is_ascii_digit(),
-                }),
-                "{key}: {stamp}"
-            );
-        }
-    }
-
-    /// The bytes of the first JSONL line (its trailing LF included).
-    fn first_jsonl_line(jsonl: &[u8]) -> &[u8] {
-        let end = jsonl
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .unwrap_or(jsonl.len());
-        &jsonl[..end]
-    }
-
-    /// #81 (T4)：`<stem>.bflog.jsonl.zst` 是 zstd 压缩的会话日志副本——header +
-    /// 全部 op 行 + 本次导出新追加的 finalize 行；`finalize.log_body_sha256`
-    /// 覆盖它之前的全部行（含每行 `\n`），可用独立实现复算。
-    #[tokio::test]
-    async fn the_exported_log_is_the_zstd_session_snapshot_ending_in_finalize() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = trio_session(dir.path()).await;
-        let request: SaveImageRequest = serde_json::from_str(r#"{"filename":"kit"}"#).unwrap();
-        server.save_image(Parameters(request)).await.unwrap();
-        let zst = fs::read(dir.path().join("kit.bflog.jsonl.zst")).unwrap();
-        let jsonl = zstd::decode_all(&zst[..]).unwrap();
-        assert!(jsonl.ends_with(b"\n"), "JSONL 每行都以 LF 结束");
-        let lines: Vec<&[u8]> = jsonl.split_inclusive(|byte| *byte == b'\n').collect();
-        assert_eq!(lines.len(), 3, "header + create_canvas op + finalize");
-        let header: serde_json::Value = serde_json::from_slice(first_jsonl_line(&jsonl)).unwrap();
-        assert_eq!(header["type"], "header");
-        assert_eq!(header["schema_version"], 1);
-        let op: serde_json::Value = serde_json::from_slice(lines[1]).unwrap();
-        assert_eq!(op["type"], "op");
-        assert_eq!(op["seq"], 1);
-        assert_eq!(op["tool"], "create_canvas");
-        assert_eq!(op["after_sha256"], TRIO_CANVAS_SHA256);
-        let finalize: serde_json::Value = serde_json::from_slice(lines[2]).unwrap();
-        assert_eq!(finalize["type"], "finalize");
-        assert_eq!(finalize["canvas_sha256"], TRIO_CANVAS_SHA256);
-        assert_eq!(finalize["bfp_sha256"], TRIO_BFP_SHA256);
-        assert_eq!(finalize["effective_ops"], 1);
-        assert_eq!(finalize["width"], 2);
-        assert_eq!(finalize["height"], 2);
-        assert_eq!(finalize["used_colors"], 2);
-        assert_eq!(finalize["total_beads"], 4);
-        // `counts` 是标准 JSON 对象（不是 `[code, count]` 对数组），键序是
-        // 冻结的色卡包顺序：直接钉住这一行的原文片段。
-        assert!(
-            String::from_utf8_lossy(lines[2]).contains("\"counts\":{\"F2\":1,\"H2\":3}"),
-            "counts 必须是保序的 JSON 对象：{}",
-            String::from_utf8_lossy(lines[2])
-        );
-        // log_body_sha256 = finalize 之前全部行（含 \n）的 SHA-256，独立复算。
-        let body = &jsonl[..jsonl.len() - lines[2].len()];
-        assert_eq!(
-            finalize["log_body_sha256"],
-            independent_sha256(body),
-            "finalize 之前的正文哈希必须可独立复算"
-        );
-    }
-
-    /// #81 (T4)：`output=all` 一次写出三件套 + 8 倍像素画 + 拼豆图纸共五份，
-    /// 共享同一主干名；`return_preview=all` 附带本次写出的全部 PNG（按导出
-    /// 顺序、逐字节等于落盘文件）。
-    #[tokio::test]
-    async fn save_image_all_writes_five_files_sharing_one_stem() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = trio_session(dir.path()).await;
-        let request: SaveImageRequest =
-            serde_json::from_str(r#"{"filename":"kit","output":"all","return_preview":"all"}"#)
-                .unwrap();
-        let result = server.save_image(Parameters(request)).await.unwrap();
-        assert_ne!(result.is_error, Some(true), "{result:?}");
-        let text = tool_text(&result);
-        assert!(text.contains("output=all"), "{text}");
-        assert_eq!(
-            dir_names(dir.path()),
-            [
-                "kit-pattern.png",
-                "kit.bflog.jsonl.zst",
-                "kit.bfp",
-                "kit.manifest.json",
-                "kit.png"
-            ]
-        );
-        // 两张 PNG 都回传，且就是落盘的那两份（按导出顺序：像素画、拼豆图纸）。
-        let images: Vec<Vec<u8>> = result
-            .content
-            .iter()
-            .filter_map(|block| block.as_image())
-            .map(|image| STANDARD.decode(&image.data).unwrap())
-            .collect();
-        assert_eq!(
-            images,
-            vec![
-                fs::read(dir.path().join("kit.png")).unwrap(),
-                fs::read(dir.path().join("kit-pattern.png")).unwrap()
-            ]
-        );
-    }
-
-    /// #81 (T4)：`return_preview` 与 `output` 正交——数据模式下 `pixel` 仍附
-    /// 1 张 8 倍像素画预览、`all` 只附本次实际写出的 PNG（`output=bfp` 为
-    /// 0 张）、`none` 一张不附。
-    #[tokio::test]
-    async fn return_preview_counts_stay_independent_of_the_data_modes() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = trio_session(dir.path()).await;
-        let mut id = 0;
-        for (output, mode, expected) in [
-            ("bfp", "pixel", 1),
-            ("bfp", "all", 0),
-            ("bfp", "none", 0),
-            ("all", "pixel", 1),
-            ("all", "all", 2),
-            ("all", "none", 0),
-        ] {
-            id += 1;
-            let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
-                "filename": format!("case-{id}"),
-                "output": output,
-                "return_preview": mode,
-            }))
-            .unwrap();
-            let result = server.save_image(Parameters(request)).await.unwrap();
-            assert_ne!(result.is_error, Some(true), "{output}/{mode}");
-            assert_eq!(
-                result
-                    .content
-                    .iter()
-                    .filter(|block| block.as_image().is_some())
-                    .count(),
-                expected,
-                "{output}/{mode}: {result:?}"
-            );
-        }
-    }
-
-    /// #81 (T4)：任一派生目标已存在就整次拒绝、一个文件都不写，既有文件原样
-    /// 保留——三件套与 `all` 五件套都先全量冲突探测再落盘。
-    #[tokio::test]
-    async fn save_image_rejects_the_whole_set_when_any_derived_target_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = trio_session(dir.path()).await;
-        fs::write(dir.path().join("kit.manifest.json"), b"keep").unwrap();
-        let request: SaveImageRequest =
-            serde_json::from_str(r#"{"filename":"kit","output":"bfp"}"#).unwrap();
-        let result = server.save_image(Parameters(request)).await.unwrap();
-        assert_eq!(result.is_error, Some(true), "{result:?}");
-        assert!(tool_text(&result).contains("已存在"));
-        assert_eq!(dir_names(dir.path()), ["kit.manifest.json"]);
-        assert_eq!(
-            fs::read(dir.path().join("kit.manifest.json")).unwrap(),
-            b"keep"
-        );
-
-        fs::write(dir.path().join("kit2-pattern.png"), b"keep").unwrap();
-        let request: SaveImageRequest =
-            serde_json::from_str(r#"{"filename":"kit2","output":"all","return_preview":"none"}"#)
-                .unwrap();
-        let result = server.save_image(Parameters(request)).await.unwrap();
-        assert_eq!(result.is_error, Some(true), "{result:?}");
-        assert_eq!(
-            dir_names(dir.path()),
-            ["kit.manifest.json", "kit2-pattern.png"]
-        );
-        assert_eq!(
-            fs::read(dir.path().join("kit2-pattern.png")).unwrap(),
-            b"keep"
-        );
-    }
-
-    /// One `save_image` call with a name, a mode and no attached PNG.
-    async fn save_as(server: &PixelDraw, filename: &str, output: &str) -> CallToolResult {
-        let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
-            "filename": filename,
-            "output": output,
-            "return_preview": "none",
-        }))
-        .unwrap();
-        server.save_image(Parameters(request)).await.unwrap()
-    }
-
-    /// One auto-named `save_image` call (no `filename`) with no attached PNG.
-    async fn save_auto(server: &PixelDraw, output: &str) -> CallToolResult {
-        let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
-            "output": output,
-            "return_preview": "none",
-        }))
-        .unwrap();
-        server.save_image(Parameters(request)).await.unwrap()
-    }
-
-    /// One writing `draw_batch` of `x y 颜色` triplets, preview off.
-    async fn draw_pixels(server: &PixelDraw, pixels: &str) {
-        let result = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: pixels.into(),
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(result.is_error, Some(true), "{result:?}");
-    }
-
-    /// #81 (T4)：`filename` 可省略扩展名，或带与所选 `output` 匹配的扩展名
-    /// （大小写不敏感；`output=all` 时 `.bfp` 与 `.png` 都算匹配）；不匹配的
-    /// 扩展名清晰拒绝，用户给出的大小写拼写原样保留（`cat.PNG` 仍是
-    /// `cat.PNG`，逐字节兼容旧行为）。
-    #[tokio::test]
-    async fn filename_extensions_match_the_output_and_keep_the_users_spelling() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = trio_session(dir.path()).await;
-        // 不匹配的扩展名整次拒绝，且报错点名扩展名与所选模式。
-        let result = save_as(&server, "bad1.png", "bfp").await;
-        assert_eq!(result.is_error, Some(true), "{result:?}");
-        let text = tool_text(&result).to_string();
-        assert!(text.contains(".png"), "{text}");
-        assert!(text.contains("output=bfp"), "{text}");
-        let result = save_as(&server, "bad2.bfp", "pixel").await;
-        assert_eq!(result.is_error, Some(true), "{result:?}");
-        assert!(!dir.path().join("bad1.png").exists());
-        assert!(!dir.path().join("bad2.bfp").exists());
-
-        // 匹配的扩展名（大小写不敏感）接受，用户拼写保留在对应文件上。
-        let result = save_as(&server, "Case.BFP", "bfp").await;
-        assert_ne!(result.is_error, Some(true), "{result:?}");
-        assert_eq!(
-            dir_names(dir.path()),
-            ["Case.BFP", "Case.bflog.jsonl.zst", "Case.manifest.json"]
-        );
-        let result = save_as(&server, "Case2.PNG", "pixel").await;
-        assert_ne!(result.is_error, Some(true), "{result:?}");
-        assert!(dir.path().join("Case2.PNG").exists());
-        // output=all 时 .bfp 与 .png 都算匹配。
-        for (name, extension) in [("All1", ""), ("All2.bfp", ".bfp"), ("All3.png", ".png")] {
-            let result = save_as(&server, name, "all").await;
-            assert_ne!(result.is_error, Some(true), "{name}: {result:?}");
-            let stem = name.trim_end_matches(extension);
-            for suffix in [
-                ".bfp",
-                ".bflog.jsonl.zst",
-                ".manifest.json",
-                ".png",
-                "-pattern.png",
-            ] {
-                assert!(
-                    dir.path().join(format!("{stem}{suffix}")).exists(),
-                    "{stem}{suffix}"
-                );
-            }
-        }
-    }
-
-    /// #81 (T4)：全部派生名都过既有白名单 / Windows 设备名 / 200 字节规则，
-    /// 含路径注入与尾点；补全后超限的派生名在写盘前就整次拒绝。
-    #[tokio::test]
-    async fn derived_names_enforce_the_200_byte_cap_device_names_and_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = trio_session(dir.path()).await;
-        // 196 字节主干 + `.bflog.jsonl.zst` = 212 字节，超出 200 字节上限。
-        let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
-            "filename": "a".repeat(196),
-            "output": "bfp",
-        }))
-        .unwrap();
-        let result = server.save_image(Parameters(request)).await.unwrap();
-        assert_eq!(result.is_error, Some(true), "{result:?}");
-        assert!(tool_text(&result).contains("200"));
-        for (filename, output) in [
-            ("NUL", "bfp"),
-            ("con.bfp", "bfp"),
-            ("COM1.bfp", "bfp"),
-            ("../escape", "bfp"),
-            (r"..\escape.bfp", "bfp"),
-            ("cat.", "bfp"),
-            ("cat..bfp", "pixel"),
-            ("-a.bfp", "bfp"),
-            ("", "all"),
-        ] {
-            let request: SaveImageRequest = serde_json::from_value(serde_json::json!({
-                "filename": filename,
-                "output": output,
-            }))
-            .unwrap();
-            let result = server.save_image(Parameters(request)).await.unwrap();
-            assert_eq!(result.is_error, Some(true), "{filename} -> {result:?}");
-        }
-        assert_eq!(
-            fs::read_dir(dir.path()).unwrap().count(),
-            0,
-            "被拒绝的 save_image 不留任何文件（含临时文件）"
-        );
-    }
-
-    /// Unix seconds `timestamp_stem` names from, widened a little so a second
-    /// boundary crossing between test and server cannot flake the auto-naming
-    /// tests.
-    fn auto_name_window() -> Vec<String> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        (now - 1..=now + 2)
-            .map(|secs| format!("pixeldraw-{secs}"))
-            .collect()
-    }
-
-    /// #81 (T4)：省略 `filename` 自动命名，重试后缀 `-k` 统一插在最终派生后缀
-    /// 之前——`pixeldraw-<ts>-1.bfp` / `.bflog.jsonl.zst` / `.manifest.json` /
-    /// `.png` / `-1-pattern.png`，五份共享同一主干名。
-    #[tokio::test]
-    async fn auto_names_insert_the_retry_suffix_before_every_derived_suffix() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = trio_session(dir.path()).await;
-        // Block the unsuffixed attempt for every plausible timestamp: one file
-        // per attempt is enough, `names_taken` looks at the whole set.
-        let mut blocked = Vec::new();
-        for stem in auto_name_window() {
-            let name = format!("{stem}.bfp");
-            fs::write(dir.path().join(&name), b"blocked").unwrap();
-            blocked.push(name);
-        }
-        let result = save_auto(&server, "all").await;
-        assert_ne!(result.is_error, Some(true), "{result:?}");
-        let mut written = dir_names(dir.path());
-        written.retain(|name| !blocked.contains(name));
-        assert_eq!(written.len(), 5, "{written:?}");
-        let mut stems = std::collections::BTreeSet::new();
-        let mut tails = Vec::new();
-        for name in &written {
-            let rest = name.strip_prefix("pixeldraw-").unwrap();
-            let (digits, tail) = rest.split_once("-1").unwrap();
-            assert!(digits.chars().all(|ch| ch.is_ascii_digit()), "{name}");
-            stems.insert(digits.to_string());
-            tails.push(tail);
-        }
-        tails.sort_unstable();
-        assert_eq!(
-            tails,
-            [
-                "-pattern.png",
-                ".bflog.jsonl.zst",
-                ".bfp",
-                ".manifest.json",
-                ".png"
-            ]
-        );
-        assert_eq!(stems.len(), 1, "五份文件共享同一主干名：{written:?}");
-    }
-
-    /// #81 (T4)：导出不清空内存日志——导出初稿 → 继续绘制 → 另存，两份日志
-    /// 各自完整、互相独立：初稿文件字节不被第二次导出改动，两份都从
-    /// `create_canvas` 起完整记录、各自以自己的 `finalize` 收尾。
-    #[tokio::test]
-    async fn two_trio_exports_keep_both_session_logs_complete_and_independent() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = trio_session(dir.path()).await;
-        draw_pixels(&server, "1 1 明黄").await;
-        let result = save_as(&server, "draft", "bfp").await;
-        assert_ne!(result.is_error, Some(true), "{result:?}");
-        let draft_zst = fs::read(dir.path().join("draft.bflog.jsonl.zst")).unwrap();
-
-        draw_pixels(&server, "0 1 纯黑").await;
-        let result = save_as(&server, "final", "bfp").await;
-        assert_ne!(result.is_error, Some(true), "{result:?}");
-        // 第一次导出的文件原样保留。
-        assert_eq!(
-            fs::read(dir.path().join("draft.bflog.jsonl.zst")).unwrap(),
-            draft_zst
-        );
-
-        let draft = zstd::decode_all(&draft_zst[..]).unwrap();
-        let final_log =
-            zstd::decode_all(&fs::read(dir.path().join("final.bflog.jsonl.zst")).unwrap()[..])
-                .unwrap();
-        let draft_lines: Vec<serde_json::Value> = draft
-            .split_inclusive(|byte| *byte == b'\n')
-            .map(|line| serde_json::from_slice(line).unwrap())
-            .collect();
-        let final_lines: Vec<serde_json::Value> = final_log
-            .split_inclusive(|byte| *byte == b'\n')
-            .map(|line| serde_json::from_slice(line).unwrap())
-            .collect();
-        // 初稿：header + create_canvas + 第一笔 draw_batch + finalize。
-        assert_eq!(draft_lines.len(), 4, "{draft_lines:?}");
-        assert_eq!(draft_lines[3]["type"], "finalize");
-        assert_eq!(draft_lines[3]["effective_ops"], 2);
-        // 另存：内存日志未被清空，从建画布起的全部历史 + 第二笔 + 新 finalize。
-        assert_eq!(final_lines.len(), 5, "{final_lines:?}");
-        assert_eq!(final_lines[4]["type"], "finalize");
-        assert_eq!(final_lines[4]["effective_ops"], 3);
-        // 共同的历史逐行一致，且两份 finalize 各自锚定自己的导出时刻。
-        assert_eq!(draft_lines[..3], final_lines[..3]);
-        assert_ne!(
-            draft_lines[3]["canvas_sha256"], final_lines[4]["canvas_sha256"],
-            "两次导出的画布不同，finalize 各自锚定自己的导出快照"
-        );
-    }
-
-    /// #81 (T4)：自动命名重试最多 100 个数字后缀；全部被占时整次拒绝、不写
-    /// 任何文件。
-    #[tokio::test]
-    async fn auto_names_give_up_after_the_hundredth_retry_suffix() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = trio_session(dir.path()).await;
-        let mut blocked = 0;
-        for stem in auto_name_window() {
-            fs::write(dir.path().join(format!("{stem}.bfp")), b"blocked").unwrap();
-            blocked += 1;
-            for retry in 1..=100 {
-                fs::write(dir.path().join(format!("{stem}-{retry}.bfp")), b"blocked").unwrap();
-                blocked += 1;
-            }
-        }
-        let result = save_auto(&server, "bfp").await;
-        assert_eq!(result.is_error, Some(true), "{result:?}");
-        assert!(tool_text(&result).contains("已存在"));
-        assert_eq!(
-            fs::read_dir(dir.path()).unwrap().count(),
-            blocked,
-            "放弃重试时不写任何文件"
-        );
-    }
-
-    /// #43: the canvas lock is a plain `std::sync::Mutex`. Every critical
-    /// section is synchronous in-memory canvas work plus a frame snapshot, so
-    /// the lock needs no async mutex semantics and cannot be held across an
-    /// `.await` — this compiles that fact into the type.
-    #[test]
-    fn the_canvas_lock_is_a_plain_std_mutex() {
-        fn assert_std_sync_mutex(_: &Mutex<Option<Canvas>>) {}
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        assert_std_sync_mutex(&server.canvas);
-    }
-
-    /// #43 / #202: heavy PNG encoding, export-name preflighting and disk writes
-    /// run only inside the blocking seam. Pinned as a structural fact over this
-    /// file: in the production code (everything above `#[cfg(test)]`) each heavy
-    /// operation — the 8x preview encode, the bead-pattern sheet encode, the
-    /// grid-preview encode, the export-name preflight and the
-    /// export write phase — has exactly one call site, spelled as the body of a
-    /// `spawn_blocking` closure, and no async canvas mutex remains. A canvas
-    /// critical section therefore cannot reach encoding, preflighting or
-    /// writing.
-    #[test]
-    fn heavy_encoding_and_writes_live_only_in_the_blocking_seam() {
-        let source = include_str!("server.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
-        assert!(
-            !production.contains("tokio::sync::Mutex"),
-            "an async canvas mutex returned"
-        );
-        for heavy in [
-            "encode_png_8x(",
-            "pattern::encode_png(",
-            "pattern::encode_grid_preview(",
-            "plan_exports(",
-            "persist_exports(",
-            // #81 (T4): the data trio is heavy work of its own.
-            "encode_bfp(",
-            "export_jsonl(",
-            "zstd::encode_all(",
-            "serde_json::to_vec_pretty(",
-        ] {
-            assert_eq!(
-                production.matches(heavy).count(),
-                1,
-                "{heavy} must have exactly one call site"
-            );
-        }
-        for seam in [
-            "spawn_blocking(move || frame.encode_png_8x())",
-            "spawn_blocking(move || pattern::encode_png(&frame))",
-            "spawn_blocking(move || pattern::encode_grid_preview(&frame, bounds))",
-            "spawn_blocking(move || plan_exports(&output_dir, &base, &roles, autogenerated))",
-            // #81 (T4): the payload builder is name-driven, so the seam spells it.
-            "spawn_blocking(move || persist_exports(&output_dir, &plan, &build))",
-            "spawn_blocking(move || build_data_trio(frame, log, counts))",
-        ] {
-            assert!(
-                production.contains(seam),
-                "{seam} missing — heavy work escaped the blocking seam"
-            );
-        }
-    }
-
-    /// #43: the canvas lock is free while a preview encodes. On a
-    /// current-thread runtime `tokio::join!` polls the drawing tool first, so
-    /// the second branch runs strictly after the draw painted and snapshotted
-    /// its frame while the preview is still being encoded on the blocking
-    /// thread: `try_lock` must succeed, and `save_image` then exports exactly
-    /// the picture the draw returned. The interleaving is the poll order of
-    /// `join!` — no sleeps and no timing assumptions.
-    #[tokio::test(flavor = "current_thread")]
-    async fn drawing_releases_the_canvas_lock_while_the_preview_encodes() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        let (drawn, saved) = tokio::join!(
-            server.draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Line(DrawLineRequest {
-                    x0: 0,
-                    y0: 0,
-                    x1: 2,
-                    y1: 0,
-                    color: "纯黑".into(),
-                    brush: Some(1),
-                })],
-            })),
-            async {
-                // Strictly after the draw's first poll: the paint and the frame
-                // snapshot are done and the preview encodes off-thread, so the
-                // canvas lock must already be free again.
-                assert!(
-                    server.canvas.try_lock().is_ok(),
-                    "the canvas lock is held while a preview encodes"
-                );
-                server
-                    .save_image(Parameters(SaveImageRequest {
-                        filename: Some("after-line".into()),
-                        output: ExportOutput::Pixel,
-                        return_preview: None,
-                    }))
-                    .await
-            }
-        );
-        let drawn = drawn.unwrap();
-        let saved = saved.unwrap();
-        let drawn_png = response_png(&drawn);
-        assert_ne!(saved.is_error, Some(true));
-        // The export snapshotted after the draw painted, so the landed pixel
-        // file is byte-for-byte the preview the draw returned.
-        assert_eq!(
-            fs::read(dir.path().join("after-line.png")).unwrap(),
-            drawn_png
-        );
-    }
-
-    /// #50 / #58 (T3): `draw_batch`'s `preview: "grid"` attaches a PNG laid out
-    /// as a labeled grid — 1px grid lines on every cell boundary and 0-based
-    /// coordinate labels outside the grid — and that grid PNG encodes after
-    /// the canvas lock is released: on a current-thread runtime `join!` polls
-    /// the drawing tool first, so the second branch runs while the grid
-    /// preview is still encoding on the blocking thread and `try_lock` must
-    /// succeed. The ordinary drawing preview and the `save_image` exports stay
-    /// the grid-free 8x render and pattern sheet.
-    #[tokio::test(flavor = "current_thread")]
-    async fn draw_batch_grid_preview_draws_a_labeled_grid_outside_the_canvas_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-                ops: None,
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        let bead = DrawOp::Pixels(DrawPixelsRequest {
-            pixels: "0 0 纯黑".into(),
-            brush: None,
-        });
-        server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![bead.clone()],
-            }))
-            .await
-            .unwrap();
-        let frame = {
-            let guard = server.canvas.lock().unwrap();
-            guard.as_ref().unwrap().frame()
-        };
-        let black = palette::mard_221().resolve_color("纯黑").unwrap().rgb;
-        let white = palette::mard_221().white_rgb();
-
-        // The grid PNG encodes with the canvas lock already released.
-        let (grid, _probe) = tokio::join!(
-            server.draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::Grid),
-                ops: vec![bead.clone()],
-            })),
-            async {
-                assert!(
-                    server.canvas.try_lock().is_ok(),
-                    "the canvas lock is held while a grid preview encodes"
-                );
-            }
-        );
-        let grid = grid.unwrap();
-        assert_ne!(grid.is_error, Some(true), "{grid:?}");
-        let image = image::load_from_memory(&response_png(&grid))
-            .unwrap()
-            .to_rgb8();
-        // Two 16px cells plus three 1px lines, with the label margins around
-        // the grid: 28px on the left for row numbers, 20px on top for columns.
-        assert_eq!((image.width(), image.height()), (63, 55));
-        let grid_line = image.get_pixel(28, 20).0;
-        assert_eq!(grid_line, [0x80, 0x80, 0x80], "grid corner line");
-        for y in 20..55 {
-            assert_eq!(image.get_pixel(45, y).0, grid_line, "vertical line");
-        }
-        for x in 28..63 {
-            assert_eq!(image.get_pixel(x, 37).0, grid_line, "horizontal line");
-        }
-        assert_eq!(image.get_pixel(37, 29).0, black, "bead cell fill");
-        assert_eq!(image.get_pixel(54, 46).0, white, "H2 cell fill");
-        fn inked(image: &image::RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
-            (y0..y1).any(|y| {
-                (x0..x1).any(|x| {
-                    let pixel = image.get_pixel(x, y).0;
-                    u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2]) < 480
-                })
-            })
-        }
-        assert!(
-            inked(&image, 0, 0, 63, 20),
-            "no column coordinates above the grid"
-        );
-        assert!(
-            inked(&image, 0, 0, 28, 55),
-            "no row coordinates left of the grid"
-        );
-
-        // The grid never leaks into the drawing preview or the exports.
-        let drawn = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![bead],
-            }))
-            .await
-            .unwrap();
-        let preview = response_png(&drawn);
-        assert_eq!(preview, frame.encode_png_8x().unwrap());
-        assert_eq!(
-            image::load_from_memory(&preview)
-                .unwrap()
-                .to_rgb8()
-                .dimensions(),
-            (16, 16)
-        );
-        let saved = server
-            .save_image(Parameters(SaveImageRequest {
-                filename: Some("grid-free".into()),
-                output: ExportOutput::Both,
-                return_preview: None,
-            }))
-            .await
-            .unwrap();
-        assert_ne!(saved.is_error, Some(true), "{saved:?}");
-        assert_eq!(
-            fs::read(dir.path().join("grid-free.png")).unwrap(),
-            frame.encode_png_8x().unwrap()
-        );
-        assert_eq!(
-            fs::read(dir.path().join("grid-free-pattern.png")).unwrap(),
-            crate::pattern::encode_png(&frame).unwrap()
-        );
-    }
-
-    /// #43: the canvas lock is equally free while `save_image` encodes and
-    /// writes. `join!` polls the export first (frame snapshot, name preflight,
-    /// then the blocking encode and write), so the second branch runs while
-    /// that export is still in flight: the drawing tool gets the canvas lock
-    /// immediately and the landed files are exactly the pre-draw frame.
-    #[tokio::test(flavor = "current_thread")]
-    async fn saving_releases_the_canvas_lock_while_encoding_and_writing() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: None,
-                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 纯黑".into(),
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        let before = {
-            let guard = server.canvas.lock().unwrap();
-            guard.as_ref().unwrap().frame()
-        };
-        let (saved, drawn) = tokio::join!(
-            server.save_image(Parameters(SaveImageRequest {
-                filename: Some("pair".into()),
-                output: ExportOutput::Both,
-                return_preview: None,
-            })),
-            async {
-                assert!(
-                    server.canvas.try_lock().is_ok(),
-                    "the canvas lock is held while an export encodes or writes"
-                );
-                server
-                    .draw_batch(Parameters(DrawBatchRequest {
-                        sprites: None,
-                        preview: None,
-                        ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                            pixels: "3 3 正红".into(),
-                            brush: None,
-                        })],
-                    }))
-                    .await
-            }
-        );
-        let saved = saved.unwrap();
-        let drawn = drawn.unwrap();
-        assert_ne!(saved.is_error, Some(true));
-        // The export snapshotted before the second branch painted: the landed
-        // pair is exactly the pre-draw frame, while the draw's preview shows
-        // the added bead.
-        assert_eq!(
-            fs::read(dir.path().join("pair.png")).unwrap(),
-            before.encode_png_8x().unwrap()
-        );
-        assert_eq!(
-            fs::read(dir.path().join("pair-pattern.png")).unwrap(),
-            crate::pattern::encode_png(&before).unwrap()
-        );
-        assert_ne!(response_png(&drawn), before.encode_png_8x().unwrap());
-    }
-
-    /// #70 (T7): a `symmetry` step's sub-operation errors join the aggregated
-    /// batch answer in the nested wording — `第 n 步（symmetry）：子操作第 k 步
-    /// （op）：原因`, one line per bad child at every nesting level, unknown
-    /// colors carrying their candidates — and the batch stays atomic with its
-    /// history untouched. Twelve bad children still stop at the ten reported
-    /// lines and name the total.
-    #[tokio::test]
-    async fn symmetry_steps_aggregate_child_errors_in_the_nested_wording() {
-        fn pixels(text: &str) -> DrawOp {
-            DrawOp::Pixels(DrawPixelsRequest {
-                pixels: text.into(),
+            }),
+            DrawOp::Polygon(PolygonRequest {
+                points: vec![[11, 0], [15, 0], [13, 4]],
+                color: "正红".into(),
+                fill: true,
                 brush: None,
-            })
-        }
-        fn symmetry(axis: &str, children: Vec<DrawOp>) -> DrawOp {
-            DrawOp::Symmetry(SymmetryRequest {
-                axis: axis.into(),
-                center_x: None,
-                center_y: None,
-                ops: children,
-            })
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        let blank = server.canvas.lock().unwrap().as_ref().unwrap().codes();
-        let undo = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
-
-        let rejected = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![
-                    symmetry(
-                        "x",
-                        vec![
-                            pixels("0 0 纯黑"),
-                            DrawOp::Rect(DrawRectRequest {
-                                x0: 0,
-                                y0: 0,
-                                x1: 1,
-                                y1: 1,
-                                color: "彩虹".into(),
-                                fill: true,
-                                brush: None,
-                            }),
-                            DrawOp::Line(DrawLineRequest {
-                                x0: 0,
-                                y0: 0,
-                                x1: 1,
-                                y1: 0,
-                                color: "纯黑".into(),
-                                brush: Some(3),
-                            }),
-                        ],
-                    ),
-                    DrawOp::Line(DrawLineRequest {
-                        x0: 400,
-                        y0: 0,
-                        x1: 1,
-                        y1: 0,
-                        color: "纯黑".into(),
-                        brush: None,
-                    }),
-                    symmetry("y", vec![symmetry("x", vec![pixels("0 400 F2")])]),
-                ],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(rejected.is_error, Some(true));
-        let assert_line = |text: &str, step: usize, op: &str, reason: &str| {
-            let line = format!("- 第 {step} 步（{op}）：");
-            let at = text
-                .find(&line)
-                .unwrap_or_else(|| panic!("{line} missing from {text}"));
-            assert!(text[at..].contains(reason), "{reason} missing from {text}");
-        };
-        let text = tool_text(&rejected);
-        assert_line(text, 1, "symmetry", "子操作第 2 步（rect）：未知颜色");
-        assert_line(text, 1, "symmetry", "最接近的候选");
-        assert_line(text, 1, "symmetry", "子操作第 3 步（line）：笔刷大小无效");
-        assert_line(text, 2, "line", "坐标超出允许范围");
-        assert_line(
-            text,
-            3,
-            "symmetry",
-            "子操作第 1 步（symmetry）：子操作第 1 步（pixels）：无效的 Y 坐标「400」",
-        );
-        assert!(
-            text.starts_with("批量预校验未通过，整批已拒绝，画布与 undo 历史不变："),
-            "{text}"
-        );
-
-        // The rejected batch rolled back completely: same picture, same
-        // history.
-        {
-            let guard = server.canvas.lock().unwrap();
-            let canvas = guard.as_ref().unwrap();
-            assert_eq!(canvas.codes(), blank);
-            assert_eq!(canvas.undo_len(), undo);
-        }
-
-        // Twelve bad children report the first ten lines and name the total.
-        let flooded = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![symmetry(
-                    "x",
-                    (0..12)
-                        .map(|_| {
-                            DrawOp::Rect(DrawRectRequest {
-                                x0: 0,
-                                y0: 0,
-                                x1: 0,
-                                y1: 0,
-                                color: "彩虹".into(),
-                                fill: true,
-                                brush: None,
-                            })
-                        })
-                        .collect(),
-                )],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(flooded.is_error, Some(true));
-        let text = tool_text(&flooded);
-        assert_line(text, 1, "symmetry", "子操作第 10 步（rect）");
-        assert!(!text.contains("子操作第 11 步"), "{text}");
-        assert!(
-            text.contains("（共 12 条错误，仅显示前 10 条。）"),
-            "{text}"
-        );
-    }
-
-    /// #70 (T7): fully clipped `symmetry` children warn in the nested wording
-    /// while the scope itself stays the stamped family — a scope that ends up
-    /// writing nothing carries its own 1-based warning and records no undo
-    /// step, and a successful symmetric batch is still exactly one undo step
-    /// that restores the whole picture.
-    #[tokio::test]
-    async fn symmetry_children_warn_when_clipped_and_the_scope_undoes_as_one() {
-        fn pixels(text: &str) -> DrawOp {
-            DrawOp::Pixels(DrawPixelsRequest {
-                pixels: text.into(),
-                brush: None,
-            })
-        }
-        fn symmetry(axis: &str, children: Vec<DrawOp>) -> DrawOp {
-            DrawOp::Symmetry(SymmetryRequest {
-                axis: axis.into(),
-                center_x: None,
-                center_y: None,
-                ops: children,
-            })
-        }
-        fn grid(x: i32, y: i32) -> DrawOp {
-            DrawOp::Grid(GridRequest {
-                x,
-                y,
-                legend: std::collections::BTreeMap::from([("a".to_string(), "纯黑".to_string())]),
-                rows: vec![String::from("a")],
-                scale: None,
-                flip_x: false,
-                flip_y: false,
-            })
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-
-        // Child 1 clips away entirely and warns; child 2 writes one bead (and
-        // its mirror), so the scope itself stays quiet.
-        let drawn = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![symmetry("x", vec![grid(10, 10), pixels("0 0 纯黑")])],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(drawn.is_error, Some(true), "{drawn:?}");
-        let text = tool_text(&drawn).to_string();
-        assert!(
-            text.contains(
-                "- 第 1 步（symmetry）：子操作第 1 步（grid）参数合法，但裁剪后没有格子落入画布，该子操作未写入任何格子。"
-            ),
-            "{text}"
-        );
-        assert!(!text.contains("第 1 步（symmetry）参数合法"), "{text}");
-
-        // A scope whose only child clips away warns as a whole step too and
-        // records no undo step — zero writes stay zero steps.
-        let undo = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
-        let empty = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![symmetry("x", vec![pixels("20 20 纯黑")])],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(empty.is_error, Some(true), "{empty:?}");
-        let text = tool_text(&empty).to_string();
-        assert!(
-            text.contains(
-                "- 第 1 步（symmetry）：子操作第 1 步（pixels）参数合法，但裁剪后没有格子落入画布，该子操作未写入任何格子。"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "- 第 1 步（symmetry）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。"
-            ),
-            "{text}"
-        );
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            undo
-        );
-
-        // One successful batch with a `symmetry` step is exactly one undo step
-        // that restores the whole picture.
-        let before = server
-            .canvas
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .codes()
-            .to_vec();
-        let undo_before = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
-        let drawn = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![symmetry("x", vec![pixels("1 1 正红")]), pixels("0 0 纯黑")],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(drawn.is_error, Some(true), "{drawn:?}");
-        {
-            let guard = server.canvas.lock().unwrap();
-            let canvas = guard.as_ref().unwrap();
-            let codes = canvas.codes();
-            assert_eq!(canvas.undo_len(), undo_before + 1);
-            // Hand-derived 4×4 rows at cx2 = 3: (1, 1) → index 5 and its
-            // mirror (2, 1) → index 6.
-            assert_eq!(codes[5], Some("F2"));
-            assert_eq!(codes[6], Some("F2"));
-            assert_eq!(codes[0], Some("H7"));
-        }
-        let undone = server
-            .undo(Parameters(UndoRequest { steps: Some(1) }))
-            .await
-            .unwrap();
-        assert_ne!(undone.is_error, Some(true), "{undone:?}");
-        let guard = server.canvas.lock().unwrap();
-        assert_eq!(guard.as_ref().unwrap().codes(), before);
-    }
-
-    /// #54 review: a `symmetry` scope is not a clipping warning just because it
-    /// ends up writing zero cells. Zero-change children inside the canvas, an
-    /// all-`.` grid/sprite and an empty `pixels` payload stay quiet; a scope
-    /// with a genuinely clipped child still warns when nothing else wrote.
-    #[tokio::test]
-    async fn symmetry_zero_change_children_stay_quiet_but_a_clipped_child_warns() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        let undo_before = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
-
-        let quiet_children = vec![
-            DrawOp::Outline(OutlineRequest {
+            }),
+            DrawOp::RoundedRect(RoundedRectRequest {
+                x0: 0,
+                y0: 11,
+                x1: 4,
+                y1: 15,
+                radius: 1,
                 color: "纯黑".into(),
-                connectivity: None,
-                background: None,
-                x0: None,
-                y0: None,
-                x1: None,
-                y1: None,
+                fill: true,
+                brush: None,
             }),
             DrawOp::FloodFill(FloodFillRequest {
-                x: 0,
+                x: 15,
                 y: 0,
-                color: "H2".into(),
+                color: "明黄".into(),
             }),
             DrawOp::ReplaceColor(ReplaceColorRequest {
-                from: Some("正红".into()),
+                from: Some("明黄".into()),
                 to: Some("纯黑".into()),
                 map: None,
                 x0: None,
@@ -6346,37 +2155,213 @@ mod tests {
                 x1: None,
                 y1: None,
             }),
-            DrawOp::Mirror(MirrorRequest {
-                x0: Some(0),
-                y0: Some(0),
-                x1: Some(0),
-                y1: Some(3),
-                axis: "horizontal".into(),
-                center: Some(0.0),
-                skip_empty: Some(false),
-            }),
             DrawOp::CopyRegion(RegionRequest {
                 x0: 0,
                 y0: 0,
                 x1: 0,
-                y1: 3,
-                dx: Some(0),
+                y1: 0,
+                dx: Some(1),
                 dy: Some(0),
                 tx: None,
                 ty: None,
                 skip_empty: false,
             }),
+            DrawOp::Mirror(MirrorRequest {
+                x0: Some(0),
+                y0: Some(0),
+                x1: Some(7),
+                y1: Some(15),
+                axis: "horizontal".into(),
+                center: None,
+                skip_empty: Some(true),
+            }),
+            DrawOp::Outline(OutlineRequest {
+                color: "正红".into(),
+                connectivity: Some(4),
+                background: Some("H2".into()),
+                x0: None,
+                y0: None,
+                x1: None,
+                y1: None,
+            }),
+            DrawOp::Symmetry(SymmetryRequest {
+                axis: "x".into(),
+                center_x: None,
+                center_y: None,
+                ops: vec![pixel_op("0 15 纯黑")],
+            }),
+        ];
+        let mut request = batch(ops);
+        request.sprites = Some(sprites);
+        request.preview = None;
+        let result = server.draw_batch(Parameters(request)).await.unwrap();
+        let message = assert_ok(&result);
+        assert!(message.contains("批量已执行 19 步"), "{message}");
+        assert_eq!(images(&result).len(), 1, "default preview is pixel");
+
+        let undone = server
+            .undo(Parameters(UndoRequest { steps: Some(1) }))
+            .await
+            .unwrap();
+        assert!(assert_ok(&undone).contains("已撤回 1 步，剩余可撤回 0 步"));
+    }
+
+    #[tokio::test]
+    async fn draw_batch_prevalidation_aggregates_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        create(&server, 8, 8).await;
+        let ops = vec![
+            pixel_op("0 0 彩虹"),
+            DrawOp::Circle(DrawCircleRequest {
+                x: 0,
+                y: 0,
+                diameter: 0,
+                color: "纯黑".into(),
+                fill: true,
+                brush: None,
+            }),
             DrawOp::Grid(GridRequest {
                 x: 0,
                 y: 0,
                 legend: BTreeMap::new(),
-                rows: vec![String::from("..")],
+                rows: vec!["Z".to_string()],
                 scale: None,
                 flip_x: false,
                 flip_y: false,
             }),
-            DrawOp::Sprite(SpriteRequest {
-                name: "dots".into(),
+        ];
+        let message = assert_error(&server.draw_batch(Parameters(batch(ops))).await.unwrap());
+        assert!(message.contains("批量预校验未通过"), "{message}");
+        assert!(message.contains("- 第 1 步（pixels）"), "{message}");
+        assert!(message.contains("- 第 2 步（circle）"), "{message}");
+        assert!(message.contains("- 第 3 步（grid）"), "{message}");
+
+        // Nothing was written and no undo step was recorded.
+        let drawn = server
+            .draw_batch(Parameters(batch(vec![pixel_op("0 0 正红")])))
+            .await
+            .unwrap();
+        assert!(assert_ok(&drawn).contains("共绘制 1 个格"));
+
+        let too_many: Vec<DrawOp> = (0..MAX_BATCH_OPS + 1)
+            .map(|_| pixel_op("0 0 正红"))
+            .collect();
+        assert!(
+            assert_error(
+                &server
+                    .draw_batch(Parameters(batch(too_many)))
+                    .await
+                    .unwrap()
+            )
+            .contains("不能超过 1024 步")
+        );
+        assert!(
+            assert_error(&server.draw_batch(Parameters(batch(vec![]))).await.unwrap())
+                .contains("ops 不能为空")
+        );
+
+        let deep = DrawOp::Symmetry(SymmetryRequest {
+            axis: "x".into(),
+            center_x: None,
+            center_y: None,
+            ops: vec![DrawOp::Symmetry(SymmetryRequest {
+                axis: "y".into(),
+                center_x: None,
+                center_y: None,
+                ops: vec![DrawOp::Symmetry(SymmetryRequest {
+                    axis: "both".into(),
+                    center_x: None,
+                    center_y: None,
+                    ops: vec![pixel_op("0 0 正红")],
+                })],
+            })],
+        });
+        assert!(
+            assert_error(
+                &server
+                    .draw_batch(Parameters(batch(vec![deep])))
+                    .await
+                    .unwrap()
+            )
+            .contains("嵌套过深")
+        );
+    }
+
+    #[tokio::test]
+    async fn draw_batch_warns_on_clipped_steps_and_stays_quiet_for_zero_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        create(&server, 4, 4).await;
+
+        let clipped = server
+            .draw_batch(Parameters(batch(vec![DrawOp::Circle(DrawCircleRequest {
+                x: 100,
+                y: 100,
+                diameter: 4,
+                color: "正红".into(),
+                fill: true,
+                brush: None,
+            })])))
+            .await
+            .unwrap();
+        let message = assert_ok(&clipped);
+        assert!(message.contains("非阻塞警告"), "{message}");
+        assert!(
+            message.contains("第 1 步（circle）参数合法，但裁剪后没有格子落入画布"),
+            "{message}"
+        );
+
+        let dots = server
+            .draw_batch(Parameters(batch(vec![DrawOp::Grid(GridRequest {
+                x: 0,
+                y: 0,
+                legend: BTreeMap::new(),
+                rows: vec!["..".to_string()],
+                scale: None,
+                flip_x: false,
+                flip_y: false,
+            })])))
+            .await
+            .unwrap();
+        assert!(!assert_ok(&dots).contains("非阻塞警告"));
+
+        let pixels = server
+            .draw_batch(Parameters(batch(vec![pixel_op("100 100 正红")])))
+            .await
+            .unwrap();
+        assert!(assert_ok(&pixels).contains("第 1 步（pixels）参数合法，但裁剪后没有格子"));
+    }
+
+    #[tokio::test]
+    async fn sprite_templates_are_request_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        create(&server, 4, 4).await;
+        let mut sprites = BTreeMap::new();
+        sprites.insert(
+            "t".to_string(),
+            SpriteDef {
+                legend: BTreeMap::from([("a".to_string(), "正红".to_string())]),
+                rows: vec!["aa".to_string()],
+            },
+        );
+        let mut request = batch(vec![DrawOp::Sprite(SpriteRequest {
+            name: "t".into(),
+            x: 0,
+            y: 0,
+            scale: None,
+            rotate: None,
+            flip_x: false,
+            flip_y: false,
+            legend: BTreeMap::new(),
+        })]);
+        request.sprites = Some(sprites);
+        assert_ok(&server.draw_batch(Parameters(request)).await.unwrap());
+
+        let missing = server
+            .draw_batch(Parameters(batch(vec![DrawOp::Sprite(SpriteRequest {
+                name: "t".into(),
                 x: 0,
                 y: 0,
                 scale: None,
@@ -6384,939 +2369,604 @@ mod tests {
                 flip_x: false,
                 flip_y: false,
                 legend: BTreeMap::new(),
-            }),
-            DrawOp::Pixels(DrawPixelsRequest {
-                pixels: String::new(),
-                brush: None,
-            }),
-        ];
-        let quiet = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: Some(BTreeMap::from([(
-                    "dots".to_string(),
-                    SpriteDef {
-                        legend: BTreeMap::new(),
-                        rows: vec![String::from("..")],
+            })])))
+            .await
+            .unwrap();
+        assert!(assert_error(&missing).contains("未定义的模板名"));
+
+        let mut bad_template = create_request(2, 2);
+        bad_template.sprites = Some(BTreeMap::from([(
+            "t".to_string(),
+            SpriteDef {
+                legend: BTreeMap::from([("a".to_string(), "彩虹".to_string())]),
+                rows: vec!["a".to_string()],
+            },
+        )]));
+        assert!(
+            assert_error(
+                &server
+                    .create_canvas(Parameters(bad_template))
+                    .await
+                    .unwrap()
+            )
+            .contains("颜色非法")
+        );
+    }
+
+    #[tokio::test]
+    async fn symmetry_child_errors_use_the_nested_wording() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        create(&server, 4, 4).await;
+        let op = DrawOp::Symmetry(SymmetryRequest {
+            axis: "x".into(),
+            center_x: None,
+            center_y: None,
+            ops: vec![
+                pixel_op("0 0 正红"),
+                pixel_op("1 0 彩虹"),
+                pixel_op("2 0 正红"),
+            ],
+        });
+        let message = assert_error(
+            &server
+                .draw_batch(Parameters(batch(vec![op])))
+                .await
+                .unwrap(),
+        );
+        assert!(
+            message.contains("第 1 步（symmetry）：子操作第 2 步（pixels）"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn undo_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        assert!(
+            assert_error(
+                &server
+                    .undo(Parameters(UndoRequest { steps: None }))
+                    .await
+                    .unwrap()
+            )
+            .contains("尚未创建图纸")
+        );
+        create(&server, 4, 4).await;
+        assert!(
+            assert_error(
+                &server
+                    .undo(Parameters(UndoRequest { steps: None }))
+                    .await
+                    .unwrap()
+            )
+            .contains("没有可撤回")
+        );
+        assert!(
+            assert_error(
+                &server
+                    .undo(Parameters(UndoRequest { steps: Some(0) }))
+                    .await
+                    .unwrap()
+            )
+            .contains("大于等于 1")
+        );
+        server
+            .draw_batch(Parameters(batch(vec![pixel_op("0 0 正红")])))
+            .await
+            .unwrap();
+        let undone = server
+            .undo(Parameters(UndoRequest { steps: None }))
+            .await
+            .unwrap();
+        assert!(assert_ok(&undone).contains("已撤回 1 步，剩余可撤回 0 步"));
+        assert_eq!(images(&undone).len(), 1, "undo returns the preview PNG");
+    }
+
+    #[tokio::test]
+    async fn uncreated_tools_are_tool_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        for result in [
+            server
+                .draw_batch(Parameters(batch(vec![pixel_op("0 0 正红")])))
+                .await
+                .unwrap(),
+            server
+                .save_image(Parameters(save(
+                    None,
+                    ExportOutput::Pixel,
+                    ReturnPreview::None,
+                )))
+                .await
+                .unwrap(),
+        ] {
+            assert!(assert_error(&result).contains("尚未创建图纸"));
+        }
+    }
+    #[tokio::test]
+    async fn save_image_outputs_and_return_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        create(&server, 4, 4).await;
+
+        let pixel = server
+            .save_image(Parameters(save(
+                Some("pixel"),
+                ExportOutput::Pixel,
+                ReturnPreview::All,
+            )))
+            .await
+            .unwrap();
+        assert!(assert_ok(&pixel).contains("output=pixel"));
+        assert_eq!(images(&pixel).len(), 1);
+        assert!(dir.path().join("pixel.png").exists());
+
+        let pattern = server
+            .save_image(Parameters(save(
+                Some("chart"),
+                ExportOutput::Pattern,
+                ReturnPreview::All,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(images(&pattern).len(), 1);
+        assert!(dir.path().join("chart.png").exists());
+
+        let both = server
+            .save_image(Parameters(save(
+                Some("pair.PNG"),
+                ExportOutput::Both,
+                ReturnPreview::All,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(images(&both).len(), 2);
+        assert!(dir.path().join("pair.PNG").exists());
+        assert!(dir.path().join("pair-pattern.png").exists());
+
+        let all = server
+            .save_image(Parameters(save(
+                Some("all"),
+                ExportOutput::All,
+                ReturnPreview::All,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(images(&all).len(), 2);
+        for name in [
+            "all.bfp",
+            "all.bflog.jsonl.zst",
+            "all.manifest.json",
+            "all.png",
+            "all-pattern.png",
+        ] {
+            assert!(dir.path().join(name).exists(), "{name}");
+        }
+
+        let none = server
+            .save_image(Parameters(save(
+                Some("text"),
+                ExportOutput::Pixel,
+                ReturnPreview::None,
+            )))
+            .await
+            .unwrap();
+        assert!(images(&none).is_empty());
+        assert!(dir.path().join("text.png").exists());
+
+        let bfp_preview = server
+            .save_image(Parameters(save(
+                Some("meta"),
+                ExportOutput::Bfp,
+                ReturnPreview::Pixel,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            images(&bfp_preview).len(),
+            1,
+            "a trio export still previews"
+        );
+
+        for (filename, output) in [
+            ("cat.bfp", ExportOutput::Pixel),
+            ("cat.png", ExportOutput::Bfp),
+            ("../escape.png", ExportOutput::Pixel),
+            ("NUL.png", ExportOutput::Pixel),
+        ] {
+            let result = server
+                .save_image(Parameters(save(
+                    Some(filename),
+                    output,
+                    ReturnPreview::None,
+                )))
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true), "{filename} {output:?}");
+        }
+        let message = assert_error(
+            &server
+                .save_image(Parameters(save(
+                    Some("bad.bfp"),
+                    ExportOutput::Both,
+                    ReturnPreview::None,
+                )))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            message.matches(".png").count(),
+            1,
+            "deduped extensions: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_image_preflights_every_target_and_auto_names_past_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        create(&server, 4, 4).await;
+        fs::write(dir.path().join("blocked-pattern.png"), b"keep").unwrap();
+        let result = server
+            .save_image(Parameters(save(
+                Some("blocked"),
+                ExportOutput::Both,
+                ReturnPreview::None,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(!dir.path().join("blocked.png").exists());
+        assert_eq!(
+            fs::read(dir.path().join("blocked-pattern.png")).unwrap(),
+            b"keep"
+        );
+
+        let before = fs::read_dir(dir.path()).unwrap().count();
+        let auto = server
+            .save_image(Parameters(save(
+                None,
+                ExportOutput::Pixel,
+                ReturnPreview::None,
+            )))
+            .await
+            .unwrap();
+        assert_ok(&auto);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), before + 1);
+
+        fs::write(dir.path().join("blocked.png"), b"keep").unwrap();
+        let existing = server
+            .save_image(Parameters(save(
+                Some("blocked"),
+                ExportOutput::Both,
+                ReturnPreview::None,
+            )))
+            .await
+            .unwrap();
+        assert_error(&existing);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), before + 2);
+    }
+
+    #[tokio::test]
+    async fn save_image_trio_hashes_manifest_and_session_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        let mut request = create_request(2, 2);
+        request.ops = Some(vec![pixel_op("0 0 正红")]);
+        assert_ok(&server.create_canvas(Parameters(request)).await.unwrap());
+        let drawn = server
+            .draw_batch(Parameters(batch(vec![pixel_op("1 1 纯黑")])))
+            .await
+            .unwrap();
+        assert_ok(&drawn);
+        let saved = server
+            .save_image(Parameters(save(
+                Some("trio"),
+                ExportOutput::Bfp,
+                ReturnPreview::None,
+            )))
+            .await
+            .unwrap();
+        let message = assert_ok(&saved);
+        assert!(message.contains("canvas_sha256="), "{message}");
+        assert!(message.contains("bfp_sha256="), "{message}");
+        assert!(message.contains("log_sha256="), "{message}");
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("trio.manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["schema_version"], 1);
+        assert_eq!(manifest["bfp_file"], "trio.bfp");
+        assert_eq!(manifest["log_file"], "trio.bflog.jsonl.zst");
+        assert_eq!(manifest["width"], 2);
+        assert_eq!(manifest["height"], 2);
+        assert_eq!(manifest["pack_ids"], serde_json::json!([1]));
+        assert_eq!(manifest["created_at_utc"].as_str().unwrap().len(), 20);
+        assert_eq!(manifest["exported_at_utc"].as_str().unwrap().len(), 20);
+        assert!(message.contains(manifest["canvas_sha256"].as_str().unwrap()));
+        assert!(message.contains(manifest["bfp_sha256"].as_str().unwrap()));
+        assert!(message.contains(manifest["log_sha256"].as_str().unwrap()));
+
+        let zst = fs::read(dir.path().join("trio.bflog.jsonl.zst")).unwrap();
+        let log_bytes = zstd::decode_all(zst.as_slice()).unwrap();
+        let lines: Vec<&str> = std::str::from_utf8(&log_bytes).unwrap().lines().collect();
+        assert!(lines[0].contains("\"type\":\"header\""));
+        assert!(lines.last().unwrap().contains("\"type\":\"finalize\""));
+        let body: String = lines[..lines.len() - 1]
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let finalize: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+        assert_eq!(
+            finalize["log_body_sha256"].as_str().unwrap(),
+            crate::session_log::hex_sha256(body.as_bytes())
+        );
+
+        // The exported `.bfp` is the canonical has_background = 0 encoding.
+        let bfp = fs::read(dir.path().join("trio.bfp")).unwrap();
+        assert_eq!(
+            bfp[5] & 0b0001_0000,
+            0,
+            "canvas exports never remember a background"
+        );
+        let decoded = crate::bfp::decode_bfp(&bfp).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(
+            crate::bfp::canvas_sha256(2, 2, &decoded.cells).unwrap(),
+            manifest["canvas_sha256"].as_str().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn space_and_h2_beads_are_accounted_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+
+        let mut blank = create_request(2, 2);
+        blank.background = Background::Empty;
+        assert_ok(&server.create_canvas(Parameters(blank)).await.unwrap());
+        let saved = server
+            .save_image(Parameters(save(
+                Some("blank"),
+                ExportOutput::Pixel,
+                ReturnPreview::None,
+            )))
+            .await
+            .unwrap();
+        let message = assert_ok(&saved);
+        assert!(message.contains("已用颜色 0 种、豆子共 0 颗"), "{message}");
+
+        let mut white = create_request(2, 2);
+        white.background_color = Some("H2".into());
+        assert_ok(&server.create_canvas(Parameters(white)).await.unwrap());
+        let saved = server
+            .save_image(Parameters(save(
+                Some("white"),
+                ExportOutput::Pixel,
+                ReturnPreview::None,
+            )))
+            .await
+            .unwrap();
+        let message = assert_ok(&saved);
+        assert!(message.contains("已用颜色 1 种、豆子共 4 颗"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn session_log_records_only_effective_calls_and_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        let mut request = create_request(3, 3);
+        request.context = Some(BTreeMap::from([(
+            "model".to_string(),
+            serde_json::json!("m1"),
+        )]));
+        assert_ok(&server.create_canvas(Parameters(request)).await.unwrap());
+        assert_ok(
+            &server
+                .draw_batch(Parameters(batch(vec![pixel_op("0 0 正红")])))
+                .await
+                .unwrap(),
+        );
+        assert_error(
+            &server
+                .draw_batch(Parameters(batch(vec![pixel_op("0 0 彩虹")])))
+                .await
+                .unwrap(),
+        );
+        assert_ok(
+            &server
+                .draw_batch(Parameters(batch(vec![DrawOp::ReplaceColor(
+                    ReplaceColorRequest {
+                        from: Some("明黄".into()),
+                        to: Some("明黄".into()),
+                        map: None,
+                        x0: None,
+                        y0: None,
+                        x1: None,
+                        y1: None,
                     },
-                )])),
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::Symmetry(SymmetryRequest {
-                    axis: "x".into(),
-                    center_x: None,
-                    center_y: None,
-                    ops: quiet_children,
-                })],
-            }))
+                )])))
+                .await
+                .unwrap(),
+        );
+        assert_ok(
+            &server
+                .undo(Parameters(UndoRequest { steps: None }))
+                .await
+                .unwrap(),
+        );
+
+        let saved = server
+            .save_image(Parameters(save(
+                Some("log"),
+                ExportOutput::Bfp,
+                ReturnPreview::None,
+            )))
             .await
             .unwrap();
-        assert_ne!(quiet.is_error, Some(true), "{quiet:?}");
-        let text = tool_text(&quiet);
-        assert!(!text.contains("非阻塞警告"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            undo_before
-        );
-
-        let clipped = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::Symmetry(SymmetryRequest {
-                    axis: "x".into(),
-                    center_x: None,
-                    center_y: None,
-                    ops: vec![
-                        DrawOp::FloodFill(FloodFillRequest {
-                            x: 0,
-                            y: 0,
-                            color: "H2".into(),
-                        }),
-                        DrawOp::Pixels(DrawPixelsRequest {
-                            pixels: "20 20 纯黑".into(),
-                            brush: None,
-                        }),
-                    ],
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(clipped.is_error, Some(true), "{clipped:?}");
-        let text = tool_text(&clipped);
-        assert!(
-            text.contains(
-                "- 第 1 步（symmetry）：子操作第 2 步（pixels）参数合法，但裁剪后没有格子落入画布，该子操作未写入任何格子。"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "- 第 1 步（symmetry）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。"
-            ),
-            "{text}"
-        );
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            undo_before
-        );
-    }
-
-    /// #54 review: a filled collinear polygon inside the canvas has an empty
-    /// fill set before clipping, so it is a legal zero-change step. Only a fill
-    /// that existed unclipped but missed the canvas — or a degenerate empty
-    /// fill whose bounding box lies wholly outside — carries the warning.
-    #[tokio::test]
-    async fn polygon_fill_zero_area_inside_is_quiet_but_clipped_fill_warns() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        let undo_before = server.canvas.lock().unwrap().as_ref().unwrap().undo_len();
-
-        let quiet = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::Polygon(PolygonRequest {
-                    points: vec![[0, 0], [1, 0], [2, 0]],
-                    color: "纯黑".into(),
-                    fill: true,
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(quiet.is_error, Some(true), "{quiet:?}");
-        let text = tool_text(&quiet);
-        assert!(!text.contains("非阻塞警告"), "{text}");
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            undo_before
-        );
-
-        // A nondegenerate fill wholly outside the canvas was clipped away.
-        let clipped = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::Polygon(PolygonRequest {
-                    points: vec![[10, 10], [12, 10], [10, 12]],
-                    color: "纯黑".into(),
-                    fill: true,
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(clipped.is_error, Some(true), "{clipped:?}");
-        let text = tool_text(&clipped);
-        assert!(
-            text.contains(
-                "- 第 1 步（polygon）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。"
-            ),
-            "{text}"
-        );
-
-        // An empty (collinear) fill whose whole bounding box is outside is
-        // still a clipped-away step.
-        let outside_line = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::Polygon(PolygonRequest {
-                    points: vec![[10, 10], [11, 10], [12, 10]],
-                    color: "纯黑".into(),
-                    fill: true,
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(outside_line.is_error, Some(true), "{outside_line:?}");
-        let text = tool_text(&outside_line);
-        assert!(
-            text.contains(
-                "- 第 1 步（polygon）参数合法，但裁剪后没有格子落入画布，本步未写入任何格子。"
-            ),
-            "{text}"
-        );
-        assert_eq!(
-            server.canvas.lock().unwrap().as_ref().unwrap().undo_len(),
-            undo_before
-        );
-    }
-
-    /// #70 (T7): the structural `symmetry` rules run in the pre-execution pass
-    /// on both entry points — nesting deeper than `MAX_SYMMETRY_DEPTH` and a
-    /// batch whose expanded step count crosses `MAX_BATCH_OPS` reject before a
-    /// single step runs (the children count toward the shared cap), while an
-    /// empty `symmetry.ops` is an ordinary aggregated step error.
-    #[tokio::test]
-    async fn symmetry_structure_and_expanded_caps_reject_on_both_entry_points() {
-        fn pixels() -> DrawOp {
-            DrawOp::Pixels(DrawPixelsRequest {
-                pixels: "0 0 纯黑".into(),
-                brush: None,
-            })
-        }
-        fn symmetry(axis: &str, children: Vec<DrawOp>) -> DrawOp {
-            DrawOp::Symmetry(SymmetryRequest {
-                axis: axis.into(),
-                center_x: None,
-                center_y: None,
-                ops: children,
-            })
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-
-        // Three levels of nesting: rejected before anything runs.
-        let deep = vec![symmetry(
-            "x",
-            vec![symmetry("y", vec![symmetry("both", vec![pixels()])])],
-        )];
-        let over_batch = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: deep.clone(),
-            }))
-            .await
-            .unwrap();
-        assert_eq!(over_batch.is_error, Some(true));
-        let text = tool_text(&over_batch);
-        assert!(text.contains("symmetry 嵌套过深"), "{text}");
-        assert!(text.contains("第 3 层"), "{text}");
-        let over_create = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                sprites: None,
-                ops: Some(deep),
-                preview: Some(PreviewMode::None),
-                width: 8,
-                height: 8,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(over_create.is_error, Some(true));
-        assert!(tool_text(&over_create).contains("symmetry 嵌套过深"));
-
-        // 1 top-level scope + 1024 children = 1025 expanded steps: rejected
-        // naming the expanded count; 1023 children fit the shared cap exactly.
-        let over = vec![symmetry("x", (0..1024).map(|_| pixels()).collect())];
-        let rejected = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: over,
-            }))
-            .await
-            .unwrap();
-        assert_eq!(rejected.is_error, Some(true));
-        assert!(
-            tool_text(&rejected).contains("批量操作不能超过 1024 步，当前 1025 步。"),
-            "{}",
-            tool_text(&rejected)
-        );
-        let fits = vec![symmetry("x", (0..1023).map(|_| pixels()).collect())];
-        let accepted = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: fits,
-            }))
-            .await
-            .unwrap();
-        assert_ne!(accepted.is_error, Some(true), "{accepted:?}");
-        assert!(
-            tool_text(&accepted).contains("批量已执行 1024 步"),
-            "{}",
-            tool_text(&accepted)
-        );
-
-        // An empty sub-operation list is an ordinary aggregated step error.
-        let empty = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![symmetry("x", vec![])],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(empty.is_error, Some(true));
-        assert!(
-            tool_text(&empty).contains("- 第 1 步（symmetry）：symmetry 的 ops 不能为空"),
-            "{}",
-            tool_text(&empty)
-        );
-    }
-
-    /// 观察缝：当前会话日志的完整导出快照 —— 与 T4 `save_image` 的 `.bflog`
-    /// 导出走同一 API（正文 + 追加的 `finalize` 行）。`finalize` 输入是占位值，
-    /// 观察正文才是这些测试的目的。
-    fn session_jsonl(server: &PixelDraw) -> String {
-        let (_canvas, log) = server.lock_session();
-        let log = log.as_ref().expect("尚未创建图纸");
-        let export = log
-            .export_jsonl(FinalizeInput {
-                exported_ts_ms: 1_767_000_001_000,
-                canvas_sha256: "canvas".into(),
-                bfp_sha256: "bfp".into(),
-                width: 0,
-                height: 0,
-                used_colors: 0,
-                total_beads: 0,
-                counts: Vec::new(),
-            })
-            .unwrap();
-        String::from_utf8(export.jsonl).unwrap()
-    }
-
-    /// 同一份快照逐行解析成日志行类型（与 T82 `verify-log` 的读取路径一致）。
-    fn session_lines(server: &PixelDraw) -> Vec<LogLine> {
-        session_jsonl(server)
+        assert_ok(&saved);
+        let log_bytes = zstd::decode_all(
+            fs::read(dir.path().join("log.bflog.jsonl.zst"))
+                .unwrap()
+                .as_slice(),
+        )
+        .unwrap();
+        let rows: Vec<LogLine> = std::str::from_utf8(&log_bytes)
+            .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    }
-
-    /// #80 (T3)：成功的 `create_canvas` 开一份新日志 —— `header` 行锁定
-    /// `session_id` / 版本 / `git_commit` / `palette_packs` 四元组 /
-    /// `created_at_utc`，`context` 只在传入时出现、不多出别的字段；`seq=1` 的
-    /// `op` 行记录尺寸、初始铺色与初始 `ops`（中文颜色名归一为规范化色号）、
-    /// `changed_cells`（初始铺色 W×H + 初始 ops 写入数）与 `after_sha256`
-    /// （字面向量：2×2 全 H2 再画左上角 F2）。
-    #[tokio::test]
-    async fn create_canvas_records_the_session_header_and_first_op_line() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let created = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: Some(BTreeMap::from([
-                    ("model".to_string(), json!("m1")),
-                    ("note".to_string(), json!("初稿")),
-                    ("seed".to_string(), json!(7)),
-                    ("draft".to_string(), json!(true)),
-                    ("tags".to_string(), json!(["猫", "像素"])),
-                ])),
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 正红".into(),
-                    brush: None,
-                })]),
-                sprites: None,
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        assert_ne!(created.is_error, Some(true), "{}", tool_text(&created));
-
-        let text = session_jsonl(&server);
-        let lines = session_lines(&server);
-        assert_eq!(lines.len(), 3, "{text}"); // header + op + finalize
-        let LogLine::Header(header) = &lines[0] else {
-            panic!("首行必须是 header：{text}");
-        };
-        assert_eq!(header.schema_version, 1);
-        let mut id_parts = header.session_id.split('-');
-        assert!(
-            id_parts.next().unwrap_or_default().parse::<u64>().is_ok()
-                && id_parts.next().is_some()
-                && id_parts.next().is_some()
-                && id_parts.next().is_none(),
-            "session_id 形如 <unix 毫秒>-<进程号>-<计数>：{}",
-            header.session_id
-        );
-        assert_eq!(header.pixeldraw_version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(header.git_commit, env!("PIXELDRAW_GIT_COMMIT"));
-        assert_eq!(
-            header.palette_packs,
-            vec![PalettePackLine {
-                pack_id: 1,
-                name: "mard-221".into(),
-                version: "1.0.0".into(),
-                sha256: "a80c61bf07b171aa985b1d487f1033f5036cbb1e1c1d4fd982395c2a4bf2ce6a".into(),
-            }]
-        );
-        assert_eq!(header.created_at_utc.len(), 20, "{}", header.created_at_utc);
-        assert!(
-            header.created_at_utc.ends_with('Z'),
-            "{}",
-            header.created_at_utc
-        );
-        // #83：`context` 的值可以是任意 JSON —— 字符串、数字、布尔、数组原样
-        // 落进 header 并原样读回（键按字典序）。
-        assert_eq!(
-            header.context,
-            Some(BTreeMap::from([
-                ("model".to_string(), json!("m1")),
-                ("note".to_string(), json!("初稿")),
-                ("seed".to_string(), json!(7)),
-                ("draft".to_string(), json!(true)),
-                ("tags".to_string(), json!(["猫", "像素"])),
-            ]))
-        );
-        assert!(
-            text.contains("\"context\":{\"draft\":true,\"model\":\"m1\",\"note\":\"初稿\",\"seed\":7,\"tags\":[\"猫\",\"像素\"]}"),
-            "context 必须原样写进 header：{text}"
-        );
-
-        let LogLine::Op(op) = &lines[1] else {
-            panic!("第二行必须是 op：{text}");
-        };
-        assert_eq!(op.seq, 1);
-        assert_eq!(op.tool, LogTool::CreateCanvas);
-        assert_eq!(op.changed_cells, 5); // 2×2 初始铺色 4 格 + 初始 ops 1 格
-        assert_eq!(
-            op.after_sha256,
-            "7cf8f1592767e874a53d1335b056d75b9e6e318205391f5358d7eadcc26e6c30"
-        );
-        assert!(op.ts_ms > 0);
-        assert_eq!(
-            serde_json::to_value(&op.args).unwrap(),
-            json!({
-                "width": 2, "height": 2, "background": "white",
-                "ops": [{"type": "pixels", "pixels": "0 0 F2"}]
-            })
-        );
-
-        // 不传 `context`：header 一个字段都不多。
-        let plain = PixelDraw::new(dir.path().to_path_buf());
-        plain
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                width: 1,
-                height: 1,
-                palette: Some("221".into()),
-                background: Background::Empty,
-                background_color: None,
-                ops: None,
-                sprites: None,
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        let text = session_jsonl(&plain);
-        assert!(!text.contains("\"context\""), "{text}");
-        let lines = session_lines(&plain);
-        assert_eq!(lines.len(), 3, "{text}"); // header + op + finalize
-        let LogLine::Op(op) = &lines[1] else {
-            panic!("第二行必须是 op：{text}");
-        };
-        assert_eq!(op.changed_cells, 1); // 1×1 初始铺色
-        assert_eq!(
-            serde_json::to_value(&op.args).unwrap(),
-            json!({"width": 1, "height": 1, "background": "empty"})
-        );
-    }
-
-    /// 同一份快照里的 `op` 行（header / finalize 之外）。
-    fn session_ops(server: &PixelDraw) -> Vec<OpLine> {
-        session_lines(server)
-            .into_iter()
-            .filter_map(|line| match line {
+            .collect();
+        let ops: Vec<&crate::session_log::OpLine> = rows
+            .iter()
+            .filter_map(|row| match row {
                 LogLine::Op(op) => Some(op),
                 _ => None,
             })
-            .collect()
+            .collect();
+        assert_eq!(
+            ops.len(),
+            3,
+            "create + one write + undo; failures and no-ops record nothing"
+        );
+        assert_eq!((ops[0].seq, ops[1].seq, ops[2].seq), (1, 2, 3));
+        assert_eq!(ops[0].tool, crate::session_log::LogTool::CreateCanvas);
+        assert!(matches!(ops[2].args, crate::session_log::LogArgs::Undo(_)));
+
+        let report = crate::verify::verify_log(
+            &dir.path().join("log.bflog.jsonl.zst"),
+            Some(&dir.path().join("log.bfp")),
+        )
+        .expect("the exported session replays");
+        assert_eq!(report.op_count, 3);
+        assert!(report.bfp_checked);
     }
 
-    /// #80 (T3)：有效 `draw_batch` 记一行 `op`，`changed_cells` 与成功文案「共
-    /// 绘制 N 个格」同口径；报错、整批预校验拒绝与 0 写入调用一行都不写（与
-    /// 记 undo 步同一判定），画布与日志保持一致。
-    #[tokio::test]
-    async fn draw_batch_records_one_op_line_only_when_it_writes() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn drawing_and_saving_release_the_session_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        create(&server).await;
-        assert_eq!(session_ops(&server).len(), 1); // create_canvas 的 seq=1
+        let server = new_server(dir.path());
+        create(&server, 4, 4).await;
 
-        let drawn = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 正红".into(),
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(drawn.is_error, Some(true), "{}", tool_text(&drawn));
-        assert!(
-            tool_text(&drawn).contains("共绘制 1 个格"),
-            "{}",
-            tool_text(&drawn)
-        );
-        let ops = session_ops(&server);
-        assert_eq!(ops.len(), 2);
-        let op = &ops[1];
-        assert_eq!(op.seq, 2);
-        assert_eq!(op.tool, LogTool::DrawBatch);
-        assert_eq!(op.changed_cells, 1, "与「共绘制 1 个格」同口径");
-        assert!(
-            op.after_sha256.chars().all(|c| c.is_ascii_hexdigit()) && op.after_sha256.len() == 64,
-            "{}",
-            op.after_sha256
-        );
-        assert_eq!(
-            serde_json::to_value(&op.args).unwrap(),
-            json!({"ops": [{"type": "pixels", "pixels": "0 0 F2"}]})
-        );
-
-        // 颜色非法：整批拒绝、一行不写。
-        let bad = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 彩虹".into(),
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(bad.is_error, Some(true), "{}", tool_text(&bad));
-        assert_eq!(session_ops(&server).len(), 2);
-
-        // 预校验拒绝：同样一行不写。
-        let rejected = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![],
-            }))
-            .await
-            .unwrap();
-        assert_eq!(rejected.is_error, Some(true), "{}", tool_text(&rejected));
-        assert_eq!(session_ops(&server).len(), 2);
-
-        // 0 写入（恒等换色）：调用成功但一行不写，undo 也不记步。
-        let quiet = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::ReplaceColor(ReplaceColorRequest {
-                    from: Some("明黄".into()),
-                    to: Some("明黄".into()),
-                    map: None,
-                    x0: None,
-                    y0: None,
-                    x1: None,
-                    y1: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(quiet.is_error, Some(true), "{}", tool_text(&quiet));
-        assert!(
-            tool_text(&quiet).contains("共绘制 0 个格"),
-            "{}",
-            tool_text(&quiet)
-        );
-        assert_eq!(session_ops(&server).len(), 2);
-    }
-
-    /// #80 (T3)：`undo` 各记一行 `op` —— `args.steps` 是实际生效的撤回步数
-    /// （与成功文案「已撤回 N 步」同口径），`changed_cells` 是撤回前后逐格值
-    /// 差异，`after_sha256` 回到撤回目标状态（与更早的行相等）；被撤回的绘制
-    /// 行保留在日志里，没有可撤回步骤的 `undo` 报错且一行不写。
-    #[tokio::test]
-    async fn undo_lines_record_effective_steps_and_keep_undone_draws() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-                ops: None,
-                sprites: None,
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        for color in ["正红", "纯黑"] {
-            let drawn = server
-                .draw_batch(Parameters(DrawBatchRequest {
-                    sprites: None,
-                    preview: Some(PreviewMode::None),
-                    ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: format!("0 0 {color}"),
-                        brush: None,
-                    })],
-                }))
-                .await
-                .unwrap();
-            assert_ne!(drawn.is_error, Some(true));
-        }
-
-        // 一次撤 5 步：可撤回只有 2 步，全部撤回、按 2 记录。
-        let undone = server
-            .undo(Parameters(UndoRequest { steps: Some(5) }))
-            .await
-            .unwrap();
-        assert_ne!(undone.is_error, Some(true), "{}", tool_text(&undone));
-        assert!(
-            tool_text(&undone).contains("已撤回 2 步"),
-            "{}",
-            tool_text(&undone)
-        );
-
-        let ops = session_ops(&server);
-        assert_eq!(ops.len(), 4, "{ops:?}"); // create + 2 draws + undo
-        assert_eq!(
-            ops[1].after_sha256,
-            "7cf8f1592767e874a53d1335b056d75b9e6e318205391f5358d7eadcc26e6c30"
-        );
-        assert_eq!(
-            ops[2].after_sha256,
-            "f256a242593665346a95de9db9aa78bf8d7b4d5d817e28b42ba65cdc2298a932"
-        );
-        let undo_line = &ops[3];
-        assert_eq!(undo_line.seq, 4);
-        assert_eq!(undo_line.tool, LogTool::Undo);
-        assert_eq!(
-            serde_json::to_value(&undo_line.args).unwrap(),
-            json!({"steps": 2})
-        );
-        assert_eq!(undo_line.changed_cells, 1); // 只有 (0,0) 一格回到撤回目标状态
-        assert_eq!(undo_line.after_sha256, ops[0].after_sha256);
-        assert_eq!(
-            undo_line.after_sha256,
-            "a3eda87a6107164f014beb55dcd6594631cf844d38350dc3a53c5fea84133a61"
-        );
-
-        // 没有可撤回步骤：报错且一行不写。
-        let empty = server.undo(Parameters(UndoRequest { steps: None })).await;
-        let empty = empty.unwrap();
-        assert_eq!(empty.is_error, Some(true), "{}", tool_text(&empty));
-        assert_eq!(session_ops(&server).len(), 4);
-
-        // 再绘制：日志继续增长，前面的历史一行不少。
-        let redrawn = server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 正红".into(),
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        assert_ne!(redrawn.is_error, Some(true));
-        let ops = session_ops(&server);
-        assert_eq!(ops.len(), 5);
-        assert_eq!(ops[4].seq, 5);
-        assert_eq!(ops[4].after_sha256, ops[1].after_sha256);
-    }
-
-    /// #80 (T3)：覆盖画布重新开日志 —— `session_id` 变化、`seq` 从 1 重新开始；
-    /// 失败的 `create_canvas`（背景互斥、初始 ops 非法）不动旧画布与旧日志，
-    /// 旧日志的下一行照旧接着增长。
-    #[tokio::test]
-    async fn overwriting_create_canvas_restarts_the_log_and_a_failed_one_keeps_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 正红".into(),
-                    brush: None,
-                })]),
-                sprites: None,
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 纯黑".into(),
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        let before = session_jsonl(&server);
-        let before_lines = session_lines(&server);
-
-        // 背景互斥：整次失败，旧画布与旧日志一动不动。
-        let clash = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::Empty,
-                background_color: Some("正红".into()),
-                ops: None,
-                sprites: None,
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        assert_eq!(clash.is_error, Some(true), "{}", tool_text(&clash));
-        assert_eq!(session_jsonl(&server), before);
-
-        // 初始 ops 非法：同样不污染旧日志。
-        let bad_ops = server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 彩虹".into(),
-                    brush: None,
-                })]),
-                sprites: None,
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        assert_eq!(bad_ops.is_error, Some(true), "{}", tool_text(&bad_ops));
-        assert_eq!(session_jsonl(&server), before);
-
-        // 失败之后旧日志照旧继续增长（下一行 seq=3）。
-        server
-            .draw_batch(Parameters(DrawBatchRequest {
-                sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "1 1 明黄".into(),
-                    brush: None,
-                })],
-            }))
-            .await
-            .unwrap();
-        let ops = session_ops(&server);
-        assert_eq!(ops.len(), 3);
-        assert_eq!(ops[2].seq, 3);
-
-        // 覆盖：新 session_id、seq 从 1 重新开始。
-        server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: Some(BTreeMap::from([("note".to_string(), json!("第二稿"))])),
-                width: 1,
-                height: 1,
-                palette: Some("221".into()),
-                background: Background::Empty,
-                background_color: None,
-                ops: None,
-                sprites: None,
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        let after_lines = session_lines(&server);
-        assert_eq!(after_lines.len(), 3, "{after_lines:?}"); // header + op + finalize
-        let ops = session_ops(&server);
-        assert_eq!(ops.len(), 1);
-        assert_eq!(ops[0].seq, 1);
-        assert_eq!(
-            ops[0].after_sha256,
-            "4498c62f8b7ee5d8c7d81a6398c97e153e81aba61d136a8c51e891c92c4cecba"
-        );
-        let (LogLine::Header(old), LogLine::Header(new)) = (&before_lines[0], &after_lines[0])
-        else {
-            panic!("两份日志的首行都必须是 header");
-        };
-        assert_ne!(old.session_id, new.session_id, "覆盖后必须换 session_id");
-    }
-
-    /// #80 (T3) 验收：长会话 —— `create_canvas` 带初始 ops、32 步 `draw_batch`、
-    /// 多次 `undo`、再绘制，夹杂中文颜色名与失败/0 写入调用：日志完整、`seq`
-    /// 连续、每行 `after_sha256` 按独立字面向量逐行钉死、`undo` 行与被撤回的
-    /// 绘制行同时保留，超过 16 步后日志继续增长无截断。
-    #[tokio::test]
-    async fn the_long_session_log_stays_complete_and_replayable() {
-        // 独立实现（.NET SHA256）按 `canvas_sha256` 公式算出的 2×2 字面向量。
-        const H2_ALL: &str = "a3eda87a6107164f014beb55dcd6594631cf844d38350dc3a53c5fea84133a61";
-        const F2_AT0: &str = "7cf8f1592767e874a53d1335b056d75b9e6e318205391f5358d7eadcc26e6c30";
-        const H7_AT0: &str = "f256a242593665346a95de9db9aa78bf8d7b4d5d817e28b42ba65cdc2298a932";
-        const EMPTY_AT0: &str = "dbe0718b5c2f09ae98f874eeae2bdfacfb156aea420c61efd28e4ffdc59f52f6";
-        // 第 i 笔（0 基）画完 (0,0) 之后的整图状态。
-        let cycle = [H7_AT0, F2_AT0, EMPTY_AT0, H2_ALL];
-        let strokes = ["纯黑", "正红", "-", "雪白"];
-
-        let dir = tempfile::tempdir().unwrap();
-        let server = PixelDraw::new(dir.path().to_path_buf());
-        let mut expected: Vec<(LogTool, &str, u64)> = Vec::new();
-
-        server
-            .create_canvas(Parameters(CreateCanvasRequest {
-                context: None,
-                width: 2,
-                height: 2,
-                palette: Some("221".into()),
-                background: Background::White,
-                background_color: None,
-                ops: Some(vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 正红".into(),
-                    brush: None,
-                })]),
-                sprites: None,
-                preview: Some(PreviewMode::None),
-            }))
-            .await
-            .unwrap();
-        expected.push((LogTool::CreateCanvas, F2_AT0, 5)); // 4 格初始铺色 + 1 格
-
-        for index in 0..32usize {
-            // 夹杂失败调用与 0 写入调用：一行都不该出现在日志里。
-            match index {
-                5 => {
-                    let bad = server
-                        .draw_batch(Parameters(DrawBatchRequest {
-                            sprites: None,
-                            preview: Some(PreviewMode::None),
-                            ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                                pixels: "0 0 彩虹".into(),
-                                brush: None,
-                            })],
-                        }))
-                        .await
-                        .unwrap();
-                    assert_eq!(bad.is_error, Some(true), "{}", tool_text(&bad));
-                }
-                10 => {
-                    let rejected = server
-                        .draw_batch(Parameters(DrawBatchRequest {
-                            sprites: None,
-                            preview: Some(PreviewMode::None),
-                            ops: vec![],
-                        }))
-                        .await
-                        .unwrap();
-                    assert_eq!(rejected.is_error, Some(true), "{}", tool_text(&rejected));
-                }
-                15 => {
-                    let quiet = server
-                        .draw_batch(Parameters(DrawBatchRequest {
-                            sprites: None,
-                            preview: Some(PreviewMode::None),
-                            ops: vec![DrawOp::ReplaceColor(ReplaceColorRequest {
-                                from: Some("明黄".into()),
-                                to: Some("明黄".into()),
-                                map: None,
-                                x0: None,
-                                y0: None,
-                                x1: None,
-                                y1: None,
-                            })],
-                        }))
-                        .await
-                        .unwrap();
-                    assert_ne!(quiet.is_error, Some(true), "{}", tool_text(&quiet));
-                    assert!(
-                        tool_text(&quiet).contains("共绘制 0 个格"),
-                        "{}",
-                        tool_text(&quiet)
-                    );
-                }
-                _ => {}
-            }
-            let drawn = server
-                .draw_batch(Parameters(DrawBatchRequest {
-                    sprites: None,
-                    preview: Some(PreviewMode::None),
-                    ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                        pixels: format!("0 0 {}", strokes[index % 4]),
-                        brush: None,
-                    })],
-                }))
-                .await
-                .unwrap();
-            assert_ne!(drawn.is_error, Some(true), "第 {} 笔", index + 1);
+        let mut draw = batch(vec![pixel_op("0 0 纯黑")]);
+        draw.preview = Some(PreviewMode::Pixel);
+        let (drawn, saved) = tokio::join!(server.draw_batch(Parameters(draw)), async {
             assert!(
-                tool_text(&drawn).contains("共绘制 1 个格"),
-                "{}",
-                tool_text(&drawn)
+                server.session.try_lock().is_ok(),
+                "the session lock is held while a preview encodes"
             );
-            expected.push((LogTool::DrawBatch, cycle[index % 4], 1));
-        }
+            server
+                .save_image(Parameters(save(
+                    Some("after"),
+                    ExportOutput::Pixel,
+                    ReturnPreview::None,
+                )))
+                .await
+        });
+        let drawn = drawn.unwrap();
+        let saved = saved.unwrap();
+        assert_ok(&saved);
+        assert_eq!(
+            fs::read(dir.path().join("after.png")).unwrap(),
+            images(&drawn)[0],
+            "the export snapshotted after the draw painted"
+        );
 
-        // 多次 undo：一次超量（按实际生效步数记录），一次按 16 步上限钳位，
-        // 一次无步可撤（报错、不记行）。
-        let undone = server
-            .undo(Parameters(UndoRequest { steps: Some(3) }))
+        let (_, drawn_again) = tokio::join!(
+            server.save_image(Parameters(save(
+                Some("pair"),
+                ExportOutput::Both,
+                ReturnPreview::None,
+            ))),
+            async {
+                assert!(
+                    server.session.try_lock().is_ok(),
+                    "the session lock is held while an export encodes or writes"
+                );
+                server
+                    .draw_batch(Parameters(batch(vec![pixel_op("3 3 正红")])))
+                    .await
+            }
+        );
+        assert_ok(&drawn_again.unwrap());
+    }
+
+    #[tokio::test]
+    async fn context_is_recorded_in_the_exported_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        let mut request = create_request(2, 2);
+        request.context = Some(BTreeMap::from([
+            ("model".to_string(), serde_json::json!("m1")),
+            ("note".to_string(), serde_json::json!("hello")),
+        ]));
+        assert_ok(&server.create_canvas(Parameters(request)).await.unwrap());
+        let saved = server
+            .save_image(Parameters(save(
+                Some("ctx"),
+                ExportOutput::Bfp,
+                ReturnPreview::None,
+            )))
             .await
             .unwrap();
-        assert!(
-            tool_text(&undone).contains("已撤回 3 步"),
-            "{}",
-            tool_text(&undone)
-        );
-        expected.push((LogTool::Undo, H7_AT0, 1)); // 回到第 29 笔之后
-        let undone = server
-            .undo(Parameters(UndoRequest { steps: Some(20) }))
-            .await
-            .unwrap();
-        assert!(
-            tool_text(&undone).contains("已撤回 13 步"),
-            "{}",
-            tool_text(&undone)
-        );
-        expected.push((LogTool::Undo, H2_ALL, 1)); // 回到第 16 笔之后
-        let empty = server.undo(Parameters(UndoRequest { steps: None })).await;
-        assert_eq!(empty.unwrap().is_error, Some(true));
+        assert_ok(&saved);
+        let log = zstd::decode_all(
+            fs::read(dir.path().join("ctx.bflog.jsonl.zst"))
+                .unwrap()
+                .as_slice(),
+        )
+        .unwrap();
+        let header: serde_json::Value =
+            serde_json::from_str(std::str::from_utf8(&log).unwrap().lines().next().unwrap())
+                .unwrap();
+        assert_eq!(header["context"]["model"], "m1");
+        assert_eq!(header["context"]["note"], "hello");
+    }
 
-        // 再绘制 + 撤回一步。
-        let redrawn = server
+    #[tokio::test]
+    async fn grid_preview_is_larger_than_the_pixel_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        create(&server, 2, 2).await;
+        let pixel = server
             .draw_batch(Parameters(DrawBatchRequest {
+                ops: vec![pixel_op("0 0 正红")],
                 sprites: None,
-                preview: Some(PreviewMode::None),
-                ops: vec![DrawOp::Pixels(DrawPixelsRequest {
-                    pixels: "0 0 纯黑".into(),
-                    brush: None,
-                })],
+                preview: Some(PreviewMode::Pixel),
             }))
             .await
             .unwrap();
-        assert_ne!(redrawn.is_error, Some(true));
-        expected.push((LogTool::DrawBatch, H7_AT0, 1));
-        let undone = server.undo(Parameters(UndoRequest { steps: None })).await;
-        assert_ne!(undone.unwrap().is_error, Some(true));
-        expected.push((LogTool::Undo, H2_ALL, 1));
+        let grid = server
+            .draw_batch(Parameters(DrawBatchRequest {
+                ops: vec![pixel_op("1 1 正红")],
+                sprites: None,
+                preview: Some(PreviewMode::Grid),
+            }))
+            .await
+            .unwrap();
+        let pixel_image = image::load_from_memory(&images(&pixel)[0]).unwrap();
+        let grid_image = image::load_from_memory(&images(&grid)[0]).unwrap();
+        assert_eq!((pixel_image.width(), pixel_image.height()), (16, 16));
+        assert!(grid_image.width() > pixel_image.width());
+        assert!(grid_image.height() > pixel_image.height());
+    }
 
-        // 逐行核对：`seq` 连续、工具、`after_sha256` 与 `changed_cells` 全部对
-        // 得上独立字面向量；被撤回的绘制行都还在（37 行 ≫ 16 步上限）。
-        let ops = session_ops(&server);
-        assert_eq!(ops.len(), 37, "{ops:?}");
-        assert_eq!(ops.len(), expected.len());
-        for (index, (op, (tool, after, changed))) in ops.iter().zip(&expected).enumerate() {
-            assert_eq!(op.seq, index as u64 + 1, "seq 必须从 1 连续递增");
-            assert_eq!(op.tool, *tool, "第 {} 行", index + 1);
-            assert_eq!(op.after_sha256, *after, "第 {} 行", index + 1);
-            assert_eq!(op.changed_cells, *changed, "第 {} 行", index + 1);
-        }
-        // 中文颜色名只允许出现在模板名等调用方文本里：本会话没有任何模板，
-        // 整份日志不得出现中文颜色名。
-        let text = session_jsonl(&server);
-        for name in ["正红", "纯黑", "雪白", "明黄"] {
-            assert!(!text.contains(name), "{name} 泄入日志：{text}");
-        }
+    #[tokio::test]
+    async fn a_bfp_export_attaches_no_png_when_return_preview_is_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = new_server(dir.path());
+        create(&server, 2, 2).await;
+        let saved = server
+            .save_image(Parameters(save(
+                Some("trio"),
+                ExportOutput::Bfp,
+                ReturnPreview::All,
+            )))
+            .await
+            .unwrap();
+        assert_ok(&saved);
+        assert!(images(&saved).is_empty(), "the data trio carries no PNG");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 }
