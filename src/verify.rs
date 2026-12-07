@@ -927,12 +927,22 @@ mod tests {
             "{:?}",
             report.warnings
         );
-        let clean = verify_log(&write(dir.path(), "pinned.jsonl", &fixture_a()), None).unwrap();
+        let current_header = HEADER_LINE.replace(
+            "\"pixeldraw_version\":\"0.3.0\"",
+            &format!("\"pixeldraw_version\":\"{}\"", env!("CARGO_PKG_VERSION")),
+        );
+        let current_log = log_with_valid_body_hash(
+            &current_header,
+            &[OP_CREATE, OP_DRAW_F2, OP_UNDO, OP_DRAW_F2_AGAIN],
+        );
+        let clean = verify_log(&write(dir.path(), "current.jsonl", &current_log), None).unwrap();
         assert!(
             clean
                 .warnings
                 .iter()
-                .all(|w| !w.contains("pixeldraw_version"))
+                .all(|w| !w.contains("pixeldraw_version")),
+            "{:?}",
+            clean.warnings
         );
     }
 
