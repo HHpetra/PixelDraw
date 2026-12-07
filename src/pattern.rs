@@ -1,6 +1,7 @@
 //! Bead chart laid out like a printable pattern sheet: adaptive multi-row
-//! pixel-font header, four-sided 1-based index band, counting lines every 10
-//! beads from the center, and a swatch legend.
+//! pixel-font header, four-sided 1-based index band, centered 5- and 10-bead
+//! counting lines (e.g. `52 -> 1 + 50 + 1`, `104 -> 2 + 100 + 2`), and a swatch
+//! legend.
 //!
 //! All text uses integer-scaled 1-bit binary pixel fonts from
 //! [`crate::pixel_font`] (no anti-aliasing or sub-pixel rounding drift). On
@@ -23,9 +24,14 @@ use crate::pixel_font::{
 const PAGE_RGB: [u8; 3] = [0xFF, 0xFF, 0xFF];
 const INDEX_RGB: [u8; 3] = [0x6E, 0xB5, 0xE0];
 const INK_RGB: [u8; 3] = [0x2A, 0x21, 0x18];
-const MAJOR_LINE_RGB: [u8; 3] = [0x00, 0x00, 0x00];
+const FRAME_LINE_RGB: [u8; 3] = [0x00, 0x00, 0x00];
+const FRAME_LINE_W: u32 = 2;
+const MAJOR_LINE_RGB: [u8; 3] = [0xDC, 0x26, 0x26];
 const MAJOR_LINE_EVERY: u32 = 10;
 const MAJOR_LINE_W: u32 = 2;
+const MINOR_LINE_RGB: [u8; 3] = [0x55, 0x55, 0x55];
+const MINOR_LINE_EVERY: u32 = 5;
+const MINOR_LINE_W: u32 = 1;
 /// Hard cap for the exported sheet (both sides). Xiaohongshu auto-compresses
 /// anything larger and small bead codes lose sharpness after downscale.
 const MAX_SHEET_SIDE: u32 = 2048;
@@ -154,30 +160,18 @@ pub fn encode_png(frame: &CanvasFrame) -> Result<Vec<u8>, png::EncodingError> {
         }
     }
 
-    let grid_right = origin_x + grid_px_w;
-    let grid_bottom = origin_y + grid_px_h;
-    for bound in major_line_bounds(grid_w, MAJOR_LINE_EVERY) {
-        let x0 = (origin_x + (bound + 1) * cell).saturating_sub(MAJOR_LINE_W / 2);
-        fill_rect(
-            &mut image,
-            x0,
-            origin_y,
-            x0 + MAJOR_LINE_W,
-            grid_bottom,
-            MAJOR_LINE_RGB,
-        );
-    }
-    for bound in major_line_bounds(grid_h, MAJOR_LINE_EVERY) {
-        let y0 = (origin_y + (bound + 1) * cell).saturating_sub(MAJOR_LINE_W / 2);
-        fill_rect(
-            &mut image,
-            origin_x,
-            y0,
-            grid_right,
-            y0 + MAJOR_LINE_W,
-            MAJOR_LINE_RGB,
-        );
-    }
+    draw_counting_lines(
+        &mut image,
+        RectBox {
+            x: origin_x,
+            y: origin_y,
+            w: grid_px_w,
+            h: grid_px_h,
+        },
+        grid_w,
+        grid_h,
+        cell,
+    );
 
     if legend_rows > 0 {
         let legend_top = origin_y + grid_px_h + section_gap;
@@ -900,7 +894,8 @@ enum CodeLayout {
 /// Pick a uniform, crisp pixel-font layout for `code` in a `cell × cell` box.
 ///
 /// Reserves at least a 1 px border on every side (`safe = cell - 2`) whenever
-/// possible so labels stay clear of 2 px black 10-bead major counting lines,
+/// possible so labels stay clear of 2 px frame / red 10-bead major and 1 px
+/// 5-bead minor counting lines,
 /// and 2 px per side at `scale = 2` (`safe_2x_h = cell - 4`, giving >= 4 px
 /// between adjacent cells — double the 2 px intra-code character gap).
 fn fit_code_layout(code: &str, cell: u32, extents: &PackCodeExtents) -> Option<CodeLayout> {
@@ -1059,28 +1054,99 @@ impl CodeRender {
     }
 }
 
-/// Bead-boundary indices in `0..=n`: outer edges plus every `every` beads
-/// expanding from the middle pixel.
-fn major_line_bounds(n: u32, every: u32) -> Vec<u32> {
+/// Categorized bead-boundary indices in `0..=n` for one pattern-sheet axis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CountingLines {
+    /// Outer grid borders (`0`, `n`, black, 2 px).
+    frame: Vec<u32>,
+    /// 10-bead major counting lines strictly inside `0..n` (red, 2 px).
+    major: Vec<u32>,
+    /// 5-bead minor counting lines strictly inside `0..n` (dark gray, 1 px).
+    minor: Vec<u32>,
+}
+
+/// Compute centered 5- and 10-bead counting-line boundaries in `0..=n`.
+///
+/// Chooses the largest multiple of 5 sharing the parity of `n` so both edges
+/// keep equal `0..=4`-bead margins with no size-specific special cases:
+/// - Even `n`: largest multiple of 10 (`52 -> 1 + 50 + 1`,
+///   `104 -> 2 + 100 + 2`, `50 -> 50`, `32 -> 1 + 30 + 1`, `16 -> 3 + 10 + 3`).
+/// - Odd `n >= 5`: largest `10k + 5` (`29 -> 2 + 25 + 2`, `25 -> 25`,
+///   `15 -> 15`).
+///
+/// When `core >= 10`, boundaries at `margin + 10k` strictly inside `0..n`
+/// become `major` (2 px red) and `margin + 10k + 5` become `minor` (1 px dark
+/// gray). Single 5-bead cores (`7, 9, 11, 13`) emit symmetric `minor` edges so
+/// a lone red line never sits on only one side.
+fn counting_lines(n: u32) -> CountingLines {
     if n == 0 {
-        return Vec::new();
+        return CountingLines {
+            frame: Vec::new(),
+            major: Vec::new(),
+            minor: Vec::new(),
+        };
     }
-    let every = every.max(1);
-    let center = n / 2;
-    let mut bounds = vec![0, center, n];
-    let mut right = center;
-    while right + every <= n {
-        right += every;
-        bounds.push(right);
+    let frame = vec![0, n];
+    let mut major = Vec::new();
+    let mut minor = Vec::new();
+    let core = if n.is_multiple_of(2) {
+        (n / MAJOR_LINE_EVERY) * MAJOR_LINE_EVERY
+    } else if n >= MINOR_LINE_EVERY {
+        ((n - MINOR_LINE_EVERY) / MAJOR_LINE_EVERY) * MAJOR_LINE_EVERY + MINOR_LINE_EVERY
+    } else {
+        0
+    };
+    if core > 0 {
+        let margin = (n - core) / 2;
+        let has_major_span = core >= MAJOR_LINE_EVERY;
+        for offset in (0..=core).step_by(MINOR_LINE_EVERY as usize) {
+            let pos = margin + offset;
+            if pos == 0 || pos == n {
+                continue;
+            }
+            if has_major_span && offset.is_multiple_of(MAJOR_LINE_EVERY) {
+                major.push(pos);
+            } else {
+                minor.push(pos);
+            }
+        }
     }
-    let mut left = center;
-    while left >= every {
-        left -= every;
-        bounds.push(left);
+    CountingLines {
+        frame,
+        major,
+        minor,
     }
-    bounds.sort_unstable();
-    bounds.dedup();
-    bounds
+}
+
+/// Paint counting lines across the full grid (including the four outer index
+/// bands) in ascending priority order: minor 5-bead -> major 10-bead -> frame.
+fn draw_counting_lines(
+    image: &mut RgbImage,
+    grid_box: RectBox,
+    grid_w: u32,
+    grid_h: u32,
+    cell: u32,
+) {
+    let cols = counting_lines(grid_w);
+    let rows = counting_lines(grid_h);
+    let grid_right = grid_box.x + grid_box.w;
+    let grid_bottom = grid_box.y + grid_box.h;
+    let layers = [
+        (&cols.minor, &rows.minor, MINOR_LINE_W, MINOR_LINE_RGB),
+        (&cols.major, &rows.major, MAJOR_LINE_W, MAJOR_LINE_RGB),
+        (&cols.frame, &rows.frame, FRAME_LINE_W, FRAME_LINE_RGB),
+    ];
+    for (xs, ys, width, rgb) in layers {
+        let half = width / 2;
+        for &bound in xs {
+            let x0 = (grid_box.x + (bound + 1) * cell).saturating_sub(half);
+            fill_rect(image, x0, grid_box.y, x0 + width, grid_bottom, rgb);
+        }
+        for &bound in ys {
+            let y0 = (grid_box.y + (bound + 1) * cell).saturating_sub(half);
+            fill_rect(image, grid_box.x, y0, grid_right, y0 + width, rgb);
+        }
+    }
 }
 
 fn contrast_text_rgb(bg: [u8; 3]) -> [u8; 3] {
@@ -1159,6 +1225,10 @@ mod tests {
             pad,
             pad + plan.layout.header.height + plan.layout.header_gap,
         )
+    }
+
+    fn is_counting_line_rgb(rgb: [u8; 3]) -> bool {
+        rgb == FRAME_LINE_RGB || rgb == MAJOR_LINE_RGB || rgb == MINOR_LINE_RGB
     }
 
     fn boxes_overlap(a: RectBox, b: RectBox) -> bool {
@@ -1256,7 +1326,7 @@ mod tests {
         let line_x = pad + cell - 1;
         assert_eq!(
             im.get_pixel(line_x, origin_y + cell + cell / 2).0,
-            MAJOR_LINE_RGB
+            FRAME_LINE_RGB
         );
         let swatch = (cell * 2).clamp(36, 64);
         let gap = (cell / 4).max(6);
@@ -1303,10 +1373,38 @@ mod tests {
                 }
             }
         }
-        assert_eq!(major_line_bounds(20, 10), vec![0, 10, 20]);
-        assert_eq!(major_line_bounds(15, 10), vec![0, 7, 15]);
-        assert_eq!(major_line_bounds(30, 10), vec![0, 5, 15, 25, 30]);
-        assert!(major_line_bounds(0, 10).is_empty());
+        assert_eq!(
+            counting_lines(0),
+            CountingLines {
+                frame: vec![],
+                major: vec![],
+                minor: vec![],
+            }
+        );
+        assert_eq!(
+            counting_lines(20),
+            CountingLines {
+                frame: vec![0, 20],
+                major: vec![10],
+                minor: vec![5, 15],
+            }
+        );
+        assert_eq!(
+            counting_lines(15),
+            CountingLines {
+                frame: vec![0, 15],
+                major: vec![10],
+                minor: vec![5],
+            }
+        );
+        assert_eq!(
+            counting_lines(30),
+            CountingLines {
+                frame: vec![0, 30],
+                major: vec![10, 20],
+                minor: vec![5, 15, 25],
+            }
+        );
         assert_eq!(contrast_text_rgb([0; 3]), [255; 3]);
         assert_eq!(contrast_text_rgb([255; 3]), [0; 3]);
 
@@ -1690,7 +1788,15 @@ mod tests {
         assert!((0..min_y).any(|y| (0..im.width()).any(|x| im.get_pixel(x, y).0 != PAGE_RGB)));
         assert!(
             (min_y..grid_bottom)
+                .any(|y| (min_x..max_x + 1).any(|x| im.get_pixel(x, y).0 == FRAME_LINE_RGB))
+        );
+        assert!(
+            (min_y..grid_bottom)
                 .any(|y| (min_x..max_x + 1).any(|x| im.get_pixel(x, y).0 == MAJOR_LINE_RGB))
+        );
+        assert!(
+            (min_y..grid_bottom)
+                .any(|y| (min_x..max_x + 1).any(|x| im.get_pixel(x, y).0 == MINOR_LINE_RGB))
         );
         let cell = (max_x - min_x + 1) / (16 + 2);
         assert_eq!(max_x - min_x + 1, (16 + 2) * cell);
@@ -1800,13 +1906,13 @@ mod tests {
                         let p = im.get_pixel(x, y).0;
                         // Every non-counting-line pixel is strictly fill or solid ink.
                         assert!(
-                            p == fill || p == ink || p == MAJOR_LINE_RGB,
+                            p == fill || p == ink || is_counting_line_rgb(p),
                             "non-binary pixel {p:?} at ({x},{y}) in cell ({gx},{gy})"
                         );
-                        if p == ink && p != MAJOR_LINE_RGB {
+                        if p == ink && p != FRAME_LINE_RGB {
                             inked = true;
-                        } else if p == ink && p == MAJOR_LINE_RGB {
-                            // Strictly interior pixel (away from 1px border major line).
+                        } else if p == ink && p == FRAME_LINE_RGB {
+                            // Strictly interior pixel (away from 1px border frame line).
                             if x > x0 && x + 1 < x0 + cell && y > y0 && y + 1 < y0 + cell {
                                 inked = true;
                             }
@@ -1828,7 +1934,7 @@ mod tests {
                 for x in x0..x0 + cell {
                     let p = im.get_pixel(x, y).0;
                     assert!(
-                        p == INDEX_RGB || p == MAJOR_LINE_RGB,
+                        p == INDEX_RGB || p == FRAME_LINE_RGB,
                         "index text bled into the corner cell at ({x}, {y})"
                     );
                 }
@@ -1913,7 +2019,7 @@ mod tests {
             for y in y0..y0 + cell {
                 for x in x0..x0 + cell {
                     let p = im.get_pixel(x, y).0;
-                    assert!(p == INDEX_RGB || p == MAJOR_LINE_RGB);
+                    assert!(p == INDEX_RGB || p == FRAME_LINE_RGB);
                 }
             }
         }
@@ -1946,8 +2052,10 @@ mod tests {
                 })
                 .collect()
         };
-        let left = ink(1, 2);
-        let right = ink(2, 2);
+        // Both cells sit strictly inside `1..6` on a 12×12 grid, away from any
+        // counting line border (`1` and `6`).
+        let left = ink(2, 2);
+        let right = ink(3, 2);
         assert!(left.iter().flatten().any(|v| *v));
         assert_eq!(left, right);
     }
@@ -2078,8 +2186,9 @@ mod tests {
 
     #[test]
     fn encoded_sheets_use_lossless_indexed_png_and_binary_xhs_badge() {
-        // Low-color sheet: 5 fixed sheet colors (white, blue index, ink brown,
-        // black major line, XHS red) + 3 bead colors = 8 <= 16 -> 4-bit PNG-4.
+        // Low-color sheet: 7 fixed sheet colors (white, blue index, ink brown,
+        // black frame, red 10-bead line, dark-gray 5-bead line, XHS red) + 3
+        // bead colors = 10 <= 16 -> 4-bit PNG-4.
         let mut small = Canvas::new_empty(16, 16, palette::mard_221()).unwrap();
         small
             .paint(
@@ -2136,5 +2245,201 @@ mod tests {
         let full = canvas_cycling(16, 16, mode.colors().len());
         let full_png = encode_png(&full.frame()).unwrap();
         assert_eq!((full_png[24], full_png[25]), (8, 3), "expected PNG-8");
+    }
+
+    #[test]
+    fn counting_lines_match_pegboard_sizes_and_symmetry_invariants() {
+        assert_eq!(
+            counting_lines(52),
+            CountingLines {
+                frame: vec![0, 52],
+                major: vec![1, 11, 21, 31, 41, 51],
+                minor: vec![6, 16, 26, 36, 46],
+            }
+        );
+        assert_eq!(
+            counting_lines(104),
+            CountingLines {
+                frame: vec![0, 104],
+                major: vec![2, 12, 22, 32, 42, 52, 62, 72, 82, 92, 102],
+                minor: vec![7, 17, 27, 37, 47, 57, 67, 77, 87, 97],
+            }
+        );
+        assert_eq!(
+            counting_lines(50),
+            CountingLines {
+                frame: vec![0, 50],
+                major: vec![10, 20, 30, 40],
+                minor: vec![5, 15, 25, 35, 45],
+            }
+        );
+        assert_eq!(
+            counting_lines(32),
+            CountingLines {
+                frame: vec![0, 32],
+                major: vec![1, 11, 21, 31],
+                minor: vec![6, 16, 26],
+            }
+        );
+        assert_eq!(
+            counting_lines(16),
+            CountingLines {
+                frame: vec![0, 16],
+                major: vec![3, 13],
+                minor: vec![8],
+            }
+        );
+        assert_eq!(
+            counting_lines(29),
+            CountingLines {
+                frame: vec![0, 29],
+                major: vec![2, 12, 22],
+                minor: vec![7, 17, 27],
+            }
+        );
+        assert_eq!(
+            counting_lines(11),
+            CountingLines {
+                frame: vec![0, 11],
+                major: vec![],
+                minor: vec![3, 8],
+            }
+        );
+        assert_eq!(
+            counting_lines(8),
+            CountingLines {
+                frame: vec![0, 8],
+                major: vec![],
+                minor: vec![],
+            }
+        );
+
+        for n in 1..=128 {
+            let lines = counting_lines(n);
+            assert_eq!(lines.frame, vec![0, n], "n={n}");
+            for list in [&lines.frame, &lines.major, &lines.minor] {
+                assert!(list.windows(2).all(|w| w[0] < w[1]), "n={n}: {list:?}");
+                assert!(list.iter().all(|&b| b <= n), "n={n}: {list:?}");
+            }
+            for &b in &lines.major {
+                assert!(b > 0 && b < n && !lines.minor.contains(&b), "n={n}");
+            }
+            for &b in &lines.minor {
+                assert!(b > 0 && b < n, "n={n}");
+            }
+            let mut interior = [lines.major.as_slice(), lines.minor.as_slice()].concat();
+            interior.sort_unstable();
+            if let (Some(&first), Some(&last)) = (interior.first(), interior.last()) {
+                assert_eq!(first, n - last, "asymmetric margin for n={n}");
+                assert!(first <= MINOR_LINE_EVERY, "margin > 5 for n={n}");
+                assert!(
+                    interior.windows(2).all(|w| w[1] - w[0] == MINOR_LINE_EVERY),
+                    "non-5-bead gap for n={n}: {interior:?}"
+                );
+            }
+            assert!(
+                lines
+                    .major
+                    .windows(2)
+                    .all(|w| w[1] - w[0] == MAJOR_LINE_EVERY),
+                "non-10-bead major gap for n={n}: {:?}",
+                lines.major
+            );
+            if n.is_multiple_of(2) {
+                let mirrored_major: Vec<u32> = lines.major.iter().rev().map(|&b| n - b).collect();
+                let mirrored_minor: Vec<u32> = lines.minor.iter().rev().map(|&b| n - b).collect();
+                assert_eq!(lines.major, mirrored_major, "n={n}");
+                assert_eq!(lines.minor, mirrored_minor, "n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn pattern_sheet_draws_layered_pegboard_lines_and_keeps_margin_codes_clear() {
+        let mut c = Canvas::new_empty(52, 104, palette::mard_221()).unwrap();
+        // Paint beads inside the outer margins (1-bead on width 52, 2-bead on
+        // height 104) and on both sides of the center red 10-bead line `52`.
+        for (x, y, code) in [
+            (0, 0, "M15"),
+            (51, 0, "A12"),
+            (0, 51, "H2"),
+            (0, 52, "H7"),
+            (25, 103, "B23"),
+        ] {
+            c.paint(
+                &[PixelUpdate {
+                    x,
+                    y,
+                    color: code.into(),
+                }],
+                BrushSize::One,
+            )
+            .unwrap();
+        }
+        let (cell, pad, origin_y) = origins(&c);
+        let im = decode(&c);
+        let mid_col_y = origin_y + 3 * cell + cell / 2;
+        let mid_row_x = pad + 3 * cell + cell / 2;
+
+        // Vertical lines on width 52: black frame (0, 52), red 10-bead (1, 11..51),
+        // dark-gray 5-bead (6, 16..46).
+        for b in [0u32, 52] {
+            let px = pad + (b + 1) * cell;
+            assert_eq!(im.get_pixel(px - 1, mid_col_y).0, FRAME_LINE_RGB);
+            assert_eq!(im.get_pixel(px, mid_col_y).0, FRAME_LINE_RGB);
+        }
+        for b in [1u32, 11, 21, 31, 41, 51] {
+            let px = pad + (b + 1) * cell;
+            assert_eq!(im.get_pixel(px - 1, mid_col_y).0, MAJOR_LINE_RGB);
+            assert_eq!(im.get_pixel(px, mid_col_y).0, MAJOR_LINE_RGB);
+        }
+        for b in [6u32, 16, 26, 36, 46] {
+            let px = pad + (b + 1) * cell;
+            assert_eq!(im.get_pixel(px, mid_col_y).0, MINOR_LINE_RGB);
+            assert_eq!(im.get_pixel(px - 1, mid_col_y).0, PAGE_RGB);
+            assert_eq!(im.get_pixel(px + 1, mid_col_y).0, PAGE_RGB);
+        }
+
+        // Horizontal lines on height 104 follow the same centered rule
+        // (`2 + 100 + 2`): 2-bead top/bottom margin (4 total), red 10-bead lines
+        // including the exact center `52`, dark-gray 5-bead lines at `7, 17, …, 97`.
+        for b in [0u32, 104] {
+            let py = origin_y + (b + 1) * cell;
+            assert_eq!(im.get_pixel(mid_row_x, py - 1).0, FRAME_LINE_RGB);
+            assert_eq!(im.get_pixel(mid_row_x, py).0, FRAME_LINE_RGB);
+        }
+        for b in [2u32, 12, 22, 32, 42, 52, 62, 72, 82, 92, 102] {
+            let py = origin_y + (b + 1) * cell;
+            assert_eq!(im.get_pixel(mid_row_x, py - 1).0, MAJOR_LINE_RGB);
+            assert_eq!(im.get_pixel(mid_row_x, py).0, MAJOR_LINE_RGB);
+        }
+        for b in [7u32, 17, 27, 37, 47, 57, 67, 77, 87, 97] {
+            let py = origin_y + (b + 1) * cell;
+            assert_eq!(im.get_pixel(mid_row_x, py).0, MINOR_LINE_RGB);
+        }
+
+        // Layer priority at crossings: red major over gray minor, black frame over red major.
+        let red_x = pad + (11 + 1) * cell;
+        let gray_y = origin_y + (7 + 1) * cell;
+        assert_eq!(im.get_pixel(red_x, gray_y).0, MAJOR_LINE_RGB);
+        let top_frame_y = origin_y + cell;
+        assert_eq!(im.get_pixel(red_x, top_frame_y).0, FRAME_LINE_RGB);
+
+        // Margin and center-line-adjacent bead labels remain strictly inside their cells.
+        for (gx, gy, code) in [
+            (0u32, 0u32, "M15"),
+            (51, 0, "A12"),
+            (0, 51, "H2"),
+            (0, 52, "H7"),
+            (25, 103, "B23"),
+        ] {
+            let fill = palette::mard_221().resolve_color(code).unwrap().rgb;
+            let ink = contrast_text_rgb(fill);
+            let x0 = pad + (gx + 1) * cell;
+            let y0 = origin_y + (gy + 1) * cell;
+            let interior_ink = (y0 + 1..y0 + cell - 1)
+                .any(|y| (x0 + 1..x0 + cell - 1).any(|x| im.get_pixel(x, y).0 == ink));
+            assert!(interior_ink, "bead ({gx},{gy}) {code} lost its label");
+        }
     }
 }
