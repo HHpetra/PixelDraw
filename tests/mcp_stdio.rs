@@ -302,6 +302,21 @@ fn tools_list_publishes_the_six_tool_surface_and_strict_schemas() {
         "{}",
         save["inputSchema"]["properties"]["output"]
     );
+    assert_eq!(
+        save["inputSchema"]["properties"]["show_brand"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        save["inputSchema"]["properties"]["show_brand"]["default"],
+        true
+    );
+    assert!(
+        save["inputSchema"]["properties"]["show_brand"]["description"]
+            .as_str()
+            .is_some_and(|desc| desc.contains("不要取消")),
+        "{}",
+        save["inputSchema"]["properties"]["show_brand"]
+    );
     let match_colors = by_name("match_colors");
     assert_eq!(
         match_colors["inputSchema"]["properties"]["colors"]["maxItems"],
@@ -769,29 +784,31 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
         (128, 128)
     );
 
-    // Default `return_preview` ("pixel") keeps returning a lightweight 8x PNG
-    // even while disk `output=pixel` writes the dynamically upscaled PNG.
+    // Default `return_preview` ("pixel") returns the same dynamically upscaled
+    // PNG (`8..=32x`, long side <= 1024px) as disk `output=pixel`.
     let pixel_default = call(
         &mut process,
         9,
         "save_image",
         json!({"filename": "pixel-default", "output": "pixel"}),
     );
+    let pixel_default_disk =
+        std::fs::read(output.path().join("pixel-default.png")).expect("pixel-default.png");
     assert_eq!(
-        image::load_from_memory(
-            &std::fs::read(output.path().join("pixel-default.png")).expect("pixel-default.png")
-        )
-        .expect("decode disk pixel-default.png")
-        .to_rgba8()
-        .dimensions(),
-        (128, 128)
-    );
-    assert_eq!(
-        image::load_from_memory(&response_png(&pixel_default))
-            .expect("decode 8x preview")
+        image::load_from_memory(&pixel_default_disk)
+            .expect("decode disk pixel-default.png")
             .to_rgba8()
             .dimensions(),
-        (32, 32)
+        (128, 128)
+    );
+    let pixel_default_preview = response_png(&pixel_default);
+    assert_eq!(pixel_default_preview, pixel_default_disk);
+    assert_eq!(
+        image::load_from_memory(&pixel_default_preview)
+            .expect("decode upscaled preview")
+            .to_rgba8()
+            .dimensions(),
+        (128, 128)
     );
 
     let pattern = call(
@@ -801,7 +818,37 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
         json!({"filename": "chart", "output": "pattern", "return_preview": "all"}),
     );
     assert_eq!(tool_pngs(&pattern).len(), 1);
-    assert!(output.path().join("chart.png").exists());
+    let branded_chart = image::load_from_memory(
+        &std::fs::read(output.path().join("chart.png")).expect("chart.png"),
+    )
+    .expect("decode chart.png")
+    .to_rgb8();
+    assert!(
+        branded_chart.pixels().any(|p| p.0 == [0xFF, 0x24, 0x42]),
+        "default pattern sheet retains the top-right brand badge"
+    );
+
+    let pattern_plain = call(
+        &mut process,
+        10,
+        "save_image",
+        json!({
+            "filename": "chart-plain",
+            "output": "pattern",
+            "return_preview": "none",
+            "show_brand": false
+        }),
+    );
+    assert!(!is_error(&pattern_plain), "{}", tool_text(&pattern_plain));
+    let plain_chart = image::load_from_memory(
+        &std::fs::read(output.path().join("chart-plain.png")).expect("chart-plain.png"),
+    )
+    .expect("decode chart-plain.png")
+    .to_rgb8();
+    assert!(
+        plain_chart.pixels().all(|p| p.0 != [0xFF, 0x24, 0x42]),
+        "show_brand=false omits the top-right brand badge"
+    );
 
     let both = call(
         &mut process,
@@ -859,7 +906,7 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
             .expect("decode trio preview")
             .to_rgba8()
             .dimensions(),
-        (32, 32)
+        (128, 128)
     );
     assert!(output.path().join("trio.bfp").exists());
     assert!(output.path().join("trio.bflog.jsonl.zst").exists());

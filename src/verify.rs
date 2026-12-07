@@ -1335,6 +1335,7 @@ mod tests {
                 filename: Some("long".into()),
                 output: ExportOutput::Bfp,
                 return_preview: Some(ReturnPreview::None),
+                show_brand: true,
             }))
             .await
             .unwrap();

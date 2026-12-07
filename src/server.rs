@@ -12,7 +12,7 @@ use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde::Serialize;
 
 use crate::bfp;
-use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, CanvasSummary, SCALE};
+use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, CanvasSummary};
 use crate::export::{
     ExportBuilder, ExportOutput, ExportPlan, ExportRole, persist_exports, plan_exports,
     timestamp_stem,
@@ -532,7 +532,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "导出当前快照：output 为 bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（按尺寸动态最近邻放大的像素画 PNG：目标长边 ≤ 1024px，整数倍 8..=32×）、pattern（四边序号、逐格 MARD 色号、居中 5/10 格计数线——每 5 格深灰细线、每 10 格红色粗线、外框黑色粗线，52 格板每侧留 1 格、104 格板每侧留 2 格/轴向共留 4 格——与色号数量图例的拼豆图纸）、both（像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份、共享主干名）。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，任一目标已存在则整次拒绝、不写任何文件；多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径、空名、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名，可省略扩展名或带与 output 匹配的扩展名（如 .bfp / .png，大小写不敏感，不匹配即拒绝），补全后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（-k 插在派生后缀之前，如 <base>-1.bfp / <base>-1-pattern.png）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张轻量 8 倍像素画 PNG（不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。含 .bfp 导出时成功文本附 canvas_sha256、bfp_sha256、log_sha256。保存失败返回工具错误。",
+        description = "导出当前快照：output 为 bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（按尺寸动态最近邻放大的像素画 PNG：目标长边 ≤ 1024px，整数倍 8..=32×）、pattern（四边序号、逐格 MARD 色号、居中 5/10 格计数线——每 5 格黑色 2px 线、每 10 格红色加粗线（4px，紧凑小格自动回退 2px）、外框黑色 2px 线，52 格板每侧留 1 格、104 格板每侧留 2 格/轴向共留 4 格——与色号数量图例的拼豆图纸）、both（放大像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份、共享主干名）。默认出图均使用放大倍率的像素图，如果不是用户明确要求，请不要自行生成或输出 1× 像素原图。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，任一目标已存在则整次拒绝、不写任何文件；多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径、空名、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名，可省略扩展名或带与 output 匹配的扩展名（如 .bfp / .png，大小写不敏感，不匹配即拒绝），补全后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（-k 插在派生后缀之前，如 <base>-1.bfp / <base>-1-pattern.png）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张与落盘倍率一致的动态放大像素画 PNG（目标长边 ≤ 1024px，整数倍 8..=32×，不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。可选 show_brand（布尔，默认 true）控制是否在拼豆图纸右上角显示小红书徽标与「豆图工坊」标识（仅影响 pattern / both / all）；如果不是用户明确指出来，请不要取消右上角的标识（不要设为 false）。含 .bfp 导出时成功文本附 canvas_sha256、bfp_sha256、log_sha256。保存失败返回工具错误。",
         annotations(
             title = "导出图纸与数据包",
             read_only_hint = false,
@@ -548,6 +548,7 @@ impl PixelDraw {
             filename,
             output,
             return_preview,
+            show_brand,
         }): Parameters<SaveImageRequest>,
     ) -> Result<CallToolResult, McpError> {
         let roles = output.roles();
@@ -588,7 +589,9 @@ impl PixelDraw {
         for role in plan.roles() {
             match role {
                 ExportRole::Pixel => pixel_png = Some(encode_pixel_export(frame.clone()).await?),
-                ExportRole::Pattern => pattern_png = Some(encode_pattern(frame.clone()).await?),
+                ExportRole::Pattern => {
+                    pattern_png = Some(encode_pattern(frame.clone(), show_brand).await?)
+                }
                 ExportRole::Bfp | ExportRole::Log | ExportRole::Manifest => {}
             }
         }
@@ -617,15 +620,16 @@ impl PixelDraw {
                 .flatten()
                 .map(|png| STANDARD.encode(png))
                 .collect(),
-            // Always return the lightweight 8x pixel-art preview: the pattern
+            // Always return the dynamically upscaled pixel-art PNG (`8..=32x`,
+            // long side <= 1024px) matching the disk export scale: the pattern
             // sheet never rides back into the model's context, whatever
             // `output` exported — and a trio-only export still previews the
-            // picture. Only reuse the disk export when its dynamic scale is
-            // already 8x (e.g. 128x128).
+            // upscaled picture. Reuse `pixel_png` directly whenever this call
+            // already encoded it.
             ReturnPreview::Pixel => {
                 let png = match &pixel_png {
-                    Some(png) if frame.export_scale() == SCALE => png.clone(),
-                    _ => encode_preview(frame.clone()).await?,
+                    Some(png) => png.clone(),
+                    None => encode_pixel_export(frame.clone()).await?,
                 };
                 vec![STANDARD.encode(png)]
             }
@@ -694,7 +698,7 @@ impl ServerHandler for PixelDraw {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "PixelDraw：用强约束像素指令绘图，不要直接文生图，共 6 个工具：create_canvas 建图、draw_batch 批量绘制、undo 撤回、save_image 导出、match_colors 选色、list_colors 列色。推荐单轮工作流：match_colors / list_colors 定精简色盘 → create_canvas（可带首轮 ops 与 sprites 模板）铺底与主体 → draw_batch 补色块与细节（按需 preview: \"grid\" 自查坐标）→ save_image 导出。多笔合并进一次 draw_batch 提交（原子、顺序执行、只回最终结果），禁止并行调用多个绘制工具；画错用 undo({steps?}) 撤回：最多 16 步、撤回后无法再恢复，create_canvas 清空历史。拼豆风格：用干净的扁平色块（flat shading），克制总色数，避免抖动和无意义的零散单颗豆子；精细局部优先 grid/sprite，大块面优先 polygon/rounded_rect/curve(fill)（自动闭合填充），对称结构用 symmetry/mirror，外缘用 outline 自动包边。ops 用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry。grid 是字符点阵（legend 映色），与 preview 的 grid 网格预览互不相干；symmetry 的 axis 取 x/y/both（both 为四向对称）、center_x/center_y 为 0.5 的整数倍中轴、嵌套不超过 2 层。颜色只用当前锁定色卡包的中文名或 MARD 色号，非法即整批拒绝；契约细节见各工具描述与 Schema。",
+                "PixelDraw：用强约束像素指令绘图，不要直接文生图，共 6 个工具：create_canvas 建图、draw_batch 批量绘制、undo 撤回、save_image 导出、match_colors 选色、list_colors 列色。推荐单轮工作流：match_colors / list_colors 定精简色盘 → create_canvas（可带首轮 ops 与 sprites 模板）铺底与主体 → draw_batch 补色块与细节（按需 preview: \"grid\" 自查坐标）→ save_image 导出。多笔合并进一次 draw_batch 提交（原子、顺序执行、只回最终结果），禁止并行调用多个绘制工具；画错用 undo({steps?}) 撤回：最多 16 步、撤回后无法再恢复，create_canvas 清空历史。导出像素图默认使用动态放大倍率（8..=32×，长边 ≤ 1024px），如果不是用户明确要求，请不要输出像素原图；拼豆图纸默认保留右上角标识，如果不是用户明确指出来，请不要传 show_brand: false 取消。拼豆风格：用干净的扁平色块（flat shading），克制总色数，避免抖动和无意义的零散单颗豆子；精细局部优先 grid/sprite，大块面优先 polygon/rounded_rect/curve(fill)（自动闭合填充），对称结构用 symmetry/mirror，外缘用 outline 自动包边。ops 用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry。grid 是字符点阵（legend 映色），与 preview 的 grid 网格预览互不相干；symmetry 的 axis 取 x/y/both（both 为四向对称）、center_x/center_y 为 0.5 的整数倍中轴、嵌套不超过 2 层。颜色只用当前锁定色卡包的中文名或 MARD 色号，非法即整批拒绝；契约细节见各工具描述与 Schema。",
             )
     }
 }
@@ -1531,8 +1535,8 @@ fn assemble_export_set(
 /// The sheet layout, glyph cache lookups and PNG compression are heavy
 /// synchronous work; as with [`encode_preview`] only the owned
 /// [`CanvasFrame`] snapshot crosses over.
-async fn encode_pattern(frame: CanvasFrame) -> Result<Vec<u8>, McpError> {
-    blocking(move || pattern::encode_png(&frame))
+async fn encode_pattern(frame: CanvasFrame, show_brand: bool) -> Result<Vec<u8>, McpError> {
+    blocking(move || pattern::encode_png(&frame, show_brand))
         .await
         .map_err(|err| McpError::internal_error(format!("图纸 PNG 编码失败: {err}"), None))
 }
@@ -1819,6 +1823,7 @@ mod tests {
             filename: filename.map(str::to_string),
             output,
             return_preview: Some(preview),
+            show_brand: true,
         }
     }
 
@@ -2531,7 +2536,7 @@ mod tests {
             "return_preview=all returns the exported dynamic-scale PNG"
         );
 
-        let pixel_light_preview = server
+        let pixel_preview = server
             .save_image(Parameters(save(
                 Some("pixel-light"),
                 ExportOutput::Pixel,
@@ -2539,20 +2544,23 @@ mod tests {
             )))
             .await
             .unwrap();
+        let pixel_light_disk = std::fs::read(dir.path().join("pixel-light.png")).unwrap();
         assert_eq!(
-            image::load_from_memory(&std::fs::read(dir.path().join("pixel-light.png")).unwrap())
+            image::load_from_memory(&pixel_light_disk)
                 .unwrap()
                 .to_rgba8()
                 .dimensions(),
             (4 * 32, 4 * 32)
         );
+        let pixel_preview_imgs = images(&pixel_preview);
+        assert_eq!(pixel_preview_imgs[0], pixel_light_disk);
         assert_eq!(
-            image::load_from_memory(&images(&pixel_light_preview)[0])
+            image::load_from_memory(&pixel_preview_imgs[0])
                 .unwrap()
                 .to_rgba8()
                 .dimensions(),
-            (4 * 8, 4 * 8),
-            "return_preview=pixel stays lightweight 8x even when disk export is upscaled"
+            (4 * 32, 4 * 32),
+            "return_preview=pixel matches the dynamically upscaled disk export"
         );
 
         let pattern = server
@@ -2565,6 +2573,46 @@ mod tests {
             .unwrap();
         assert_eq!(images(&pattern).len(), 1);
         assert!(dir.path().join("chart.png").exists());
+        let branded_chart =
+            image::load_from_memory(&std::fs::read(dir.path().join("chart.png")).unwrap())
+                .unwrap()
+                .to_rgb8();
+        assert!(
+            branded_chart
+                .pixels()
+                .any(|p| p.0 == crate::pixel_font::XHS_RED_RGB),
+            "default pattern export keeps the brand badge"
+        );
+
+        let plain_pattern = server
+            .save_image(Parameters(SaveImageRequest {
+                filename: Some("chart-plain".into()),
+                output: ExportOutput::Pattern,
+                return_preview: Some(ReturnPreview::Pixel),
+                show_brand: false,
+            }))
+            .await
+            .unwrap();
+        let plain_preview = images(&plain_pattern);
+        assert_eq!(plain_preview.len(), 1);
+        assert_eq!(
+            image::load_from_memory(&plain_preview[0])
+                .unwrap()
+                .to_rgba8()
+                .dimensions(),
+            (4 * 32, 4 * 32),
+            "pattern export with return_preview=pixel returns the upscaled pixel PNG"
+        );
+        let plain_chart =
+            image::load_from_memory(&std::fs::read(dir.path().join("chart-plain.png")).unwrap())
+                .unwrap()
+                .to_rgb8();
+        assert!(
+            plain_chart
+                .pixels()
+                .all(|p| p.0 != crate::pixel_font::XHS_RED_RGB),
+            "show_brand=false omits the brand badge"
+        );
 
         let both = server
             .save_image(Parameters(save(
@@ -2616,10 +2664,15 @@ mod tests {
             )))
             .await
             .unwrap();
+        let bfp_preview_imgs = images(&bfp_preview);
+        assert_eq!(bfp_preview_imgs.len(), 1, "a trio export still previews");
         assert_eq!(
-            images(&bfp_preview).len(),
-            1,
-            "a trio export still previews"
+            image::load_from_memory(&bfp_preview_imgs[0])
+                .unwrap()
+                .to_rgba8()
+                .dimensions(),
+            (4 * 32, 4 * 32),
+            "trio preview also uses the dynamically upscaled pixel PNG"
         );
 
         for (filename, output) in [
@@ -2654,8 +2707,8 @@ mod tests {
             "deduped extensions: {message}"
         );
 
-        // At 128×128 (`export_scale() == SCALE == 8`), disk export and the
-        // lightweight `return_preview=pixel` preview share identical 1024×1024 PNGs.
+        // At 128×128 (`export_scale() == 8`), disk export and
+        // `return_preview=pixel` share identical 1024×1024 PNGs.
         create(&server, 128, 128).await;
         let max_canvas = server
             .save_image(Parameters(save(
