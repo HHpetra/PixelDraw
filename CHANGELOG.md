@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2 — 2026-12-19
+
+- **Optional `save_image.dir` parameter with MCP `roots` workspace resolution**: adds an optional non-empty `dir` parameter (relative or absolute path, auto-creating missing directories) on `save_image` while keeping `filename` strictly filename-only. Omitting `dir` resolves `--output-dir` → `<workspace_root>/output` (via MCP `roots/list` when `--output-dir` was omitted and the client advertises `capabilities.roots`) → `./output`; relative `dir` resolves against `--output-dir` → `<workspace_root>` → `./output` with lexical normalization; absolute `dir` writes directly without querying `roots/list`. Rejects blank strings, NUL bytes, malformed Windows rooted forms (`C:rel`, drive-less `/path`), and existing non-directory targets up front before encoding.
+- **Bilingual README restructure & perler-bead showcase**: splits `README.md` and `README.zh-CN.md` into a user-friendly quickstart/gallery section (with 10 paired pixel-art and bead pattern-sheet examples across `29×29` to `104×104` and `52×104` boards) followed by the complete machine-oriented technical reference for AI agents and developers.
+
 ## 0.3.1 — 2026-12-07
 
 - **Centered 5- and 10-bead pegboard counting lines on pattern sheets**: replaces the old center-out every-10 counting line logic (`major_line_bounds`) with a single unified parity-matched centered core algorithm across all axes (`1..=128`) with equal `0..=4`-bead margins on both sides (e.g. `52 → 1 + 50 + 1` with lines at `1, 6, 11, …, 51`; `104 → 2 + 100 + 2` leaving 4 margin beads per axis with lines at `2, 7, 12, …, 102`; `50` / `100` on exact multiples of 5 and 10; `29 → 2 + 25 + 2`). Draws three layered boundary weights across the grid and four outer index bands: `2px` black (`#000000`) 5-bead minor lines, `4px` red (`#DC2626`) 10-bead major lines (automatically falling back to `2px` when `cell < 30px` so tight labels and 3-digit indices keep safe clearance), and a `2px` black outer frame.
