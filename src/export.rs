@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::{RgbImage, RgbaImage};
@@ -11,6 +11,267 @@ use tempfile::NamedTempFile;
 pub(crate) use crate::schema::ExportOutput;
 
 const MAX_SAVE_SUFFIX: usize = 100;
+
+/// How the server's default export directory was configured at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutputDirConfig {
+    /// Explicit CLI `--output-dir PATH`: highest-priority default export
+    /// directory and relative base for `save_image.dir`; MCP client `roots`
+    /// are not consulted.
+    Explicit(PathBuf),
+    /// Default fallback `<cwd>/output` when `--output-dir` was omitted:
+    /// MCP client `roots` (when available) supply `<root>/output` as the
+    /// default export directory and `<root>` as the relative base for
+    /// `save_image.dir`; otherwise falls back to this `<cwd>/output` path.
+    Default(PathBuf),
+}
+
+impl OutputDirConfig {
+    /// `true` when `--output-dir` was omitted and MCP `roots` may supply the
+    /// workspace root.
+    pub(crate) fn consults_workspace_roots(&self) -> bool {
+        matches!(self, Self::Default(_))
+    }
+}
+
+/// Validate a raw `save_image.dir` argument before any `roots/list` round-trip
+/// or filesystem access. Returns `Ok(true)` when `raw` is an absolute path,
+/// `Ok(false)` when it is a relative path, and `Err` on blank strings, NUL
+/// bytes, or malformed Windows rooted forms (`C:foo` or drive-less `/foo`).
+pub(crate) fn validate_dir_arg(raw: &str) -> Result<bool, String> {
+    if raw.trim().is_empty() {
+        return Err("保存目录 dir 不能为空。".into());
+    }
+    if raw.contains('\0') {
+        return Err("保存目录 dir 不能包含空字符（NUL）。".into());
+    }
+    let path = Path::new(raw);
+    #[cfg(windows)]
+    match path.components().next() {
+        Some(Component::Prefix(_)) if !path.is_absolute() => {
+            return Err(
+                "保存目录 dir 无效：Windows 盘符路径必须包含根目录分隔符（例如 C:\\beads）。"
+                    .into(),
+            );
+        }
+        Some(Component::RootDir) => {
+            return Err(
+                "保存目录 dir 无效：Windows 绝对路径请包含盘符（例如 C:\\beads）；相对路径不要以 `/` 或 `\\` 开头。"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+    Ok(path.is_absolute())
+}
+
+/// Lexically collapse `.` and resolvable `..` segments without touching the
+/// filesystem, so paths joined onto a not-yet-created base (such as
+/// `<root>/output` or `<cwd>/output`) stay clean and avoid OS errors on
+/// `nonexistent/../sibling`.
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Component::RootDir) => {}
+                _ => parts.push(Component::ParentDir),
+            },
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return PathBuf::from(".");
+    }
+    let mut out = PathBuf::new();
+    for part in parts {
+        out.push(part.as_os_str());
+    }
+    out
+}
+
+/// Resolve the target directory for one `save_image` call:
+/// - `dir` omitted: `--output-dir` → `<workspace_root>/output` → `<cwd>/output`
+/// - `dir` absolute: `dir` directly (no server-side workspace block)
+/// - `dir` relative: resolved against `--output-dir` → `<workspace_root>` →
+///   `<cwd>/output`
+pub(crate) fn resolve_export_dir(
+    config: &OutputDirConfig,
+    workspace_root: Option<&Path>,
+    dir: Option<&str>,
+) -> Result<PathBuf, String> {
+    let Some(raw) = dir else {
+        return Ok(match config {
+            OutputDirConfig::Explicit(path) => path.clone(),
+            OutputDirConfig::Default(fallback) => match workspace_root {
+                Some(root) => root.join("output"),
+                None => fallback.clone(),
+            },
+        });
+    };
+    let is_absolute = validate_dir_arg(raw)?;
+    let requested = Path::new(raw);
+    if is_absolute {
+        return Ok(normalize_lexical(requested));
+    }
+    let base = match config {
+        OutputDirConfig::Explicit(path) => path.as_path(),
+        OutputDirConfig::Default(fallback) => workspace_root.unwrap_or(fallback.as_path()),
+    };
+    Ok(normalize_lexical(&base.join(requested)))
+}
+
+/// Decode a UTF-8 percent-encoded URI component, rejecting malformed `%XX`
+/// sequences, invalid UTF-8 and NUL bytes.
+fn percent_decode_uri(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[index + 1] as char).to_digit(16)?;
+            let lo = (bytes[index + 2] as char).to_digit(16)?;
+            let byte = ((hi << 4) | lo) as u8;
+            if byte == 0 {
+                return None;
+            }
+            out.push(byte);
+            index += 3;
+        } else {
+            if bytes[index] == 0 {
+                return None;
+            }
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Split a `file://` URI into `(authority, raw_path)` after rejecting other
+/// schemes, queries (`?`) and fragments (`#`).
+fn split_file_uri(uri: &str) -> Option<(&str, &str)> {
+    if !uri
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        return None;
+    }
+    let body = &uri[7..];
+    if body.contains('?') || body.contains('#') {
+        return None;
+    }
+    if body.starts_with('/') {
+        Some(("", body))
+    } else {
+        let slash = body.find('/')?;
+        Some((&body[..slash], &body[slash..]))
+    }
+}
+
+/// Trim trailing backslashes from a Windows drive path while preserving drive
+/// roots (`C:\` never shrinks to drive-relative `C:`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn trim_windows_drive_trailing(win: String) -> String {
+    let trimmed = win.trim_end_matches('\\');
+    if trimmed.len() == 2 {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Parse a `file://` URI into a Windows local/UNC path string. Kept
+/// platform-independent so unit tests exercise Windows URI edge cases (such as
+/// VS Code's `file:///c%3A/...`) on every CI target.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn file_uri_to_windows_path(uri: &str) -> Option<String> {
+    let (authority, raw_path) = split_file_uri(uri)?;
+    let decoded_path = percent_decode_uri(raw_path)?;
+    if authority.is_empty() || authority.eq_ignore_ascii_case("localhost") {
+        // RFC 8089 four-slash UNC form: `file:////server/share/dir`.
+        if let Some(unc) = decoded_path.strip_prefix("//") {
+            let trimmed = unc.trim_end_matches('/');
+            if trimmed.is_empty() || !trimmed.contains('/') {
+                return None;
+            }
+            return Some(format!("\\\\{}", trimmed.replace('/', "\\")));
+        }
+        let without_leading = decoded_path.strip_prefix('/')?;
+        let bytes = without_leading.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'/')
+        {
+            if bytes.len() == 2 {
+                return Some(format!("{}\\", without_leading));
+            }
+            return Some(trim_windows_drive_trailing(
+                without_leading.replace('/', "\\"),
+            ));
+        }
+        return None;
+    }
+    let decoded_authority = percent_decode_uri(authority)?;
+    // Tolerate two-slash drive URIs such as `file://C:/Users/foo`.
+    let auth_bytes = decoded_authority.as_bytes();
+    if auth_bytes.len() == 2 && auth_bytes[0].is_ascii_alphabetic() && auth_bytes[1] == b':' {
+        let win = format!("{}{}", decoded_authority, decoded_path.replace('/', "\\"));
+        return Some(trim_windows_drive_trailing(win));
+    }
+    // Standard UNC form: `file://server/share/dir`.
+    let trimmed_path = decoded_path.trim_end_matches('/');
+    if trimmed_path.is_empty() || trimmed_path == "/" {
+        return None;
+    }
+    Some(format!(
+        "\\\\{}{}",
+        decoded_authority,
+        trimmed_path.replace('/', "\\")
+    ))
+}
+
+/// Parse a `file://` URI into a POSIX local path string.
+#[cfg_attr(windows, allow(dead_code))]
+fn file_uri_to_unix_path(uri: &str) -> Option<String> {
+    let (authority, raw_path) = split_file_uri(uri)?;
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let decoded = percent_decode_uri(raw_path)?;
+    if !decoded.starts_with('/') {
+        return None;
+    }
+    if decoded.len() > 1 {
+        let trimmed = decoded.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Some("/".into());
+        }
+        return Some(trimmed.to_string());
+    }
+    Some(decoded)
+}
+
+/// Convert an MCP `Root.uri` (`file://...`) into a local filesystem path for
+/// the current OS, returning `None` for non-file or malformed URIs.
+pub(crate) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        file_uri_to_windows_path(uri).map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        file_uri_to_unix_path(uri).map(PathBuf::from)
+    }
+}
 
 /// Smallest PNG-legal indexed bit depth that can address `color_count` entries
 /// (`1..=256`).
@@ -460,6 +721,19 @@ pub(crate) fn plan_exports(
     output: ExportOutput,
     autogenerated: bool,
 ) -> Result<ExportPlan, String> {
+    match fs::metadata(output_dir) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "保存目录无效：{} 已存在且不是目录。",
+                output_dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("无法访问保存目录 {}: {err}", output_dir.display()));
+        }
+    }
     let attempts = if autogenerated { MAX_SAVE_SUFFIX } else { 0 };
     for start in 0..=attempts {
         if !names_taken(output_dir, &export_names(base, output, start)?)? {
@@ -881,5 +1155,170 @@ mod tests {
                 .as_raw(),
             wide.as_raw()
         );
+    }
+
+    #[test]
+    fn file_uri_parses_windows_and_unix_roots_including_encoded_paths() {
+        // Windows forms (exercised on every CI OS).
+        assert_eq!(
+            file_uri_to_windows_path("file:///C:/Agent/PixelDraw").as_deref(),
+            Some(r"C:\Agent\PixelDraw")
+        );
+        assert_eq!(
+            file_uri_to_windows_path("FILE:///c%3A/My%20Work/%E6%8B%BC%E8%B1%86/").as_deref(),
+            Some(r"c:\My Work\拼豆")
+        );
+        assert_eq!(
+            file_uri_to_windows_path("file:///C:/").as_deref(),
+            Some(r"C:\")
+        );
+        assert_eq!(
+            file_uri_to_windows_path("file:///C:").as_deref(),
+            Some(r"C:\")
+        );
+        assert_eq!(
+            file_uri_to_windows_path("file:///C:///").as_deref(),
+            Some(r"C:\")
+        );
+        assert_eq!(
+            file_uri_to_windows_path("file://localhost/D:/proj/sub/").as_deref(),
+            Some(r"D:\proj\sub")
+        );
+        assert_eq!(
+            file_uri_to_windows_path("file://C:/proj/sub/").as_deref(),
+            Some(r"C:\proj\sub")
+        );
+        assert_eq!(
+            file_uri_to_windows_path("file://server/share/beads/").as_deref(),
+            Some(r"\\server\share\beads")
+        );
+        assert_eq!(
+            file_uri_to_windows_path("file:////server/share/beads").as_deref(),
+            Some(r"\\server\share\beads")
+        );
+        for bad in [
+            "https://example.com/a",
+            "file:///tmp/unix-only",
+            "file:///C:/bad%ZZ",
+            "file:///C:/bad%00null",
+            "file:///C:/a?q=1",
+            "file:///C:/a#frag",
+            "file://server/",
+            "file:////only-host",
+            "",
+        ] {
+            assert_eq!(file_uri_to_windows_path(bad), None, "windows reject {bad}");
+        }
+
+        // POSIX forms (exercised on every CI OS).
+        assert_eq!(
+            file_uri_to_unix_path("file:///home/user/proj").as_deref(),
+            Some("/home/user/proj")
+        );
+        assert_eq!(
+            file_uri_to_unix_path("file:///Users/a/My%20App/%E4%B8%AD%E6%96%87/").as_deref(),
+            Some("/Users/a/My App/中文")
+        );
+        assert_eq!(
+            file_uri_to_unix_path("file://localhost/tmp/work/").as_deref(),
+            Some("/tmp/work")
+        );
+        assert_eq!(file_uri_to_unix_path("file:///").as_deref(), Some("/"));
+        assert_eq!(file_uri_to_unix_path("file://///").as_deref(), Some("/"));
+        for bad in [
+            "file://remote-host/share",
+            "http:///tmp/a",
+            "file:///bad%2",
+            "file:///a%00b",
+            "file:///tmp/a?x=1",
+            "file:///tmp/a#h",
+        ] {
+            assert_eq!(file_uri_to_unix_path(bad), None, "unix reject {bad}");
+        }
+    }
+
+    #[test]
+    fn resolve_export_dir_follows_explicit_roots_and_fallback_precedence() {
+        let base = tempfile::tempdir().unwrap();
+        let explicit_dir = base.path().join("cli-out");
+        let workspace_dir = base.path().join("workspace");
+        let fallback_dir = base.path().join("cwd").join("output");
+        let absolute_dir = base.path().join("anywhere");
+        let abs_str = absolute_dir.to_str().unwrap();
+
+        let explicit = OutputDirConfig::Explicit(explicit_dir.clone());
+        assert_eq!(
+            resolve_export_dir(&explicit, Some(&workspace_dir), None).unwrap(),
+            explicit_dir
+        );
+        assert_eq!(
+            resolve_export_dir(&explicit, Some(&workspace_dir), Some("cats/v2")).unwrap(),
+            explicit_dir.join("cats").join("v2")
+        );
+        assert_eq!(
+            resolve_export_dir(&explicit, Some(&workspace_dir), Some(".")).unwrap(),
+            explicit_dir
+        );
+        assert_eq!(
+            resolve_export_dir(&explicit, Some(&workspace_dir), Some(abs_str)).unwrap(),
+            absolute_dir
+        );
+
+        let default = OutputDirConfig::Default(fallback_dir.clone());
+        // With MCP workspace root: omitted dir -> <root>/output; relative -> <root>/<dir>.
+        assert_eq!(
+            resolve_export_dir(&default, Some(&workspace_dir), None).unwrap(),
+            workspace_dir.join("output")
+        );
+        assert_eq!(
+            resolve_export_dir(&default, Some(&workspace_dir), Some("assets/beads")).unwrap(),
+            workspace_dir.join("assets").join("beads")
+        );
+        assert_eq!(
+            resolve_export_dir(&default, Some(&workspace_dir), Some(".")).unwrap(),
+            workspace_dir
+        );
+        assert_eq!(
+            resolve_export_dir(&default, Some(&workspace_dir), Some(abs_str)).unwrap(),
+            absolute_dir
+        );
+
+        // Without MCP workspace root: omitted dir -> <cwd>/output; relative -> <cwd>/output/<dir>.
+        assert_eq!(
+            resolve_export_dir(&default, None, None).unwrap(),
+            fallback_dir
+        );
+        assert_eq!(
+            resolve_export_dir(&default, None, Some("cats")).unwrap(),
+            fallback_dir.join("cats")
+        );
+        assert_eq!(
+            resolve_export_dir(&default, None, Some("../sibling")).unwrap(),
+            base.path().join("cwd").join("sibling")
+        );
+        assert_eq!(
+            resolve_export_dir(&default, None, Some(abs_str)).unwrap(),
+            absolute_dir
+        );
+
+        // Invalid dir arguments fail cleanly.
+        assert!(resolve_export_dir(&default, None, Some("")).is_err());
+        assert!(resolve_export_dir(&default, None, Some("   ")).is_err());
+        assert!(resolve_export_dir(&default, None, Some("a\0b")).is_err());
+        #[cfg(windows)]
+        {
+            assert!(resolve_export_dir(&default, None, Some("C:rel")).is_err());
+            assert!(resolve_export_dir(&default, None, Some("/no-drive")).is_err());
+            assert!(resolve_export_dir(&default, None, Some(r"\no-drive")).is_err());
+        }
+    }
+
+    #[test]
+    fn plan_exports_rejects_an_existing_file_as_output_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("not-a-dir");
+        fs::write(&file, b"hello").unwrap();
+        let err = plan_exports(&file, "cat", ExportOutput::Pixel, false).unwrap_err();
+        assert!(err.contains("不是目录"), "{err}");
     }
 }

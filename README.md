@@ -199,7 +199,7 @@ pixeldraw --help
 
 | Invocation | Behavior |
 | --- | --- |
-| `pixeldraw [--output-dir PATH]` | Starts the stdio MCP server. `--output-dir` sets the export folder; when omitted it defaults to `./output` relative to the server's **working directory** (not the source or executable directory). Passing `--output-dir` multiple times lets the last value win; empty paths or unknown arguments exit with an error. |
+| `pixeldraw [--output-dir PATH]` | Starts the stdio MCP server. `--output-dir` sets the default export folder (and relative base for `save_image.dir`); when omitted, PixelDraw uses `<workspace_root>/output` if the MCP client exposes `roots`, otherwise falling back to `./output` relative to the server's **working directory** (not the source or executable directory). Passing `--output-dir` multiple times lets the last value win; empty paths or unknown arguments exit with an error. |
 | `pixeldraw -h` / `--help` | Prints usage text and exits without reading the working directory. |
 | `pixeldraw -V` / `--version` | Prints `pixeldraw <version>` and exits without reading the working directory. |
 | `pixeldraw verify-log <log-path> [--bfp <bfp-path>]` | Read-only offline CLI subcommand (not an MCP tool) that replays a session log and optionally cross-checks a `.bfp` file without reading the working directory. See [Section 8.3](#ai-verify). |
@@ -357,10 +357,11 @@ Reverts recent drawing batches.
 
 #### 6. `save_image` (export data trio, pixel art, or pattern sheet)
 
-Exports a single snapshot of the current canvas into `--output-dir`, **never overwriting existing files**.
+Exports a single snapshot of the current canvas into the resolved save directory (missing directories are created automatically), **never overwriting existing files**.
 
 | Parameter | Required | Type & constraints | Default | Behavior |
 | --- | :---: | --- | --- | --- |
+| `dir` | No | Non-empty relative or absolute directory path | `--output-dir` → `<root>/output` → `./output` | Optional target folder (created if missing). Relative paths resolve against `--output-dir` → MCP workspace root (`roots`) → `./output`; absolute paths write directly to that directory. |
 | `filename` | No | ASCII safe filename (rules below) | timestamp auto-name | Filename only, never a path; omitting auto-names with up to 100 `-k` collision retries. |
 | `output` | No | `"bfp" \| "pixel" \| "pattern" \| "both" \| "all"` | `"bfp"` | Export target set (see table below). Defaults to `"bfp"` since `0.3.0`; specify explicitly for PNG exports. |
 | `return_preview` | No | `"pixel" \| "all" \| "none"` | `"pixel"` | Independent of `output`: `"pixel"` always attaches 1 dynamically upscaled pixel-art PNG matching disk scale (`8..=32×`, long side `<= 1024px`, never returning the pattern sheet); `"all"` attaches every PNG written by `output` (0 for `bfp`); `"none"` returns paths and stats only without encoding response PNGs. |

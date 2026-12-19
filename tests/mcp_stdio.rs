@@ -46,21 +46,46 @@ impl Process {
     }
 
     fn exchange(&mut self, id: u64, method: &str, params: Value) -> Value {
+        let (response, _) = self.exchange_with_roots(id, method, params, &[]);
+        response
+    }
+
+    /// Send one JSON-RPC request and answer any server-initiated `roots/list`
+    /// requests with `root_uris`, returning the matching response and how many
+    /// times the server queried `roots/list`.
+    fn exchange_with_roots(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        root_uris: &[String],
+    ) -> (Value, usize) {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         let deadline = Instant::now() + TIMEOUT;
+        let mut roots_queries = 0usize;
         loop {
             let line = self
                 .stdout
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("JSON-RPC response timed out or stdout closed")
                 .expect("read stdout");
-            let response: Value = serde_json::from_str(&line).expect("stdout must be JSON-RPC");
-            assert_eq!(response["jsonrpc"], "2.0", "{response}");
-            if response.get("id").is_none() && response["method"].is_string() {
+            let message: Value = serde_json::from_str(&line).expect("stdout must be JSON-RPC");
+            assert_eq!(message["jsonrpc"], "2.0", "{message}");
+            if message.get("id").is_none() && message["method"].is_string() {
                 continue;
             }
-            assert_eq!(response["id"], id, "{response}");
-            return response;
+            if message["method"] == "roots/list" {
+                roots_queries += 1;
+                let roots: Vec<Value> = root_uris.iter().map(|uri| json!({"uri": uri})).collect();
+                self.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": { "roots": roots }
+                }));
+                continue;
+            }
+            assert_eq!(message["id"], id, "{message}");
+            return (message, roots_queries);
         }
     }
 
@@ -68,6 +93,21 @@ impl Process {
         let response = self.exchange(id, method, params);
         assert!(response.get("error").is_none(), "{response}");
         response.get("result").expect("JSON-RPC result").clone()
+    }
+
+    fn request_with_roots(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        root_uris: &[String],
+    ) -> (Value, usize) {
+        let (response, roots_queries) = self.exchange_with_roots(id, method, params, root_uris);
+        assert!(response.get("error").is_none(), "{response}");
+        (
+            response.get("result").expect("JSON-RPC result").clone(),
+            roots_queries,
+        )
     }
 }
 
@@ -294,6 +334,11 @@ fn tools_list_publishes_the_six_tool_surface_and_strict_schemas() {
     assert_eq!(ops["minItems"], 1);
     assert_eq!(ops["maxItems"], 1024);
     let save = by_name("save_image");
+    assert_eq!(
+        save["inputSchema"]["properties"]["dir"]["minLength"], 1,
+        "{}",
+        save["inputSchema"]["properties"]["dir"]
+    );
     assert!(
         save["inputSchema"]["properties"]["output"]["$ref"] == "#/$defs/ExportOutput"
             || save["inputSchema"]["properties"]["output"]["enum"]
@@ -1182,4 +1227,245 @@ fn draw_batch_rejects_more_than_1024_steps_in_one_call() {
         "{}",
         tool_text(&rejected)
     );
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_str().expect("UTF-8 tempdir path");
+    let normalized = raw.replace('\\', "/");
+    let mut encoded = String::new();
+    for byte in normalized.bytes() {
+        let keep =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        if keep {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+fn start_custom(cwd: &Path, args: &[&std::ffi::OsStr], advertise_roots: bool) -> Process {
+    let mut process = Process::spawn(cwd, args);
+    let capabilities = if advertise_roots {
+        json!({"roots": {"listChanged": true}})
+    } else {
+        json!({})
+    };
+    let initialized = process.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": capabilities,
+            "clientInfo": {"name": "pixeldraw-roots-e2e", "version": "1.0.0"}
+        }),
+    );
+    assert_eq!(initialized["serverInfo"]["name"], "pixeldraw");
+    process.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    process
+}
+
+#[test]
+fn save_image_dir_uses_mcp_roots_explicit_output_dir_and_fallback() {
+    let outside = tempfile::tempdir().expect("outside");
+
+    // 1. No `--output-dir` + client advertises `roots`: default goes to `<root>/output`,
+    //    relative `dir` resolves against `<root>`, absolute `dir` skips `roots/list`,
+    //    and updated roots take effect live on the next save.
+    let cwd = tempfile::tempdir().expect("cwd");
+    let ws1 = tempfile::tempdir().expect("ws1");
+    let ws2 = tempfile::tempdir().expect("ws2");
+    let ws1_uri = path_to_file_uri(ws1.path());
+    let ws2_uri = path_to_file_uri(ws2.path());
+
+    let mut proc_roots = start_custom(cwd.path(), &[], true);
+    let created = call(
+        &mut proc_roots,
+        2,
+        "create_canvas",
+        json!({"width": 4, "height": 4, "preview": "none"}),
+    );
+    assert!(!is_error(&created), "{}", tool_text(&created));
+
+    let (saved_default, queries) = proc_roots.request_with_roots(
+        3,
+        "tools/call",
+        json!({
+            "name": "save_image",
+            "arguments": {"filename": "from-root.png", "output": "pixel", "return_preview": "none"}
+        }),
+        &["https://ignored.example/root".into(), ws1_uri.clone()],
+    );
+    assert!(!is_error(&saved_default), "{}", tool_text(&saved_default));
+    assert_eq!(queries, 1, "default save queries roots/list once");
+    assert!(ws1.path().join("output").join("from-root.png").exists());
+    assert!(!cwd.path().join("output").exists());
+
+    let (saved_rel, queries) = proc_roots.request_with_roots(
+        4,
+        "tools/call",
+        json!({
+            "name": "save_image",
+            "arguments": {"dir": "art/cats", "filename": "rel.png", "output": "pixel", "return_preview": "none"}
+        }),
+        std::slice::from_ref(&ws1_uri),
+    );
+    assert!(!is_error(&saved_rel), "{}", tool_text(&saved_rel));
+    assert_eq!(queries, 1);
+    assert!(ws1.path().join("art").join("cats").join("rel.png").exists());
+
+    let (saved_abs, queries) = proc_roots.request_with_roots(
+        5,
+        "tools/call",
+        json!({
+            "name": "save_image",
+            "arguments": {
+                "dir": outside.path().to_str().unwrap(),
+                "filename": "abs.png",
+                "output": "pixel",
+                "return_preview": "none"
+            }
+        }),
+        std::slice::from_ref(&ws1_uri),
+    );
+    assert!(!is_error(&saved_abs), "{}", tool_text(&saved_abs));
+    assert_eq!(queries, 0, "absolute dir does not need to query roots/list");
+    assert!(outside.path().join("abs.png").exists());
+
+    // Live workspace switch: next call sees ws2 without restarting the server.
+    let (saved_ws2, queries) = proc_roots.request_with_roots(
+        6,
+        "tools/call",
+        json!({
+            "name": "save_image",
+            "arguments": {"dir": "fresh", "filename": "live.png", "output": "pixel", "return_preview": "none"}
+        }),
+        &[ws2_uri],
+    );
+    assert!(!is_error(&saved_ws2), "{}", tool_text(&saved_ws2));
+    assert_eq!(queries, 1);
+    assert!(ws2.path().join("fresh").join("live.png").exists());
+
+    // Empty roots list falls back gracefully to `<cwd>/output`.
+    let (saved_empty_roots, queries) = proc_roots.request_with_roots(
+        7,
+        "tools/call",
+        json!({
+            "name": "save_image",
+            "arguments": {"filename": "fallback-empty.png", "output": "pixel", "return_preview": "none"}
+        }),
+        &[],
+    );
+    assert!(
+        !is_error(&saved_empty_roots),
+        "{}",
+        tool_text(&saved_empty_roots)
+    );
+    assert_eq!(queries, 1);
+    assert!(
+        cwd.path()
+            .join("output")
+            .join("fallback-empty.png")
+            .exists()
+    );
+
+    // 2. No `--output-dir` + client does NOT advertise `roots`: falls back to `./output`.
+    let cwd2 = tempfile::tempdir().expect("cwd2");
+    let mut proc_no_roots = start_custom(cwd2.path(), &[], false);
+    assert!(!is_error(&call(
+        &mut proc_no_roots,
+        2,
+        "create_canvas",
+        json!({"width": 4, "height": 4, "preview": "none"}),
+    )));
+    let saved_fb = call(
+        &mut proc_no_roots,
+        3,
+        "save_image",
+        json!({"filename": "plain.png", "output": "pixel", "return_preview": "none"}),
+    );
+    assert!(!is_error(&saved_fb), "{}", tool_text(&saved_fb));
+    assert!(cwd2.path().join("output").join("plain.png").exists());
+
+    let saved_fb_rel = call(
+        &mut proc_no_roots,
+        4,
+        "save_image",
+        json!({"dir": "sub", "filename": "nested.png", "output": "pixel", "return_preview": "none"}),
+    );
+    assert!(!is_error(&saved_fb_rel), "{}", tool_text(&saved_fb_rel));
+    assert!(
+        cwd2.path()
+            .join("output")
+            .join("sub")
+            .join("nested.png")
+            .exists()
+    );
+
+    let saved_fb_abs = call(
+        &mut proc_no_roots,
+        5,
+        "save_image",
+        json!({
+            "dir": outside.path().to_str().unwrap(),
+            "filename": "from-no-roots.png",
+            "output": "pixel",
+            "return_preview": "none"
+        }),
+    );
+    assert!(!is_error(&saved_fb_abs), "{}", tool_text(&saved_fb_abs));
+    assert!(outside.path().join("from-no-roots.png").exists());
+
+    // 3. Explicit `--output-dir` always takes precedence over `roots` and never queries `roots/list`.
+    let cwd3 = tempfile::tempdir().expect("cwd3");
+    let explicit = tempfile::tempdir().expect("explicit");
+    let mut proc_explicit = start_custom(
+        cwd3.path(),
+        &[
+            std::ffi::OsStr::new("--output-dir"),
+            explicit.path().as_os_str(),
+        ],
+        true,
+    );
+    assert!(!is_error(&call(
+        &mut proc_explicit,
+        2,
+        "create_canvas",
+        json!({"width": 4, "height": 4, "preview": "none"}),
+    )));
+    let (saved_exp, queries) = proc_explicit.request_with_roots(
+        3,
+        "tools/call",
+        json!({
+            "name": "save_image",
+            "arguments": {"dir": "batch1", "filename": "exp.png", "output": "pixel", "return_preview": "none"}
+        }),
+        std::slice::from_ref(&ws1_uri),
+    );
+    assert!(!is_error(&saved_exp), "{}", tool_text(&saved_exp));
+    assert_eq!(queries, 0, "explicit --output-dir never queries roots/list");
+    assert!(explicit.path().join("batch1").join("exp.png").exists());
+
+    let (saved_exp_abs, queries) = proc_explicit.request_with_roots(
+        4,
+        "tools/call",
+        json!({
+            "name": "save_image",
+            "arguments": {
+                "dir": outside.path().to_str().unwrap(),
+                "filename": "exp-abs.png",
+                "output": "pixel",
+                "return_preview": "none"
+            }
+        }),
+        &[ws1_uri],
+    );
+    assert!(!is_error(&saved_exp_abs), "{}", tool_text(&saved_exp_abs));
+    assert_eq!(queries, 0);
+    assert!(outside.path().join("exp-abs.png").exists());
 }

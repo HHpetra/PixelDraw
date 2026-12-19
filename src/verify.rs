@@ -1341,12 +1341,16 @@ mod tests {
         assert_ne!(undone.is_error, Some(true), "{}", tool_text(&undone));
 
         let saved = server
-            .save_image(Parameters(SaveImageRequest {
-                filename: Some("long".into()),
-                output: ExportOutput::Bfp,
-                return_preview: Some(ReturnPreview::None),
-                show_brand: true,
-            }))
+            .save_image_with_root(
+                SaveImageRequest {
+                    dir: None,
+                    filename: Some("long".into()),
+                    output: ExportOutput::Bfp,
+                    return_preview: Some(ReturnPreview::None),
+                    show_brand: true,
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_ne!(saved.is_error, Some(true), "{}", tool_text(&saved));

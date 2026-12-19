@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -8,14 +9,15 @@ use rmcp::ErrorData as McpError;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo};
+use rmcp::service::{Peer, RoleServer};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde::Serialize;
 
 use crate::bfp;
 use crate::canvas::{BrushSize, Canvas, CanvasError, CanvasFrame, CanvasSummary};
 use crate::export::{
-    ExportBuilder, ExportOutput, ExportPlan, ExportRole, persist_exports, plan_exports,
-    timestamp_stem,
+    ExportBuilder, ExportOutput, ExportPlan, ExportRole, OutputDirConfig, file_uri_to_path,
+    persist_exports, plan_exports, resolve_export_dir, timestamp_stem, validate_dir_arg,
 };
 use crate::palette::{self, PalettePack};
 use crate::pattern;
@@ -39,7 +41,7 @@ pub struct PixelDraw {
     /// The live drawing session: canvas plus its append-only log, replaced
     /// together under this one mutex.
     session: Arc<Mutex<Option<Session>>>,
-    output_dir: PathBuf,
+    output_dir: OutputDirConfig,
     tool_router: ToolRouter<Self>,
 }
 
@@ -53,12 +55,22 @@ struct Session {
 
 #[tool_router]
 impl PixelDraw {
+    #[cfg(test)]
     pub fn new(output_dir: PathBuf) -> Self {
+        Self::from_output_config(OutputDirConfig::Explicit(output_dir))
+    }
+
+    pub(crate) fn from_output_config(output_dir: OutputDirConfig) -> Self {
         Self {
             session: Arc::new(Mutex::new(None)),
             output_dir,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_default_output_dir(output_dir: PathBuf) -> Self {
+        Self::from_output_config(OutputDirConfig::Default(output_dir))
     }
 
     #[tool(
@@ -532,7 +544,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "导出当前快照：output 为 bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（按尺寸动态最近邻放大的像素画 PNG：目标长边 ≤ 1024px，整数倍 8..=32×）、pattern（四边序号、逐格 MARD 色号、居中 5/10 格计数线——每 5 格黑色 2px 线、每 10 格红色加粗线（4px，紧凑小格自动回退 2px）、外框黑色 2px 线，52 格板每侧留 1 格、104 格板每侧留 2 格/轴向共留 4 格——与色号数量图例的拼豆图纸）、both（放大像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份、共享主干名）。默认出图均使用放大倍率的像素图，如果不是用户明确要求，请不要自行生成或输出 1× 像素原图。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，任一目标已存在则整次拒绝、不写任何文件；多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径、空名、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名，可省略扩展名或带与 output 匹配的扩展名（如 .bfp / .png，大小写不敏感，不匹配即拒绝），补全后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（-k 插在派生后缀之前，如 <base>-1.bfp / <base>-1-pattern.png）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张与落盘倍率一致的动态放大像素画 PNG（目标长边 ≤ 1024px，整数倍 8..=32×，不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。可选 show_brand（布尔，默认 true）控制是否在拼豆图纸右上角显示小红书徽标与「豆图工坊」标识（仅影响 pattern / both / all）；如果不是用户明确指出来，请不要取消右上角的标识（不要设为 false）。含 .bfp 导出时成功文本附 canvas_sha256、bfp_sha256、log_sha256。保存失败返回工具错误。",
+        description = "导出当前快照：output 为 bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（按尺寸动态最近邻放大的像素画 PNG：目标长边 ≤ 1024px，整数倍 8..=32×）、pattern（四边序号、逐格 MARD 色号、居中 5/10 格计数线——每 5 格黑色 2px 线、每 10 格红色加粗线（4px，紧凑小格自动回退 2px）、外框黑色 2px 线，52 格板每侧留 1 格、104 格板每侧留 2 格/轴向共留 4 格——与色号数量图例的拼豆图纸）、both（放大像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份、共享主干名）。默认出图均使用放大倍率的像素图，如果不是用户明确要求，请不要自行生成或输出 1× 像素原图。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，任一目标已存在则整次拒绝、不写任何文件；多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 dir 指定保存目录（相对路径或绝对路径，目录不存在时自动创建）：省略时按「--output-dir → 客户端工作空间根目录（MCP roots）下的 output → ./output」决定默认保存位置；相对路径以「--output-dir → 客户端工作空间根目录 → ./output」为基准解析；绝对路径直接保存到该目录。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径、空名、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名，可省略扩展名或带与 output 匹配的扩展名（如 .bfp / .png，大小写不敏感，不匹配即拒绝），补全后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（-k 插在派生后缀之前，如 <base>-1.bfp / <base>-1-pattern.png）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张与落盘倍率一致的动态放大像素画 PNG（目标长边 ≤ 1024px，整数倍 8..=32×，不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。可选 show_brand（布尔，默认 true）控制是否在拼豆图纸右上角显示小红书徽标与「豆图工坊」标识（仅影响 pattern / both / all）；如果不是用户明确指出来，请不要取消右上角的标识（不要设为 false）。含 .bfp 导出时成功文本附 canvas_sha256、bfp_sha256、log_sha256。保存失败返回工具错误。",
         annotations(
             title = "导出图纸与数据包",
             read_only_hint = false,
@@ -541,15 +553,42 @@ impl PixelDraw {
             open_world_hint = true
         )
     )]
-    /// `pub(crate)` for the acceptance tests (see [`Self::create_canvas`]).
-    pub(crate) async fn save_image(
+    async fn save_image(
         &self,
-        Parameters(SaveImageRequest {
+        peer: Peer<RoleServer>,
+        Parameters(request): Parameters<SaveImageRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        // Only query MCP `roots/list` when `--output-dir` was omitted, a canvas
+        // exists, and `dir` is neither invalid nor already absolute.
+        let has_session = self.lock_session().is_some();
+        let needs_root = has_session
+            && self.output_dir.consults_workspace_roots()
+            && !request
+                .dir
+                .as_deref()
+                .is_some_and(|raw| validate_dir_arg(raw).unwrap_or(true));
+        let workspace_root = if needs_root {
+            query_primary_workspace_root(&peer).await
+        } else {
+            None
+        };
+        self.save_image_with_root(request, workspace_root.as_deref())
+            .await
+    }
+
+    /// Core `save_image` implementation decoupled from the live MCP `Peer` so
+    /// unit and acceptance tests can drive both `roots` and fallback paths
+    /// directly.
+    pub(crate) async fn save_image_with_root(
+        &self,
+        SaveImageRequest {
+            dir,
             filename,
             output,
             return_preview,
             show_brand,
-        }): Parameters<SaveImageRequest>,
+        }: SaveImageRequest,
+        workspace_root: Option<&Path>,
     ) -> Result<CallToolResult, McpError> {
         let roles = output.roles();
         let with_trio = roles.contains(&ExportRole::Bfp);
@@ -569,6 +608,12 @@ impl PixelDraw {
             )
         };
 
+        let target_dir = match resolve_export_dir(&self.output_dir, workspace_root, dir.as_deref())
+        {
+            Ok(dir) => dir,
+            Err(err) => return tool_error(err),
+        };
+
         let autogenerated = filename.is_none();
         let base = filename.unwrap_or_else(timestamp_stem);
         // Validate every derived name (the `all` / trio companions included) and
@@ -576,8 +621,7 @@ impl PixelDraw {
         // or an existing target fails fast with no file written. The preflight
         // walks up to `MAX_SAVE_SUFFIX` + 1 directory probes, so it runs on a
         // blocking thread as well rather than stalling an async worker.
-        let plan = match plan_exports_on_disk(self.output_dir.clone(), base, output, autogenerated)
-            .await
+        let plan = match plan_exports_on_disk(target_dir.clone(), base, output, autogenerated).await
         {
             Ok(plan) => plan,
             Err(err) => return tool_error(err),
@@ -649,11 +693,10 @@ impl PixelDraw {
         let build = move |names: &[String]| {
             assemble_export_set(roles, &trio, &pixel_png, &pattern_png, names)
         };
-        let paths =
-            match persist_exports_on_disk(self.output_dir.clone(), plan, Box::new(build)).await {
-                Ok(paths) => paths,
-                Err(err) => return tool_error(err),
-            };
+        let paths = match persist_exports_on_disk(target_dir, plan, Box::new(build)).await {
+            Ok(paths) => paths,
+            Err(err) => return tool_error(err),
+        };
         let mut text = format!(
             "已保存 {}x{}，output={}：{}\n已用颜色 {} 种、豆子共 {} 颗。",
             frame.width(),
@@ -1569,6 +1612,38 @@ where
     }
 }
 
+/// Timeout for querying MCP client `roots/list` before gracefully falling back
+/// to the default `./output` directory.
+const LIST_ROOTS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ask the connected MCP client for its declared workspace roots and return the
+/// first valid local `file://` path. Clients that do not advertise `roots` are
+/// never queried; transport errors or timeouts warn to stderr and fall back to
+/// `None`.
+#[allow(deprecated)]
+async fn query_primary_workspace_root(peer: &Peer<RoleServer>) -> Option<PathBuf> {
+    let supports_roots = peer
+        .peer_info()
+        .is_some_and(|info| info.capabilities.roots.is_some());
+    if !supports_roots {
+        return None;
+    }
+    match tokio::time::timeout(LIST_ROOTS_TIMEOUT, peer.list_roots()).await {
+        Ok(Ok(result)) => result
+            .roots
+            .iter()
+            .find_map(|root| file_uri_to_path(&root.uri)),
+        Ok(Err(err)) => {
+            tracing::warn!("MCP roots/list failed; falling back to default output dir: {err}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("MCP roots/list timed out; falling back to default output dir");
+            None
+        }
+    }
+}
+
 /// Resolve the `save_image` export names on a blocking thread.
 ///
 /// The preflight walks up to `MAX_SAVE_SUFFIX` + 1 retries and probes up to two
@@ -1820,10 +1895,20 @@ mod tests {
         preview: ReturnPreview,
     ) -> SaveImageRequest {
         SaveImageRequest {
+            dir: None,
             filename: filename.map(str::to_string),
             output,
             return_preview: Some(preview),
             show_brand: true,
+        }
+    }
+
+    impl PixelDraw {
+        async fn save_image_for_test(
+            &self,
+            Parameters(request): Parameters<SaveImageRequest>,
+        ) -> Result<CallToolResult, McpError> {
+            self.save_image_with_root(request, None).await
         }
     }
 
@@ -1883,7 +1968,7 @@ mod tests {
         colored.background_color = Some("正红".into());
         assert_ok(&server.create_canvas(Parameters(colored)).await.unwrap());
         let saved = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("colored"),
                 ExportOutput::Pixel,
                 ReturnPreview::None,
@@ -2490,7 +2575,7 @@ mod tests {
                 .await
                 .unwrap(),
             server
-                .save_image(Parameters(save(
+                .save_image_for_test(Parameters(save(
                     None,
                     ExportOutput::Pixel,
                     ReturnPreview::None,
@@ -2508,7 +2593,7 @@ mod tests {
         create(&server, 4, 4).await;
 
         let pixel = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("pixel"),
                 ExportOutput::Pixel,
                 ReturnPreview::All,
@@ -2537,7 +2622,7 @@ mod tests {
         );
 
         let pixel_preview = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("pixel-light"),
                 ExportOutput::Pixel,
                 ReturnPreview::Pixel,
@@ -2564,7 +2649,7 @@ mod tests {
         );
 
         let pattern = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("chart"),
                 ExportOutput::Pattern,
                 ReturnPreview::All,
@@ -2585,7 +2670,8 @@ mod tests {
         );
 
         let plain_pattern = server
-            .save_image(Parameters(SaveImageRequest {
+            .save_image_for_test(Parameters(SaveImageRequest {
+                dir: None,
                 filename: Some("chart-plain".into()),
                 output: ExportOutput::Pattern,
                 return_preview: Some(ReturnPreview::Pixel),
@@ -2615,7 +2701,7 @@ mod tests {
         );
 
         let both = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("pair.PNG"),
                 ExportOutput::Both,
                 ReturnPreview::All,
@@ -2627,7 +2713,7 @@ mod tests {
         assert!(dir.path().join("pair-pattern.png").exists());
 
         let all = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("all"),
                 ExportOutput::All,
                 ReturnPreview::All,
@@ -2646,7 +2732,7 @@ mod tests {
         }
 
         let none = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("text"),
                 ExportOutput::Pixel,
                 ReturnPreview::None,
@@ -2657,7 +2743,7 @@ mod tests {
         assert!(dir.path().join("text.png").exists());
 
         let bfp_preview = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("meta"),
                 ExportOutput::Bfp,
                 ReturnPreview::Pixel,
@@ -2682,7 +2768,7 @@ mod tests {
             ("NUL.png", ExportOutput::Pixel),
         ] {
             let result = server
-                .save_image(Parameters(save(
+                .save_image_for_test(Parameters(save(
                     Some(filename),
                     output,
                     ReturnPreview::None,
@@ -2693,7 +2779,7 @@ mod tests {
         }
         let message = assert_error(
             &server
-                .save_image(Parameters(save(
+                .save_image_for_test(Parameters(save(
                     Some("bad.bfp"),
                     ExportOutput::Both,
                     ReturnPreview::None,
@@ -2711,7 +2797,7 @@ mod tests {
         // `return_preview=pixel` share identical 1024×1024 PNGs.
         create(&server, 128, 128).await;
         let max_canvas = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("max-128"),
                 ExportOutput::Pixel,
                 ReturnPreview::Pixel,
@@ -2738,7 +2824,7 @@ mod tests {
         create(&server, 4, 4).await;
         fs::write(dir.path().join("blocked-pattern.png"), b"keep").unwrap();
         let result = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("blocked"),
                 ExportOutput::Both,
                 ReturnPreview::None,
@@ -2754,7 +2840,7 @@ mod tests {
 
         let before = fs::read_dir(dir.path()).unwrap().count();
         let auto = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 None,
                 ExportOutput::Pixel,
                 ReturnPreview::None,
@@ -2766,7 +2852,7 @@ mod tests {
 
         fs::write(dir.path().join("blocked.png"), b"keep").unwrap();
         let existing = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("blocked"),
                 ExportOutput::Both,
                 ReturnPreview::None,
@@ -2790,7 +2876,7 @@ mod tests {
             .unwrap();
         assert_ok(&drawn);
         let saved = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("trio"),
                 ExportOutput::Bfp,
                 ReturnPreview::None,
@@ -2856,7 +2942,7 @@ mod tests {
         blank.background = Background::Empty;
         assert_ok(&server.create_canvas(Parameters(blank)).await.unwrap());
         let saved = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("blank"),
                 ExportOutput::Pixel,
                 ReturnPreview::None,
@@ -2870,7 +2956,7 @@ mod tests {
         white.background_color = Some("H2".into());
         assert_ok(&server.create_canvas(Parameters(white)).await.unwrap());
         let saved = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("white"),
                 ExportOutput::Pixel,
                 ReturnPreview::None,
@@ -2927,7 +3013,7 @@ mod tests {
         );
 
         let saved = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("log"),
                 ExportOutput::Bfp,
                 ReturnPreview::None,
@@ -2985,7 +3071,7 @@ mod tests {
                 "the session lock is held while a preview encodes"
             );
             server
-                .save_image(Parameters(save(
+                .save_image_for_test(Parameters(save(
                     Some("after"),
                     ExportOutput::Pixel,
                     ReturnPreview::None,
@@ -3018,7 +3104,7 @@ mod tests {
         assert_eq!(preview_img.get_pixel(0, 0).0, [0, 0, 0, 255]);
 
         let (_, drawn_again) = tokio::join!(
-            server.save_image(Parameters(save(
+            server.save_image_for_test(Parameters(save(
                 Some("pair"),
                 ExportOutput::Both,
                 ReturnPreview::None,
@@ -3047,7 +3133,7 @@ mod tests {
         ]));
         assert_ok(&server.create_canvas(Parameters(request)).await.unwrap());
         let saved = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("ctx"),
                 ExportOutput::Bfp,
                 ReturnPreview::None,
@@ -3102,7 +3188,7 @@ mod tests {
         let server = new_server(dir.path());
         create(&server, 2, 2).await;
         let saved = server
-            .save_image(Parameters(save(
+            .save_image_for_test(Parameters(save(
                 Some("trio"),
                 ExportOutput::Bfp,
                 ReturnPreview::All,
@@ -3112,5 +3198,126 @@ mod tests {
         assert_ok(&saved);
         assert!(images(&saved).is_empty(), "the data trio carries no PNG");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn save_image_dir_resolves_against_explicit_workspace_root_and_fallback() {
+        let base = tempfile::tempdir().unwrap();
+        let fallback_output = base.path().join("cwd").join("output");
+        let workspace = base.path().join("workspace");
+        let outside = base.path().join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+
+        // Default server (no `--output-dir`): uses MCP workspace root when provided.
+        let server = PixelDraw::with_default_output_dir(fallback_output.clone());
+        create(&server, 2, 2).await;
+
+        let default_ws = server
+            .save_image_with_root(
+                save(Some("ws-default"), ExportOutput::Pixel, ReturnPreview::None),
+                Some(&workspace),
+            )
+            .await
+            .unwrap();
+        assert_ok(&default_ws);
+        assert!(workspace.join("output").join("ws-default.png").exists());
+
+        let mut rel_req = save(Some("ws-rel"), ExportOutput::Pixel, ReturnPreview::None);
+        rel_req.dir = Some("beads/cats".into());
+        assert_ok(
+            &server
+                .save_image_with_root(rel_req, Some(&workspace))
+                .await
+                .unwrap(),
+        );
+        assert!(
+            workspace
+                .join("beads")
+                .join("cats")
+                .join("ws-rel.png")
+                .exists()
+        );
+
+        let mut root_dot = save(Some("ws-dot"), ExportOutput::Pixel, ReturnPreview::None);
+        root_dot.dir = Some(".".into());
+        assert_ok(
+            &server
+                .save_image_with_root(root_dot, Some(&workspace))
+                .await
+                .unwrap(),
+        );
+        assert!(workspace.join("ws-dot.png").exists());
+
+        let mut abs_req = save(Some("ws-abs"), ExportOutput::Pixel, ReturnPreview::None);
+        abs_req.dir = Some(outside.to_str().unwrap().to_string());
+        assert_ok(
+            &server
+                .save_image_with_root(abs_req, Some(&workspace))
+                .await
+                .unwrap(),
+        );
+        assert!(outside.join("ws-abs.png").exists());
+
+        // Without workspace root: falls back to `<cwd>/output` for default & relative dir.
+        assert_ok(
+            &server
+                .save_image_with_root(
+                    save(Some("fb-default"), ExportOutput::Pixel, ReturnPreview::None),
+                    None,
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(fallback_output.join("fb-default.png").exists());
+
+        let mut fb_rel = save(Some("fb-rel"), ExportOutput::Pixel, ReturnPreview::None);
+        fb_rel.dir = Some("sub".into());
+        assert_ok(&server.save_image_with_root(fb_rel, None).await.unwrap());
+        assert!(fallback_output.join("sub").join("fb-rel.png").exists());
+
+        // Explicit `--output-dir` takes precedence over workspace root, while absolute `dir` still works.
+        let explicit_dir = base.path().join("explicit");
+        let explicit_server = new_server(&explicit_dir);
+        create(&explicit_server, 2, 2).await;
+        assert_ok(
+            &explicit_server
+                .save_image_with_root(
+                    save(Some("exp"), ExportOutput::Pixel, ReturnPreview::None),
+                    Some(&workspace),
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(explicit_dir.join("exp.png").exists());
+        let mut exp_rel = save(Some("exp-sub"), ExportOutput::Pixel, ReturnPreview::None);
+        exp_rel.dir = Some("nested".into());
+        assert_ok(
+            &explicit_server
+                .save_image_with_root(exp_rel, Some(&workspace))
+                .await
+                .unwrap(),
+        );
+        assert!(explicit_dir.join("nested").join("exp-sub.png").exists());
+
+        // Blank `dir` and file-not-dir targets fail fast with tool errors.
+        let mut blank = save(Some("bad"), ExportOutput::Pixel, ReturnPreview::None);
+        blank.dir = Some("   ".into());
+        assert!(
+            assert_error(
+                &server
+                    .save_image_with_root(blank, Some(&workspace))
+                    .await
+                    .unwrap()
+            )
+            .contains("不能为空")
+        );
+        let file_blocker = base.path().join("blocker-file");
+        fs::write(&file_blocker, b"file").unwrap();
+        let mut blocked = save(Some("blocked"), ExportOutput::Pixel, ReturnPreview::None);
+        blocked.dir = Some(file_blocker.to_str().unwrap().to_string());
+        assert!(
+            assert_error(&server.save_image_with_root(blocked, None).await.unwrap())
+                .contains("不是目录")
+        );
     }
 }

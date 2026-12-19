@@ -799,6 +799,11 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SaveImageRequest {
+    /// 可选保存目录（相对路径或绝对路径），不存在时自动创建。省略时按「启动参数 --output-dir → 客户端工作空间根目录（MCP roots）下的 output → 当前工作目录下的 ./output」决定默认保存位置；传入相对路径时以「--output-dir → 客户端工作空间根目录 → ./output」为基准解析；传入绝对路径时直接保存到该目录。禁止空字符串或空白字符。
+    #[serde(default)]
+    #[schemars(length(min = 1))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) dir: Option<String>,
     /// 可选文件名，例如 `cat.bfp` 或 `cat.png`，不填则按时间戳自动命名。不覆盖已有文件；任一派生目标已存在则整次拒绝、不写任何文件。仅允许 ASCII 字母、数字、点、下划线和连字符；禁止路径、空名、尾点、空主干名（`.png`、`..png`）、以 `.` 或 `-` 开头的名字（`.hidden.png`、`-a.png`）、Windows 设备名。可省略扩展名，或带与所选 output 匹配的扩展名（如 `.bfp` / `.png`，大小写不敏感，不匹配即拒绝）；补全派生名后每个文件名最多 200 字节。自动命名重名时最多尝试 100 个数字后缀，`-k` 插在派生后缀之前（`<base>-1.bfp` / `<base>-1.png` + `<base>-1-pattern.png`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) filename: Option<String>,
@@ -1322,9 +1327,14 @@ mod tests {
     #[test]
     fn request_defaults_and_wire_enums() {
         let save: SaveImageRequest = serde_json::from_str("{}").unwrap();
+        assert!(save.dir.is_none());
         assert!(matches!(save.output, ExportOutput::Bfp));
         assert!(save.return_preview.is_none());
         assert!(save.show_brand);
+        let save_dir: SaveImageRequest = serde_json::from_str(r#"{"dir":"assets/beads"}"#).unwrap();
+        assert_eq!(save_dir.dir.as_deref(), Some("assets/beads"));
+        let save_null_dir: SaveImageRequest = serde_json::from_str(r#"{"dir":null}"#).unwrap();
+        assert!(save_null_dir.dir.is_none());
         let save_plain: SaveImageRequest = serde_json::from_str(r#"{"show_brand":false}"#).unwrap();
         assert!(!save_plain.show_brand);
         assert!(serde_json::from_str::<SaveImageRequest>(r#"{"show_brand":null}"#).is_err());
@@ -1657,6 +1667,14 @@ mod tests {
         assert_eq!(undo["properties"]["steps"]["minimum"], 1);
 
         let save = serde_json::to_value(schemars::schema_for!(SaveImageRequest)).unwrap();
+        assert_eq!(save["properties"]["dir"]["minLength"], 1);
+        let dir_desc = save["properties"]["dir"]["description"]
+            .as_str()
+            .expect("dir description");
+        assert!(
+            dir_desc.contains("--output-dir") && dir_desc.contains("roots"),
+            "{dir_desc}"
+        );
         assert_eq!(save["properties"]["output"]["default"], "bfp");
         assert_eq!(save["properties"]["output"]["$ref"], "#/$defs/ExportOutput");
         assert_eq!(

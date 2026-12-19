@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use rmcp::{ServiceExt, transport::stdio};
 use tracing_subscriber::EnvFilter;
 
+use crate::export::OutputDirConfig;
 use crate::server::PixelDraw;
 
 /// Usage text printed verbatim by `--help` / `-h`.
@@ -45,7 +46,7 @@ enum Action {
     Help,
     Version,
     Serve {
-        output_dir: PathBuf,
+        output_dir: OutputDirConfig,
     },
     /// 离线校验一份会话日志（可选交叉核对成品 `.bfp`）。
     VerifyLog {
@@ -165,9 +166,11 @@ fn resolve_action(
         Command::Version => Action::Version,
         Command::Serve {
             output_dir: Some(dir),
-        } => Action::Serve { output_dir: dir },
+        } => Action::Serve {
+            output_dir: OutputDirConfig::Explicit(dir),
+        },
         Command::Serve { output_dir: None } => Action::Serve {
-            output_dir: current_dir()?.join("output"),
+            output_dir: OutputDirConfig::Default(current_dir()?.join("output")),
         },
         // `verify-log` 是纯只读校验，不碰工作目录 —— 与 `--help` /
         // `--version` / 显式 `--output-dir` 同级，`current_dir` 一次都不调用。
@@ -200,7 +203,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             eprintln!("pixeldraw mcp ready");
 
-            let service = PixelDraw::new(output_dir).serve(stdio()).await?;
+            let service = PixelDraw::from_output_config(output_dir)
+                .serve(stdio())
+                .await?;
             service.waiting().await?;
         }
         // CLI 层只做文本输出与退出码，校验逻辑全在
@@ -272,7 +277,7 @@ mod tests {
             (
                 &["--output-dir", r"C:\explicit\output"],
                 Action::Serve {
-                    output_dir: explicit.clone(),
+                    output_dir: OutputDirConfig::Explicit(explicit.clone()),
                 },
             ),
             // `--help` after an explicit directory still short-circuits.
@@ -307,7 +312,7 @@ mod tests {
         assert_eq!(
             action,
             Action::Serve {
-                output_dir: PathBuf::from(r"C:\work").join("output"),
+                output_dir: OutputDirConfig::Default(PathBuf::from(r"C:\work").join("output")),
             }
         );
     }
