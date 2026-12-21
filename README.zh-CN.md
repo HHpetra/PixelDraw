@@ -365,7 +365,7 @@ save_image    {"filename":"cat","output":"all"}
 | `filename` | 否 | ASCII 安全文件名（见下述规则） | 按时间戳自动命名 | 仅接受文件名，禁止路径；省略时自动命名并支持最多 100 次 `-k` 重试。 |
 | `output` | 否 | `"bfp" \| "pixel" \| "pattern" \| "both" \| "all"` | `"bfp"` | 导出目标组合（见下表）。自 `0.3.0` 起默认为 `"bfp"`，导出图片须显式指定。 |
 | `return_preview` | 否 | `"pixel" \| "all" \| "none"` | `"pixel"` | 与 `output` 独立控制响应附带的 PNG：`"pixel"` 恒附带 1 张与落盘倍率一致的动态放大像素画（`8..=32×`，长边 `<= 1024px`，绝不回传拼豆图纸）；`"all"` 附带本次 `output` 落盘的全部 PNG（`bfp` 时 0 张）；`"none"` 不编码任何响应 PNG。 |
-| `show_brand` | 否 | `boolean` | `true` | 控制拼豆图纸（`pattern` / `both` / `all`）右上角是否显示小红书徽标与「豆图工坊」标识。**非用户明确指出取消，请保持默认 `true`**。 |
+| `show_brand` | 否 | `boolean` | `true` | 控制拼豆图纸（`pattern` / `both` / `all`）右上角是否显示「关注」徽标与「豆图工坊」标识。**非用户明确指出取消，请保持默认 `true`**。 |
 
 **`output` 五种导出模式对照（以 `filename: "cat"` 为例）：**
 
@@ -548,6 +548,5 @@ cargo test --locked
 - **第三方素材、字体、依赖与商标声明**请详见 [THIRD_PARTY.md](THIRD_PARTY.md)：
   - `mard-221` 色卡名称与 HEX 数值整理自 [beiyapd.com](https://beiyapd.com/zh-CN/bead-tools#mard)（仅记录数据来源，不主张上游色卡归属本仓库 MIT 许可）。
   - 拼豆图纸页眉中文点阵子集提取自 **Fusion Pixel Font 12px Proportional zh_hans**（SIL Open Font License 1.1，完整许可见 [assets/FUSION_PIXEL_OFL.txt](assets/FUSION_PIXEL_OFL.txt)）；ASCII 像素点阵表与双色徽标点阵为本项目原创（MIT）。
-  - 图纸默认徽标中的「小红书」名称与标识仍为第三方商标，不包含在本仓库 MIT 许可范围内。
   - Rust 依赖各自保留原有许可（精确版本见 `Cargo.lock`，其中 `zstd` / `zstd-sys` 使用 BSD 许可路径）。
   - 仓库仅收录 `docs/images/` 中的精选展示成品；本地参考照片、截图及 `output/` 其余内容不随仓库发布，亦不授予任何底层第三方参考素材的权利。

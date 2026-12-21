@@ -17,8 +17,8 @@ use crate::canvas::CanvasFrame;
 use crate::export::encode_rgb_png;
 use crate::palette::{Color, PalettePack};
 use crate::pixel_font::{
-    HEADER_FONT_H, PixelFace, RectBox, draw_ascii_centered, draw_header_text, draw_xhs_badge,
-    measure_header, xhs_badge_size,
+    HEADER_FONT_H, PixelFace, RectBox, brand_badge_size, draw_ascii_centered, draw_brand_badge,
+    draw_header_text, measure_header,
 };
 
 const PAGE_RGB: [u8; 3] = [0xFF, 0xFF, 0xFF];
@@ -45,7 +45,7 @@ fn major_line_width(cell: u32) -> u32 {
         MAJOR_LINE_W_COMPACT
     }
 }
-/// Hard cap for the exported sheet (both sides). Xiaohongshu auto-compresses
+/// Hard cap for the exported sheet (both sides). Social platforms auto-compress
 /// anything larger and small bead codes lose sharpness after downscale.
 const MAX_SHEET_SIDE: u32 = 2048;
 /// Upper bound on one bead cell edge in pixels when the sheet still fits inside
@@ -374,7 +374,7 @@ impl HeaderSpec {
 /// the brand logo/mark on narrow or tiny canvases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeaderMode {
-    /// Wide sheet: stats on the left, `[logo] 豆图工坊` on the right in one row
+    /// Wide sheet: stats on the left, `[关注] 豆图工坊` on the right in one row
     /// (or stats only on one row when `show_brand` is `false`).
     SingleRow,
     /// Medium sheet (with brand): row 1 brand mark, row 2 full stats line.
@@ -412,7 +412,7 @@ impl HeaderLayout {
         } else {
             (5u32, 14u32, 5u32, 4u32)
         };
-        let (logo_w, logo_h) = xhs_badge_size(scale);
+        let (logo_w, logo_h) = brand_badge_size(scale);
         let text_row_h = HEADER_FONT_H * scale;
         (
             logo_w, logo_h, brand_gap, inline_gap, row_gap, stats_gap, text_row_h,
@@ -1283,7 +1283,7 @@ fn draw_header(image: &mut RgbImage, header: &HeaderLayout, pad: u32, content_w:
     let (brand_box, stats_boxes) = header.element_boxes(pad, content_w);
     if let Some(brand_box) = brand_box {
         let logo_y = brand_box.y + brand_box.h.saturating_sub(header.logo_h) / 2;
-        let drawn_logo_w = draw_xhs_badge(image, brand_box.x, logo_y, header.scale);
+        let drawn_logo_w = draw_brand_badge(image, brand_box.x, logo_y, header.scale);
         debug_assert_eq!(drawn_logo_w, header.logo_w);
         let brand_text_y = brand_box.y + brand_box.h.saturating_sub(header.text_row_h) / 2;
         draw_header_text(
@@ -1774,12 +1774,12 @@ mod tests {
     }
 
     #[test]
-    fn sheet_stays_within_xhs_cap_and_codes_fit_cells() {
+    fn sheet_stays_within_size_cap_and_codes_fit_cells() {
         let extents = mard_extents();
         assert!(fit_code_layout("A12", 20, &extents).is_some());
         assert_eq!(fit_code_layout("A12", 2, &extents), None);
 
-        // Typical XHS grid: 104×104 with a legend.
+        // Typical large pegboard grid: 104×104 with a legend.
         let mut c = Canvas::new(104, 104, palette::mard_221()).unwrap();
         c.paint_line(0, 0, 103, 0, "F5", BrushSize::One).unwrap();
         let im = decode(&c);
@@ -2309,9 +2309,9 @@ mod tests {
     }
 
     #[test]
-    fn encoded_sheets_use_lossless_indexed_png_and_binary_xhs_badge() {
+    fn encoded_sheets_use_lossless_indexed_png_and_binary_brand_badge() {
         // Low-color sheet: 6 fixed sheet colors (white, blue index, ink brown,
-        // black frame & 5-bead line, red 10-bead line, XHS red) + 3 bead colors
+        // black frame & 5-bead line, red 10-bead line, brand badge red) + 3 bead colors
         // = 9 <= 16 -> 4-bit PNG-4.
         let mut small = Canvas::new_empty(16, 16, palette::mard_221()).unwrap();
         small
@@ -2339,7 +2339,7 @@ mod tests {
         let small_png = encode_png(&small.frame(), true).unwrap();
         assert_eq!((small_png[24], small_png[25]), (4, 3), "expected PNG-4");
 
-        // Header badge uses strictly XHS_RED_RGB and pure white (no AA fringe).
+        // Header badge uses strictly BRAND_BADGE_RGB and pure white (no AA fringe).
         let plan = sheet_plan(&small);
         let (brand_box, _) = plan
             .layout
@@ -2353,10 +2353,10 @@ mod tests {
             for x in brand_box.x..brand_box.x + plan.layout.header.logo_w {
                 let p = im.get_pixel(x, y).0;
                 assert!(
-                    p == pixel_font::XHS_RED_RGB || p == PAGE_RGB,
-                    "anti-aliased fringe pixel {p:?} inside XHS badge at ({x}, {y})"
+                    p == pixel_font::BRAND_BADGE_RGB || p == PAGE_RGB,
+                    "anti-aliased fringe pixel {p:?} inside brand badge at ({x}, {y})"
                 );
-                if p == pixel_font::XHS_RED_RGB {
+                if p == pixel_font::BRAND_BADGE_RGB {
                     red_count += 1;
                 } else {
                     white_inside += 1;
@@ -2409,8 +2409,8 @@ mod tests {
                     let p = im.get_pixel(x, y).0;
                     assert_ne!(
                         p,
-                        pixel_font::XHS_RED_RGB,
-                        "{w}x{h}: found XHS badge red at ({x}, {y}) with show_brand=false"
+                        pixel_font::BRAND_BADGE_RGB,
+                        "{w}x{h}: found brand badge red at ({x}, {y}) with show_brand=false"
                     );
                     if p == INK_RGB {
                         has_ink = true;

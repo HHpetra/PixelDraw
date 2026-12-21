@@ -819,7 +819,7 @@ pub(crate) struct SaveImageRequest {
     )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) return_preview: Option<ReturnPreview>,
-    /// 是否在拼豆图纸右上角显示品牌标识（小红书徽标与「豆图工坊」），默认 true（仅影响含拼豆图纸的 pattern / both / all 导出）。如果不是用户明确指出来，请不要取消右上角的标识（不要设为 false）。
+    /// 是否在拼豆图纸右上角显示品牌标识（「关注」徽标与「豆图工坊」），默认 true（仅影响含拼豆图纸的 pattern / both / all 导出）。如果不是用户明确指出来，请不要取消右上角的标识（不要设为 false）。
     #[serde(default = "default_true")]
     #[schemars(extend("default" = true))]
     pub(crate) show_brand: bool,

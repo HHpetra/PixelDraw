@@ -365,7 +365,7 @@ Exports a single snapshot of the current canvas into the resolved save directory
 | `filename` | No | ASCII safe filename (rules below) | timestamp auto-name | Filename only, never a path; omitting auto-names with up to 100 `-k` collision retries. |
 | `output` | No | `"bfp" \| "pixel" \| "pattern" \| "both" \| "all"` | `"bfp"` | Export target set (see table below). Defaults to `"bfp"` since `0.3.0`; specify explicitly for PNG exports. |
 | `return_preview` | No | `"pixel" \| "all" \| "none"` | `"pixel"` | Independent of `output`: `"pixel"` always attaches 1 dynamically upscaled pixel-art PNG matching disk scale (`8..=32×`, long side `<= 1024px`, never returning the pattern sheet); `"all"` attaches every PNG written by `output` (0 for `bfp`); `"none"` returns paths and stats only without encoding response PNGs. |
-| `show_brand` | No | `boolean` | `true` | Toggles the top-right Xiaohongshu badge and `豆图工坊` mark on pattern sheets (`pattern` / `both` / `all`). **Keep `true` unless the user explicitly asks to remove it.** |
+| `show_brand` | No | `boolean` | `true` | Toggles the top-right `关注` badge and `豆图工坊` mark on pattern sheets (`pattern` / `both` / `all`). **Keep `true` unless the user explicitly asks to remove it.** |
 
 **`output` modes (using `filename: "cat"`):**
 
@@ -548,6 +548,5 @@ cargo test --locked
 - **Third-party data, fonts, dependencies & trademarks** are documented in [THIRD_PARTY.md](THIRD_PARTY.md):
   - `mard-221` color names and HEX values are sourced from [beiyapd.com](https://beiyapd.com/zh-CN/bead-tools#mard) (provenance only; not a claim that upstream charts or names fall under this repository's MIT license).
   - The 12 px CJK header glyph subset on pattern sheets is extracted from **Fusion Pixel Font 12px Proportional zh_hans** under **SIL Open Font License 1.1** (full text in [assets/FUSION_PIXEL_OFL.txt](assets/FUSION_PIXEL_OFL.txt)); ASCII bitmap tables and the 2-color header badge are original to PixelDraw (MIT).
-  - The "小红书" name and mark appearing in the default pattern badge remain a third-party trademark outside this repository's MIT license.
   - Rust dependencies retain their own licenses (exact versions in `Cargo.lock`; `zstd` / `zstd-sys` use the BSD-licensed path).
   - Only the selected showcase images in `docs/images/` are included in the repository; local reference photos, screenshots, and the rest of `output/` remain excluded, and inclusion grants no rights to any underlying third-party reference material.
