@@ -175,8 +175,8 @@ PixelDraw 是纯本地 **stdio MCP 服务端**（无网络监听端口、无数�
 
 ```sh
 # Linux / macOS（以 Apple Silicon 安装包为例，按实际版本与目录替换）
-tar -xzf pixeldraw-v0.3.2-aarch64-apple-darwin.tar.gz
-./pixeldraw-v0.3.2-aarch64-apple-darwin/pixeldraw --version
+tar -xzf pixeldraw-v0.4.0-aarch64-apple-darwin.tar.gz
+./pixeldraw-v0.4.0-aarch64-apple-darwin/pixeldraw --version
 ```
 
 ### 4.2 方式二：从源码编译安装

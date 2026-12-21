@@ -175,8 +175,8 @@ PixelDraw is a pure local **stdio MCP server** (no network listener, no database
 
 ```sh
 # Linux / macOS (example using the Apple Silicon archive; substitute version & folder)
-tar -xzf pixeldraw-v0.3.2-aarch64-apple-darwin.tar.gz
-./pixeldraw-v0.3.2-aarch64-apple-darwin/pixeldraw --version
+tar -xzf pixeldraw-v0.4.0-aarch64-apple-darwin.tar.gz
+./pixeldraw-v0.4.0-aarch64-apple-darwin/pixeldraw --version
 ```
 
 ### 4.2 Option B: Build from source

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0 — 2026-12-21
+
+- **Breaking — `save_image.dir` is now required**: changes `SaveImageRequest.dir` from optional to required (`"required": ["dir"]`, `type: "string"`, `minLength: 1`) so omitting `dir` or passing `null` is rejected up front instead of silently writing to a fallback folder. Absolute paths write directly to that directory without querying `roots/list`; relative paths resolve against `--output-dir` → MCP workspace root (`roots`) → `./output`. Moves explicit-directory and anti-duplicate-export rules to the front of `save_image`'s tool description, `ServerInfo.instructions`, schema descriptions, `AGENTS.md`, and bilingual READMEs.
+- **Cross-platform `[关注]` follow pill badge on pattern sheets**: replaces the top-right `[小红书]` header pill badge with an original built-in 2-color (`#FF2442` / `#FFFFFF`) 11×11 1-bit pixel-font `[关注]` badge (`32×15` native, `64×30` at `2×`) beside `豆图工坊` for multi-platform publishing, renames badge helpers to `BRAND_BADGE_RGB` / `brand_badge_size` / `draw_brand_badge`, and removes the third-party Xiaohongshu trademark notice from `THIRD_PARTY.md` and READMEs.
+
 ## 0.3.2 — 2026-12-19
 
 - **Optional `save_image.dir` parameter with MCP `roots` workspace resolution**: adds an optional non-empty `dir` parameter (relative or absolute path, auto-creating missing directories) on `save_image` while keeping `filename` strictly filename-only. Omitting `dir` resolves `--output-dir` → `<workspace_root>/output` (via MCP `roots/list` when `--output-dir` was omitted and the client advertises `capabilities.roots`) → `./output`; relative `dir` resolves against `--output-dir` → `<workspace_root>` → `./output` with lexical normalization; absolute `dir` writes directly without querying `roots/list`. Rejects blank strings, NUL bytes, malformed Windows rooted forms (`C:rel`, drive-less `/path`), and existing non-directory targets up front before encoding.
