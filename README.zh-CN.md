@@ -199,7 +199,7 @@ pixeldraw --help
 
 | 命令行形式 | 说明 |
 | --- | --- |
-| `pixeldraw [--output-dir PATH]` | 启动 stdio MCP 服务。`--output-dir` 指定默认导出目录（同时作为 `save_image.dir` 相对路径的基准）；未传时优先使用 MCP 客户端声明的工作空间根目录下的 `<root>/output`，客户端未提供 `roots` 时降级为服务**当前工作目录**下的 `./output`（而非源码或二进制所在目录）。重复传入 `--output-dir` 时后者覆盖前者；空路径或未知参数将报错退出。 |
+| `pixeldraw [--output-dir PATH]` | 启动 stdio MCP 服务。`--output-dir` 指定 `save_image.dir` 相对路径的最高优先级基准目录；未传时相对路径优先按 MCP 客户端声明的工作空间根目录（`roots`）解析，客户端未提供 `roots` 时降级为服务**当前工作目录**下的 `./output`（而非源码或二进制所在目录）。重复传入 `--output-dir` 时后者覆盖前者；空路径或未知参数将报错退出。 |
 | `pixeldraw -h` / `--help` | 打印用法说明并退出，不访问工作目录。 |
 | `pixeldraw -V` / `--version` | 打印 `pixeldraw <version>` 并退出，不访问工作目录。 |
 | `pixeldraw verify-log <log-path> [--bfp <bfp-path>]` | 离线只读校验子命令（不是 MCP 工具），重放会话作画日志并可选交叉核对 `.bfp` 成品，不访问工作目录。详情见 [第 8.3 节](#ai-verify)。 |
@@ -275,7 +275,7 @@ draw_batch    {"ops":[
   {"type":"circle","x":2,"y":2,"diameter":12,"color":"C4","fill":true},
   {"type":"rect","x0":2,"y0":2,"x1":13,"y1":13,"color":"A4","fill":false,"brush":2}
 ]}
-save_image    {"filename":"first-icon.png","output":"pixel"}
+save_image    {"dir":"output","filename":"first-icon.png","output":"pixel"}
 ```
 
 **空格与白豆（`H2`）严格区分示例：**
@@ -286,7 +286,7 @@ draw_batch    {"ops":[
   {"type":"pixels","pixels":"0 0 H2 1 0 H7 2 0 F5"},
   {"type":"pixels","pixels":"2 0 -"}
 ]}
-save_image    {"filename":"cat","output":"all"}
+save_image    {"dir":"output","filename":"cat","output":"all"}
 ```
 
 上例最终保留 `H2` 与 `H7` 共 2 颗豆（`(2, 0)` 被 `-` 清为空格，空格不标号、不计豆数；`H2` 始终是真实白色豆，不会自动当作背景去除）。
@@ -361,7 +361,7 @@ save_image    {"filename":"cat","output":"all"}
 
 | 参数 | 必填 | 类型与取值约束 | 默认值 | 说明 |
 | --- | :---: | --- | --- | --- |
-| `dir` | 否 | 非空相对路径或绝对路径 | `--output-dir` → `<root>/output` → `./output` | 可选保存目录（不存在时自动创建）。传入相对路径时以 `--output-dir` → MCP 工作空间根目录（`roots`） → `./output` 为基准解析；传入绝对路径时直接保存到该目录。 |
+| `dir` | 是 | 非空相对路径或绝对路径 | — | **必填**目标保存目录（不存在时自动创建）。首次调用必须直接传入最终目标目录，禁止先存他处再二次导出或复制造成重复落盘。传入相对路径时以 `--output-dir` → MCP 工作空间根目录（`roots`）→ `./output` 为基准解析；传入绝对路径时直接保存到该目录。 |
 | `filename` | 否 | ASCII 安全文件名（见下述规则） | 按时间戳自动命名 | 仅接受文件名，禁止路径；省略时自动命名并支持最多 100 次 `-k` 重试。 |
 | `output` | 否 | `"bfp" \| "pixel" \| "pattern" \| "both" \| "all"` | `"bfp"` | 导出目标组合（见下表）。自 `0.3.0` 起默认为 `"bfp"`，导出图片须显式指定。 |
 | `return_preview` | 否 | `"pixel" \| "all" \| "none"` | `"pixel"` | 与 `output` 独立控制响应附带的 PNG：`"pixel"` 恒附带 1 张与落盘倍率一致的动态放大像素画（`8..=32×`，长边 `<= 1024px`，绝不回传拼豆图纸）；`"all"` 附带本次 `output` 落盘的全部 PNG（`bfp` 时 0 张）；`"none"` 不编码任何响应 PNG。 |

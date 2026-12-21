@@ -243,7 +243,7 @@ fn cli_help_version_unknown_argument_and_output_dir() {
         &mut process,
         3,
         "save_image",
-        json!({"filename": "cli.png", "output": "pixel", "return_preview": "none"}),
+        json!({"dir": ".", "filename": "cli.png", "output": "pixel", "return_preview": "none"}),
     );
     assert!(!is_error(&saved), "{}", tool_text(&saved));
     assert!(output.path().join("cli.png").exists());
@@ -334,8 +334,21 @@ fn tools_list_publishes_the_six_tool_surface_and_strict_schemas() {
     assert_eq!(ops["minItems"], 1);
     assert_eq!(ops["maxItems"], 1024);
     let save = by_name("save_image");
+    assert_eq!(save["inputSchema"]["required"], json!(["dir"]), "{save}");
+    assert_eq!(
+        save["inputSchema"]["properties"]["dir"]["type"], "string",
+        "{}",
+        save["inputSchema"]["properties"]["dir"]
+    );
     assert_eq!(
         save["inputSchema"]["properties"]["dir"]["minLength"], 1,
+        "{}",
+        save["inputSchema"]["properties"]["dir"]
+    );
+    assert!(
+        save["inputSchema"]["properties"]["dir"]["description"]
+            .as_str()
+            .is_some_and(|desc| desc.contains("重复")),
         "{}",
         save["inputSchema"]["properties"]["dir"]
     );
@@ -407,6 +420,15 @@ fn unknown_fields_and_retired_diamond_parameters_are_rejected() {
         );
         assert!(is_error(&result), "{result}");
     }
+
+    for bad_save in [
+        json!({"filename": "missing-dir.png", "output": "pixel", "return_preview": "none"}),
+        json!({"dir": null, "filename": "null-dir.png", "output": "pixel", "return_preview": "none"}),
+    ] {
+        let result = call(&mut process, 5, "save_image", bad_save);
+        assert!(is_error(&result), "{result}");
+    }
+    assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -563,7 +585,7 @@ fn create_canvas_previews_defaults_and_atomic_ops() {
         &mut process,
         7,
         "save_image",
-        json!({"filename": "kept.png", "output": "pixel", "return_preview": "none"}),
+        json!({"dir": ".", "filename": "kept.png", "output": "pixel", "return_preview": "none"}),
     );
     assert!(tool_text(&saved).contains("2x2"), "{}", tool_text(&saved));
 }
@@ -808,7 +830,7 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
         &mut process,
         3,
         "save_image",
-        json!({"filename": "pixel", "output": "pixel", "return_preview": "all"}),
+        json!({"dir": ".", "filename": "pixel", "output": "pixel", "return_preview": "all"}),
     );
     assert!(tool_text(&pixel).contains("output=pixel"));
     let pixel_pngs = tool_pngs(&pixel);
@@ -835,7 +857,7 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
         &mut process,
         9,
         "save_image",
-        json!({"filename": "pixel-default", "output": "pixel"}),
+        json!({"dir": ".", "filename": "pixel-default", "output": "pixel"}),
     );
     let pixel_default_disk =
         std::fs::read(output.path().join("pixel-default.png")).expect("pixel-default.png");
@@ -860,7 +882,7 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
         &mut process,
         4,
         "save_image",
-        json!({"filename": "chart", "output": "pattern", "return_preview": "all"}),
+        json!({"dir": ".", "filename": "chart", "output": "pattern", "return_preview": "all"}),
     );
     assert_eq!(tool_pngs(&pattern).len(), 1);
     let branded_chart = image::load_from_memory(
@@ -878,6 +900,7 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
         10,
         "save_image",
         json!({
+            "dir": ".",
             "filename": "chart-plain",
             "output": "pattern",
             "return_preview": "none",
@@ -899,7 +922,7 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
         &mut process,
         5,
         "save_image",
-        json!({"filename": "pair.PNG", "output": "both", "return_preview": "all"}),
+        json!({"dir": ".", "filename": "pair.PNG", "output": "both", "return_preview": "all"}),
     );
     assert_eq!(tool_pngs(&both).len(), 2);
     assert!(output.path().join("pair.PNG").exists());
@@ -909,7 +932,7 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
         &mut process,
         6,
         "save_image",
-        json!({"filename": "all", "output": "all", "return_preview": "all"}),
+        json!({"dir": ".", "filename": "all", "output": "all", "return_preview": "all"}),
     );
     assert_eq!(tool_pngs(&all).len(), 2);
     for name in [
@@ -926,7 +949,7 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
         &mut process,
         7,
         "save_image",
-        json!({"filename": "text", "output": "pixel", "return_preview": "none"}),
+        json!({"dir": ".", "filename": "text", "output": "pixel", "return_preview": "none"}),
     );
     assert!(tool_pngs(&none).is_empty());
 
@@ -935,7 +958,7 @@ fn save_image_writes_all_five_outputs_with_independent_previews() {
         &mut process,
         8,
         "save_image",
-        json!({"filename": "trio", "return_preview": "pixel"}),
+        json!({"dir": ".", "filename": "trio", "return_preview": "pixel"}),
     );
     let text = tool_text(&trio);
     assert!(text.contains("output=bfp"), "{text}");
@@ -975,7 +998,7 @@ fn save_image_enforces_names_collisions_and_extension_matching() {
             &mut process,
             3,
             "save_image",
-            json!({"filename": bad, "output": "pixel", "return_preview": "none"}),
+            json!({"dir": ".", "filename": bad, "output": "pixel", "return_preview": "none"}),
         );
         assert!(is_error(&result), "{bad:?}");
     }
@@ -983,7 +1006,7 @@ fn save_image_enforces_names_collisions_and_extension_matching() {
         &mut process,
         4,
         "save_image",
-        json!({"filename": "cat.bfp", "output": "both", "return_preview": "none"}),
+        json!({"dir": ".", "filename": "cat.bfp", "output": "both", "return_preview": "none"}),
     );
     assert!(is_error(&mismatch));
     let message = tool_text(&mismatch);
@@ -998,7 +1021,7 @@ fn save_image_enforces_names_collisions_and_extension_matching() {
         &mut process,
         5,
         "save_image",
-        json!({"filename": "blocked", "output": "both", "return_preview": "none"}),
+        json!({"dir": ".", "filename": "blocked", "output": "both", "return_preview": "none"}),
     );
     assert!(is_error(&blocked));
     assert!(!output.path().join("blocked.png").exists());
@@ -1012,7 +1035,7 @@ fn save_image_enforces_names_collisions_and_extension_matching() {
         &mut process,
         6,
         "save_image",
-        json!({"output": "pixel", "return_preview": "none"}),
+        json!({"dir": ".", "output": "pixel", "return_preview": "none"}),
     );
     assert!(!is_error(&auto), "{}", tool_text(&auto));
     assert_eq!(
@@ -1037,7 +1060,7 @@ fn space_and_h2_beads_are_counted_separately() {
         &mut process,
         3,
         "save_image",
-        json!({"filename": "blank", "output": "pixel", "return_preview": "none"}),
+        json!({"dir": ".", "filename": "blank", "output": "pixel", "return_preview": "none"}),
     );
     assert!(
         tool_text(&saved).contains("已用颜色 0 种、豆子共 0 颗"),
@@ -1065,7 +1088,7 @@ fn space_and_h2_beads_are_counted_separately() {
         &mut process,
         6,
         "save_image",
-        json!({"filename": "white", "output": "pixel", "return_preview": "none"}),
+        json!({"dir": ".", "filename": "white", "output": "pixel", "return_preview": "none"}),
     );
     assert!(
         tool_text(&saved).contains("已用颜色 1 种、豆子共 4 颗"),
@@ -1076,7 +1099,12 @@ fn space_and_h2_beads_are_counted_separately() {
     let uncreated = output.path().join("unused");
     let _ = uncreated;
     let mut fresh = start(&uncreated);
-    let missing = call(&mut fresh, 2, "save_image", json!({"output": "pixel"}));
+    let missing = call(
+        &mut fresh,
+        2,
+        "save_image",
+        json!({"dir": ".", "output": "pixel"}),
+    );
     assert!(is_error(&missing));
     assert!(tool_text(&missing).contains("尚未创建图纸"));
 }
@@ -1110,7 +1138,7 @@ fn verify_log_cli_replays_plain_and_zstd_and_fails_on_tampering() {
         &mut process,
         5,
         "save_image",
-        json!({"filename": "session", "output": "bfp", "return_preview": "none"}),
+        json!({"dir": ".", "filename": "session", "output": "bfp", "return_preview": "none"}),
     );
     assert!(!is_error(&saved), "{}", tool_text(&saved));
     drop(process);
@@ -1274,9 +1302,9 @@ fn start_custom(cwd: &Path, args: &[&std::ffi::OsStr], advertise_roots: bool) ->
 fn save_image_dir_uses_mcp_roots_explicit_output_dir_and_fallback() {
     let outside = tempfile::tempdir().expect("outside");
 
-    // 1. No `--output-dir` + client advertises `roots`: default goes to `<root>/output`,
-    //    relative `dir` resolves against `<root>`, absolute `dir` skips `roots/list`,
-    //    and updated roots take effect live on the next save.
+    // 1. No `--output-dir` + client advertises `roots`: relative `dir` resolves
+    //    against `<root>`, absolute `dir` skips `roots/list`, and updated roots
+    //    take effect live on the next save.
     let cwd = tempfile::tempdir().expect("cwd");
     let ws1 = tempfile::tempdir().expect("ws1");
     let ws2 = tempfile::tempdir().expect("ws2");
@@ -1297,12 +1325,12 @@ fn save_image_dir_uses_mcp_roots_explicit_output_dir_and_fallback() {
         "tools/call",
         json!({
             "name": "save_image",
-            "arguments": {"filename": "from-root.png", "output": "pixel", "return_preview": "none"}
+            "arguments": {"dir": "output", "filename": "from-root.png", "output": "pixel", "return_preview": "none"}
         }),
         &["https://ignored.example/root".into(), ws1_uri.clone()],
     );
     assert!(!is_error(&saved_default), "{}", tool_text(&saved_default));
-    assert_eq!(queries, 1, "default save queries roots/list once");
+    assert_eq!(queries, 1, "relative save queries roots/list once");
     assert!(ws1.path().join("output").join("from-root.png").exists());
     assert!(!cwd.path().join("output").exists());
 
@@ -1357,7 +1385,7 @@ fn save_image_dir_uses_mcp_roots_explicit_output_dir_and_fallback() {
         "tools/call",
         json!({
             "name": "save_image",
-            "arguments": {"filename": "fallback-empty.png", "output": "pixel", "return_preview": "none"}
+            "arguments": {"dir": ".", "filename": "fallback-empty.png", "output": "pixel", "return_preview": "none"}
         }),
         &[],
     );
@@ -1374,7 +1402,7 @@ fn save_image_dir_uses_mcp_roots_explicit_output_dir_and_fallback() {
             .exists()
     );
 
-    // 2. No `--output-dir` + client does NOT advertise `roots`: falls back to `./output`.
+    // 2. No `--output-dir` + client does NOT advertise `roots`: relative dir falls back to `./output`.
     let cwd2 = tempfile::tempdir().expect("cwd2");
     let mut proc_no_roots = start_custom(cwd2.path(), &[], false);
     assert!(!is_error(&call(
@@ -1387,7 +1415,7 @@ fn save_image_dir_uses_mcp_roots_explicit_output_dir_and_fallback() {
         &mut proc_no_roots,
         3,
         "save_image",
-        json!({"filename": "plain.png", "output": "pixel", "return_preview": "none"}),
+        json!({"dir": ".", "filename": "plain.png", "output": "pixel", "return_preview": "none"}),
     );
     assert!(!is_error(&saved_fb), "{}", tool_text(&saved_fb));
     assert!(cwd2.path().join("output").join("plain.png").exists());

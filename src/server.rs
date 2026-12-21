@@ -544,7 +544,7 @@ impl PixelDraw {
     }
 
     #[tool(
-        description = "导出当前快照：output 为 bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（按尺寸动态最近邻放大的像素画 PNG：目标长边 ≤ 1024px，整数倍 8..=32×）、pattern（四边序号、逐格 MARD 色号、居中 5/10 格计数线——每 5 格黑色 2px 线、每 10 格红色加粗线（4px，紧凑小格自动回退 2px）、外框黑色 2px 线，52 格板每侧留 1 格、104 格板每侧留 2 格/轴向共留 4 格——与色号数量图例的拼豆图纸）、both（放大像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份、共享主干名）。默认出图均使用放大倍率的像素图，如果不是用户明确要求，请不要自行生成或输出 1× 像素原图。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，任一目标已存在则整次拒绝、不写任何文件；多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 dir 指定保存目录（相对路径或绝对路径，目录不存在时自动创建）：省略时按「--output-dir → 客户端工作空间根目录（MCP roots）下的 output → ./output」决定默认保存位置；相对路径以「--output-dir → 客户端工作空间根目录 → ./output」为基准解析；绝对路径直接保存到该目录。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径、空名、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名，可省略扩展名或带与 output 匹配的扩展名（如 .bfp / .png，大小写不敏感，不匹配即拒绝），补全后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（-k 插在派生后缀之前，如 <base>-1.bfp / <base>-1-pattern.png）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张与落盘倍率一致的动态放大像素画 PNG（目标长边 ≤ 1024px，整数倍 8..=32×，不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。可选 show_brand（布尔，默认 true）控制是否在拼豆图纸右上角显示「关注」徽标与「豆图工坊」标识（仅影响 pattern / both / all）；如果不是用户明确指出来，请不要取消右上角的标识（不要设为 false）。含 .bfp 导出时成功文本附 canvas_sha256、bfp_sha256、log_sha256。保存失败返回工具错误。",
+        description = "导出当前快照到指定唯一目录：必须传入 dir 指定保存目录（绝对路径直接保存到该目录，相对路径以「--output-dir → 客户端工作空间根目录（MCP roots）→ ./output」为基准解析，目录不存在会自动创建，禁止空字符串或纯空白）；若用户指定了保存路径或目标文件夹，首次调用必须直接传入最终 dir，严禁先存到其他目录再重复调用 save_image 或手工复制造成两处重复落盘；需要多种产物时请单次传 output=\"both\" 或 \"all\"，不要分多次导出。output 为 bfp（默认，写出 <stem>.bfp + <stem>.bflog.jsonl.zst + <stem>.manifest.json 三件套）、pixel（按尺寸动态最近邻放大的像素画 PNG：目标长边 ≤ 1024px，整数倍 8..=32×）、pattern（四边序号、逐格 MARD 色号、居中 5/10 格计数线——每 5 格黑色 2px 线、每 10 格红色加粗线（4px，紧凑小格自动回退 2px）、外框黑色 2px 线，52 格板每侧留 1 格、104 格板每侧留 2 格/轴向共留 4 格——与色号数量图例的拼豆图纸）、both（放大像素画 + 图纸，图纸文件名在扩展名前加 -pattern）或 all（三件套 + 两张 PNG 共五份、共享主干名）。默认出图均使用放大倍率的像素图，如果不是用户明确要求，请不要自行生成或输出 1× 像素原图。空格留白不计数，H2 是白豆。每个文件原子保存且不覆盖已有文件，任一目标已存在则整次拒绝、不写任何文件；多文件并非事务、中途失败会列出已保存文件；未创建图纸时不可调用。可选 filename 仅允许 ASCII 字母、数字、点、下划线和连字符，禁止路径、空名、尾点、空主干名、以 . 或 - 开头的名字及 Windows 设备名，可省略扩展名或带与 output 匹配的扩展名（如 .bfp / .png，大小写不敏感，不匹配即拒绝），补全后最多 200 字节；省略则按时间戳命名，重名最多尝试 100 个数字后缀（-k 插在派生后缀之前，如 <base>-1.bfp / <base>-1-pattern.png）。可选 return_preview 控制回传预览：pixel（默认）只附带 1 张与落盘倍率一致的动态放大像素画 PNG（目标长边 ≤ 1024px，整数倍 8..=32×，不回传拼豆图纸）、none 只返回保存路径与统计文本（不附带任何 PNG）、all 附带本次 output 导出的全部 PNG。可选 show_brand（布尔，默认 true）控制是否在拼豆图纸右上角显示「关注」徽标与「豆图工坊」标识（仅影响 pattern / both / all）；如果不是用户明确指出来，请不要取消右上角的标识（不要设为 false）。含 .bfp 导出时成功文本附 canvas_sha256、bfp_sha256、log_sha256。保存失败返回工具错误。",
         annotations(
             title = "导出图纸与数据包",
             read_only_hint = false,
@@ -559,14 +559,11 @@ impl PixelDraw {
         Parameters(request): Parameters<SaveImageRequest>,
     ) -> Result<CallToolResult, McpError> {
         // Only query MCP `roots/list` when `--output-dir` was omitted, a canvas
-        // exists, and `dir` is neither invalid nor already absolute.
+        // exists, and `dir` is a valid relative path (not invalid or absolute).
         let has_session = self.lock_session().is_some();
         let needs_root = has_session
             && self.output_dir.consults_workspace_roots()
-            && !request
-                .dir
-                .as_deref()
-                .is_some_and(|raw| validate_dir_arg(raw).unwrap_or(true));
+            && !validate_dir_arg(&request.dir).unwrap_or(true);
         let workspace_root = if needs_root {
             query_primary_workspace_root(&peer).await
         } else {
@@ -608,8 +605,7 @@ impl PixelDraw {
             )
         };
 
-        let target_dir = match resolve_export_dir(&self.output_dir, workspace_root, dir.as_deref())
-        {
+        let target_dir = match resolve_export_dir(&self.output_dir, workspace_root, &dir) {
             Ok(dir) => dir,
             Err(err) => return tool_error(err),
         };
@@ -741,7 +737,7 @@ impl ServerHandler for PixelDraw {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "PixelDraw：用强约束像素指令绘图，不要直接文生图，共 6 个工具：create_canvas 建图、draw_batch 批量绘制、undo 撤回、save_image 导出、match_colors 选色、list_colors 列色。推荐单轮工作流：match_colors / list_colors 定精简色盘 → create_canvas（可带首轮 ops 与 sprites 模板）铺底与主体 → draw_batch 补色块与细节（按需 preview: \"grid\" 自查坐标）→ save_image 导出。多笔合并进一次 draw_batch 提交（原子、顺序执行、只回最终结果），禁止并行调用多个绘制工具；画错用 undo({steps?}) 撤回：最多 16 步、撤回后无法再恢复，create_canvas 清空历史。导出像素图默认使用动态放大倍率（8..=32×，长边 ≤ 1024px），如果不是用户明确要求，请不要输出像素原图；拼豆图纸默认保留右上角标识，如果不是用户明确指出来，请不要传 show_brand: false 取消。拼豆风格：用干净的扁平色块（flat shading），克制总色数，避免抖动和无意义的零散单颗豆子；精细局部优先 grid/sprite，大块面优先 polygon/rounded_rect/curve(fill)（自动闭合填充），对称结构用 symmetry/mirror，外缘用 outline 自动包边。ops 用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry。grid 是字符点阵（legend 映色），与 preview 的 grid 网格预览互不相干；symmetry 的 axis 取 x/y/both（both 为四向对称）、center_x/center_y 为 0.5 的整数倍中轴、嵌套不超过 2 层。颜色只用当前锁定色卡包的中文名或 MARD 色号，非法即整批拒绝；契约细节见各工具描述与 Schema。",
+                "PixelDraw：用强约束像素指令绘图，不要直接文生图，共 6 个工具：create_canvas 建图、draw_batch 批量绘制、undo 撤回、save_image 导出、match_colors 选色、list_colors 列色。推荐单轮工作流：match_colors / list_colors 定精简色盘 → create_canvas（可带首轮 ops 与 sprites 模板）铺底与主体 → draw_batch 补色块与细节（按需 preview: \"grid\" 自查坐标）→ save_image 导出。多笔合并进一次 draw_batch 提交（原子、顺序执行、只回最终结果），禁止并行调用多个绘制工具；画错用 undo({steps?}) 撤回：最多 16 步、撤回后无法再恢复，create_canvas 清空历史。调用 save_image 时必须显式传入 dir（目标保存目录，绝对路径或相对路径，目录不存在会自动创建）：用户指定了保存路径或目标文件夹时，首次调用必须直接传入最终 dir，严禁先存到其他目录再重复调用 save_image 或手工复制文件造成重复落盘；需要多种格式请单次使用 output: \"both\" 或 \"all\"。导出像素图默认使用动态放大倍率（8..=32×，长边 ≤ 1024px），如果不是用户明确要求，请不要输出像素原图；拼豆图纸默认保留右上角标识，如果不是用户明确指出来，请不要传 show_brand: false 取消。拼豆风格：用干净的扁平色块（flat shading），克制总色数，避免抖动和无意义的零散单颗豆子；精细局部优先 grid/sprite，大块面优先 polygon/rounded_rect/curve(fill)（自动闭合填充），对称结构用 symmetry/mirror，外缘用 outline 自动包边。ops 用 type 区分 18 种操作：pixels / line / rect / triangle / circle / ellipse / diamond / curve / grid / polygon / rounded_rect / flood_fill / replace_color / copy_region / mirror / outline / sprite / symmetry。grid 是字符点阵（legend 映色），与 preview 的 grid 网格预览互不相干；symmetry 的 axis 取 x/y/both（both 为四向对称）、center_x/center_y 为 0.5 的整数倍中轴、嵌套不超过 2 层。颜色只用当前锁定色卡包的中文名或 MARD 色号，非法即整批拒绝；契约细节见各工具描述与 Schema。",
             )
     }
 }
@@ -1895,7 +1891,7 @@ mod tests {
         preview: ReturnPreview,
     ) -> SaveImageRequest {
         SaveImageRequest {
-            dir: None,
+            dir: ".".into(),
             filename: filename.map(str::to_string),
             output,
             return_preview: Some(preview),
@@ -2671,7 +2667,7 @@ mod tests {
 
         let plain_pattern = server
             .save_image_for_test(Parameters(SaveImageRequest {
-                dir: None,
+                dir: ".".into(),
                 filename: Some("chart-plain".into()),
                 output: ExportOutput::Pattern,
                 return_preview: Some(ReturnPreview::Pixel),
@@ -3212,18 +3208,17 @@ mod tests {
         let server = PixelDraw::with_default_output_dir(fallback_output.clone());
         create(&server, 2, 2).await;
 
+        let mut ws_output = save(Some("ws-default"), ExportOutput::Pixel, ReturnPreview::None);
+        ws_output.dir = "output".into();
         let default_ws = server
-            .save_image_with_root(
-                save(Some("ws-default"), ExportOutput::Pixel, ReturnPreview::None),
-                Some(&workspace),
-            )
+            .save_image_with_root(ws_output, Some(&workspace))
             .await
             .unwrap();
         assert_ok(&default_ws);
         assert!(workspace.join("output").join("ws-default.png").exists());
 
         let mut rel_req = save(Some("ws-rel"), ExportOutput::Pixel, ReturnPreview::None);
-        rel_req.dir = Some("beads/cats".into());
+        rel_req.dir = "beads/cats".into();
         assert_ok(
             &server
                 .save_image_with_root(rel_req, Some(&workspace))
@@ -3239,7 +3234,7 @@ mod tests {
         );
 
         let mut root_dot = save(Some("ws-dot"), ExportOutput::Pixel, ReturnPreview::None);
-        root_dot.dir = Some(".".into());
+        root_dot.dir = ".".into();
         assert_ok(
             &server
                 .save_image_with_root(root_dot, Some(&workspace))
@@ -3249,7 +3244,7 @@ mod tests {
         assert!(workspace.join("ws-dot.png").exists());
 
         let mut abs_req = save(Some("ws-abs"), ExportOutput::Pixel, ReturnPreview::None);
-        abs_req.dir = Some(outside.to_str().unwrap().to_string());
+        abs_req.dir = outside.to_str().unwrap().to_string();
         assert_ok(
             &server
                 .save_image_with_root(abs_req, Some(&workspace))
@@ -3258,7 +3253,7 @@ mod tests {
         );
         assert!(outside.join("ws-abs.png").exists());
 
-        // Without workspace root: falls back to `<cwd>/output` for default & relative dir.
+        // Without workspace root: falls back to `<cwd>/output` for relative dir.
         assert_ok(
             &server
                 .save_image_with_root(
@@ -3271,7 +3266,7 @@ mod tests {
         assert!(fallback_output.join("fb-default.png").exists());
 
         let mut fb_rel = save(Some("fb-rel"), ExportOutput::Pixel, ReturnPreview::None);
-        fb_rel.dir = Some("sub".into());
+        fb_rel.dir = "sub".into();
         assert_ok(&server.save_image_with_root(fb_rel, None).await.unwrap());
         assert!(fallback_output.join("sub").join("fb-rel.png").exists());
 
@@ -3290,7 +3285,7 @@ mod tests {
         );
         assert!(explicit_dir.join("exp.png").exists());
         let mut exp_rel = save(Some("exp-sub"), ExportOutput::Pixel, ReturnPreview::None);
-        exp_rel.dir = Some("nested".into());
+        exp_rel.dir = "nested".into();
         assert_ok(
             &explicit_server
                 .save_image_with_root(exp_rel, Some(&workspace))
@@ -3301,7 +3296,7 @@ mod tests {
 
         // Blank `dir` and file-not-dir targets fail fast with tool errors.
         let mut blank = save(Some("bad"), ExportOutput::Pixel, ReturnPreview::None);
-        blank.dir = Some("   ".into());
+        blank.dir = "   ".into();
         assert!(
             assert_error(
                 &server
@@ -3314,7 +3309,7 @@ mod tests {
         let file_blocker = base.path().join("blocker-file");
         fs::write(&file_blocker, b"file").unwrap();
         let mut blocked = save(Some("blocked"), ExportOutput::Pixel, ReturnPreview::None);
-        blocked.dir = Some(file_blocker.to_str().unwrap().to_string());
+        blocked.dir = file_blocker.to_str().unwrap().to_string();
         assert!(
             assert_error(&server.save_image_with_root(blocked, None).await.unwrap())
                 .contains("不是目录")

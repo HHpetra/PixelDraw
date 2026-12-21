@@ -1343,7 +1343,7 @@ mod tests {
         let saved = server
             .save_image_with_root(
                 SaveImageRequest {
-                    dir: None,
+                    dir: ".".into(),
                     filename: Some("long".into()),
                     output: ExportOutput::Bfp,
                     return_preview: Some(ReturnPreview::None),

@@ -199,7 +199,7 @@ pixeldraw --help
 
 | Invocation | Behavior |
 | --- | --- |
-| `pixeldraw [--output-dir PATH]` | Starts the stdio MCP server. `--output-dir` sets the default export folder (and relative base for `save_image.dir`); when omitted, PixelDraw uses `<workspace_root>/output` if the MCP client exposes `roots`, otherwise falling back to `./output` relative to the server's **working directory** (not the source or executable directory). Passing `--output-dir` multiple times lets the last value win; empty paths or unknown arguments exit with an error. |
+| `pixeldraw [--output-dir PATH]` | Starts the stdio MCP server. `--output-dir` sets the highest-priority relative base for `save_image.dir`; when omitted, relative `save_image.dir` values resolve against the MCP client's workspace root (`roots`), otherwise falling back to `./output` relative to the server's **working directory** (not the source or executable directory). Passing `--output-dir` multiple times lets the last value win; empty paths or unknown arguments exit with an error. |
 | `pixeldraw -h` / `--help` | Prints usage text and exits without reading the working directory. |
 | `pixeldraw -V` / `--version` | Prints `pixeldraw <version>` and exits without reading the working directory. |
 | `pixeldraw verify-log <log-path> [--bfp <bfp-path>]` | Read-only offline CLI subcommand (not an MCP tool) that replays a session log and optionally cross-checks a `.bfp` file without reading the working directory. See [Section 8.3](#ai-verify). |
@@ -275,7 +275,7 @@ draw_batch    {"ops":[
   {"type":"circle","x":2,"y":2,"diameter":12,"color":"C4","fill":true},
   {"type":"rect","x0":2,"y0":2,"x1":13,"y1":13,"color":"A4","fill":false,"brush":2}
 ]}
-save_image    {"filename":"first-icon.png","output":"pixel"}
+save_image    {"dir":"output","filename":"first-icon.png","output":"pixel"}
 ```
 
 **Empty cells (`-`) vs white beads (`H2`) example:**
@@ -286,7 +286,7 @@ draw_batch    {"ops":[
   {"type":"pixels","pixels":"0 0 H2 1 0 H7 2 0 F5"},
   {"type":"pixels","pixels":"2 0 -"}
 ]}
-save_image    {"filename":"cat","output":"all"}
+save_image    {"dir":"output","filename":"cat","output":"all"}
 ```
 
 This leaves exactly 2 beads (`H2` and `H7`): cell `(2, 0)` is cleared to empty by `-`. Empty cells have no label and are excluded from bead totals; `H2` is always a real white bead and white regions are never auto-stripped as background.
@@ -361,7 +361,7 @@ Exports a single snapshot of the current canvas into the resolved save directory
 
 | Parameter | Required | Type & constraints | Default | Behavior |
 | --- | :---: | --- | --- | --- |
-| `dir` | No | Non-empty relative or absolute directory path | `--output-dir` → `<root>/output` → `./output` | Optional target folder (created if missing). Relative paths resolve against `--output-dir` → MCP workspace root (`roots`) → `./output`; absolute paths write directly to that directory. |
+| `dir` | Yes | Non-empty relative or absolute directory path | — | **Required** target folder (created if missing). Pass the final destination directly on the first call to avoid duplicate exports/copies across folders. Relative paths resolve against `--output-dir` → MCP workspace root (`roots`) → `./output`; absolute paths write directly to that directory. |
 | `filename` | No | ASCII safe filename (rules below) | timestamp auto-name | Filename only, never a path; omitting auto-names with up to 100 `-k` collision retries. |
 | `output` | No | `"bfp" \| "pixel" \| "pattern" \| "both" \| "all"` | `"bfp"` | Export target set (see table below). Defaults to `"bfp"` since `0.3.0`; specify explicitly for PNG exports. |
 | `return_preview` | No | `"pixel" \| "all" \| "none"` | `"pixel"` | Independent of `output`: `"pixel"` always attaches 1 dynamically upscaled pixel-art PNG matching disk scale (`8..=32×`, long side `<= 1024px`, never returning the pattern sheet); `"all"` attaches every PNG written by `output` (0 for `bfp`); `"none"` returns paths and stats only without encoding response PNGs. |

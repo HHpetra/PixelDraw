@@ -12,17 +12,16 @@ pub(crate) use crate::schema::ExportOutput;
 
 const MAX_SAVE_SUFFIX: usize = 100;
 
-/// How the server's default export directory was configured at startup.
+/// How the server's relative export base directory was configured at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OutputDirConfig {
-    /// Explicit CLI `--output-dir PATH`: highest-priority default export
-    /// directory and relative base for `save_image.dir`; MCP client `roots`
-    /// are not consulted.
+    /// Explicit CLI `--output-dir PATH`: highest-priority relative base for
+    /// `save_image.dir`; MCP client `roots` are not consulted.
     Explicit(PathBuf),
     /// Default fallback `<cwd>/output` when `--output-dir` was omitted:
-    /// MCP client `roots` (when available) supply `<root>/output` as the
-    /// default export directory and `<root>` as the relative base for
-    /// `save_image.dir`; otherwise falls back to this `<cwd>/output` path.
+    /// MCP client `roots` (when available) supply `<root>` as the relative
+    /// base for `save_image.dir`; otherwise falls back to this `<cwd>/output`
+    /// path.
     Default(PathBuf),
 }
 
@@ -94,27 +93,17 @@ pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Resolve the target directory for one `save_image` call:
-/// - `dir` omitted: `--output-dir` → `<workspace_root>/output` → `<cwd>/output`
+/// Resolve the required target directory for one `save_image` call:
 /// - `dir` absolute: `dir` directly (no server-side workspace block)
 /// - `dir` relative: resolved against `--output-dir` → `<workspace_root>` →
 ///   `<cwd>/output`
 pub(crate) fn resolve_export_dir(
     config: &OutputDirConfig,
     workspace_root: Option<&Path>,
-    dir: Option<&str>,
+    dir: &str,
 ) -> Result<PathBuf, String> {
-    let Some(raw) = dir else {
-        return Ok(match config {
-            OutputDirConfig::Explicit(path) => path.clone(),
-            OutputDirConfig::Default(fallback) => match workspace_root {
-                Some(root) => root.join("output"),
-                None => fallback.clone(),
-            },
-        });
-    };
-    let is_absolute = validate_dir_arg(raw)?;
-    let requested = Path::new(raw);
+    let is_absolute = validate_dir_arg(dir)?;
+    let requested = Path::new(dir);
     if is_absolute {
         return Ok(normalize_lexical(requested));
     }
@@ -1248,68 +1237,64 @@ mod tests {
 
         let explicit = OutputDirConfig::Explicit(explicit_dir.clone());
         assert_eq!(
-            resolve_export_dir(&explicit, Some(&workspace_dir), None).unwrap(),
-            explicit_dir
-        );
-        assert_eq!(
-            resolve_export_dir(&explicit, Some(&workspace_dir), Some("cats/v2")).unwrap(),
+            resolve_export_dir(&explicit, Some(&workspace_dir), "cats/v2").unwrap(),
             explicit_dir.join("cats").join("v2")
         );
         assert_eq!(
-            resolve_export_dir(&explicit, Some(&workspace_dir), Some(".")).unwrap(),
+            resolve_export_dir(&explicit, Some(&workspace_dir), ".").unwrap(),
             explicit_dir
         );
         assert_eq!(
-            resolve_export_dir(&explicit, Some(&workspace_dir), Some(abs_str)).unwrap(),
+            resolve_export_dir(&explicit, Some(&workspace_dir), abs_str).unwrap(),
             absolute_dir
         );
 
         let default = OutputDirConfig::Default(fallback_dir.clone());
-        // With MCP workspace root: omitted dir -> <root>/output; relative -> <root>/<dir>.
+        // With MCP workspace root: relative dir resolves against `<root>`.
         assert_eq!(
-            resolve_export_dir(&default, Some(&workspace_dir), None).unwrap(),
+            resolve_export_dir(&default, Some(&workspace_dir), "output").unwrap(),
             workspace_dir.join("output")
         );
         assert_eq!(
-            resolve_export_dir(&default, Some(&workspace_dir), Some("assets/beads")).unwrap(),
+            resolve_export_dir(&default, Some(&workspace_dir), "assets/beads").unwrap(),
             workspace_dir.join("assets").join("beads")
         );
         assert_eq!(
-            resolve_export_dir(&default, Some(&workspace_dir), Some(".")).unwrap(),
+            resolve_export_dir(&default, Some(&workspace_dir), ".").unwrap(),
             workspace_dir
         );
         assert_eq!(
-            resolve_export_dir(&default, Some(&workspace_dir), Some(abs_str)).unwrap(),
+            resolve_export_dir(&default, Some(&workspace_dir), abs_str).unwrap(),
             absolute_dir
         );
 
-        // Without MCP workspace root: omitted dir -> <cwd>/output; relative -> <cwd>/output/<dir>.
+        // Without MCP workspace root: relative dir resolves against `<cwd>/output`.
         assert_eq!(
-            resolve_export_dir(&default, None, None).unwrap(),
+            resolve_export_dir(&default, None, ".").unwrap(),
             fallback_dir
         );
         assert_eq!(
-            resolve_export_dir(&default, None, Some("cats")).unwrap(),
+            resolve_export_dir(&default, None, "cats").unwrap(),
             fallback_dir.join("cats")
         );
         assert_eq!(
-            resolve_export_dir(&default, None, Some("../sibling")).unwrap(),
+            resolve_export_dir(&default, None, "../sibling").unwrap(),
             base.path().join("cwd").join("sibling")
         );
         assert_eq!(
-            resolve_export_dir(&default, None, Some(abs_str)).unwrap(),
+            resolve_export_dir(&default, None, abs_str).unwrap(),
             absolute_dir
         );
 
         // Invalid dir arguments fail cleanly.
-        assert!(resolve_export_dir(&default, None, Some("")).is_err());
-        assert!(resolve_export_dir(&default, None, Some("   ")).is_err());
-        assert!(resolve_export_dir(&default, None, Some("a\0b")).is_err());
+        assert!(resolve_export_dir(&default, None, "").is_err());
+        assert!(resolve_export_dir(&default, None, "   ").is_err());
+        assert!(resolve_export_dir(&default, None, "a\0b").is_err());
         #[cfg(windows)]
         {
-            assert!(resolve_export_dir(&default, None, Some("C:rel")).is_err());
-            assert!(resolve_export_dir(&default, None, Some("/no-drive")).is_err());
-            assert!(resolve_export_dir(&default, None, Some(r"\no-drive")).is_err());
+            assert!(resolve_export_dir(&default, None, "C:rel").is_err());
+            assert!(resolve_export_dir(&default, None, "/no-drive").is_err());
+            assert!(resolve_export_dir(&default, None, r"\no-drive").is_err());
         }
     }
 
